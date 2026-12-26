@@ -1,0 +1,14 @@
+[package]
+name = "linack"
+version = "0.1.0"
+description = "Runs Linux containers and x86-64 Linux programs on Apple silicon Macs in microVMs that start in under a second."
+license = "Apache-2.0"
+repository = "https://github.com/michael-berardi/linack"
+
+[dependencies]
+
+[build]
+c_flags = ["-Iplatform", "-Iplatform/linux", "-O2", "-fobjc-arc"]
+macos_frameworks = ["Foundation", "Virtualization"]
+macos_c_sources = ["platform/macos/linack_vz.m"]
+linux_c_sources = ["platform/linux/linack_ns.c"]

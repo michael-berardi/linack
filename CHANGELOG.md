@@ -1,0 +1,12 @@
+# Changelog
+
+## 0.1.0 (2026-12-26)
+
+First release.
+
+- Runs OCI and Docker images in microVMs of Apple's Virtualization framework: one for each command, or a warm one for many.
+- `run`, `exec`, `shell`, `ps`, `logs`, `wait`, `cp`, `rm`, `build`, `pull`, `images`, `rmi`, `start`, `stop`, `status`, `list`, `delete`, `init`, `info`, `doctor`, `gc` and `update`.
+- x86-64 Linux programs through Rosetta, with `--platform linux/amd64`.
+- A Dockerfile builder with a cache for each step and builds in several stages.
+- Shared folders and files, standard input, terminals, exit codes, published ports, and a network that also works through a VPN.
+- One anonymous update check a day at most, verified updates, one version to go back to.
