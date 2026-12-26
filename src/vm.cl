@@ -44,6 +44,7 @@ extern "C" {
 const PORT: i64 = 5555;
 const SLOTS: usize = 8; // each one makes the start about 25 ms longer
 const SCRATCH: u64 = 17179869184;
+const BUSY: i32 = 75; // another process of this profile is starting or stopping
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 #[serde(default)]
@@ -60,7 +61,7 @@ pub struct Volume {
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct Profile {
-    pub name: String, pub pid: i64, pub shape: Shape, pub started: u64, pub on_demand: bool
+    pub name: String, pub pid: i64, pub shape: Shape, pub started: u64, pub on_demand: bool, pub holds: bool
 }
 
 /// Where a request goes: the microVM of this process, or that of a profile.
@@ -292,9 +293,86 @@ pub fn profiles() -> Vec<String> {
     util::files_in(format!("{}/profiles", util::data_dir()).as_str()).into_iter().filter(|n| util::plain_name(n.as_str())).collect::<Vec<String>>()
 }
 
+/// A connection that keeps the microVM of a profile up until it is closed. None when the microVM does not run or is just ending.
+pub fn hold(name: &str) -> Option<i64> {
+    let p = running(name)?;
+    let fd = match UnixStream::connect(socket_path(name).as_str()) {
+        Ok(s) => s.into_raw_fd() as i64, Err(_) => {
+            return None;
+        }
+    };
+    // A microVM that an older Linack started does not know this request, and does not end by itself.
+    if !p.holds || ask(fd, b'H') {
+        return Some(fd);
+    }
+    util::close_fd(fd);
+    None
+}
+
+fn ask(fd: i64, kind: u8) -> bool {
+    if !util::send(fd, kind, &Vec::new()) {
+        return false;
+    }
+    match client::next_frame(fd) {
+        Some((k, _)) => k == kind, None => false
+    }
+}
+
+/// Like `hold`, but starts the microVM when it does not run.
+pub fn start_and_hold(name: &str, shape: &Shape) -> Result<i64, String> {
+    let since = std::time::Instant::now();
+    while since.elapsed().as_secs() < 40 {
+        start_warm(name, shape, true)?;
+        if let Some(fd) = hold(name) {
+            return Ok(fd);
+        }
+        std::time::sleep_ms(5);
+    }
+    Err(format!("cannot reach the microVM of profile {}", name))
+}
+
+/// Makes a running microVM stay until `linack stop`, also when it only started for a detached container. False when it does not run.
+pub fn keep_up(name: &str) -> bool {
+    let Some(p) = running(name) else {
+        return false;
+    };
+    if !p.on_demand || !p.holds {
+        return true;
+    }
+    let Some(fd) = hold(name) else {
+        return false;
+    };
+    let kept = ask(fd, b'U');
+    util::close_fd(fd);
+    kept
+}
+
+/// Waits until a microVM that only started for detached containers has ended, if nothing uses it any more.
+pub fn retire(name: &str) {
+    let Some(p) = running(name) else {
+        return;
+    };
+    if !p.on_demand || !p.holds {
+        return;
+    }
+    let since = std::time::Instant::now();
+    while util::alive(p.pid) && since.elapsed().as_secs() < 2 {
+        if let Ok(s) = UnixStream::connect(socket_path(name).as_str()) {
+            let fd = s.as_raw_fd() as i64;
+            util::send(fd, b'G', &Vec::new());
+            if let Some((b'G', b)) = client::next_frame(fd) {
+                if b.len() == 1 && b[0] == 1 {
+                    return;
+                }
+            }
+        }
+        std::time::sleep_ms(5);
+    }
+}
+
 /// Starts the microVM of a profile in the background and waits until it answers.
 pub fn start_warm(name: &str, shape: &Shape, on_demand: bool) -> Result<Session, String> {
-    if running(name).is_some() {
+    if up(name, on_demand) {
         return Ok(Session {
             profile: name.to_string()
         });
@@ -316,7 +394,7 @@ pub fn start_warm(name: &str, shape: &Shape, on_demand: bool) -> Result<Session,
         }
     };
     let p = Profile {
-        name: name.to_string(), pid: 0, shape: shape.clone(), started: 0, on_demand: on_demand
+        name: name.to_string(), pid: 0, shape: shape.clone(), started: 0, on_demand: on_demand, holds: false
     };
     let mut c = Command::new(exe.as_str());
     c.arg("_vm-host").arg(serde_json::to_string(&p).unwrap()).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::from(log)).process_group(0);
@@ -327,17 +405,26 @@ pub fn start_warm(name: &str, shape: &Shape, on_demand: bool) -> Result<Session,
     };
     let since = std::time::Instant::now();
     while since.elapsed().as_secs() < 40 {
-        if running(name).is_some() {
+        if up(name, on_demand) {
             return Ok(Session {
                 profile: name.to_string()
             });
         }
-        if let Ok(Some(_)) = child.try_wait() {
-            // Another start may have been faster.
-            if running(name).is_some() {
+        if let Ok(Some(status)) = child.try_wait() {
+            // Another start may have been faster, or the one before is still ending.
+            if up(name, on_demand) {
                 return Ok(Session {
                     profile: name.to_string()
                 });
+            }
+            if status.code() == Some(BUSY) {
+                std::time::sleep_ms(20);
+                child = match c.spawn() {
+                    Ok(x) => x, Err(e) => {
+                        return Err(format!("cannot start the microVM: {}", e));
+                    }
+                };
+                continue;
             }
             return Err(std::fs::read_to_string(log_path(name).as_str()).unwrap_or(String::new()).trim().trim_start_matches("linack: ").to_string());
         }
@@ -345,6 +432,14 @@ pub fn start_warm(name: &str, shape: &Shape, on_demand: bool) -> Result<Session,
     }
     let _ = child.kill();
     Err("the microVM did not start within 40 seconds".to_string())
+}
+
+fn up(name: &str, on_demand: bool) -> bool {
+    if on_demand {
+        running(name).is_some()
+    } else {
+        keep_up(name)
+    }
 }
 
 /// Ends the microVM of a profile. False when it was not running.
@@ -369,6 +464,102 @@ pub fn stop_warm(name: &str) -> Result<bool, String> {
         std::time::sleep_ms(5);
     }
     Ok(true)
+}
+
+/// Who uses the microVM of this process. One that only started for detached containers ends when nobody does.
+struct Gate {
+    p: Profile, active: i64, turn: i64, armed: bool, closing: bool
+}
+
+impl Gate {
+    fn enter(&mut self) -> bool {
+        if self.closing {
+            return false;
+        }
+        self.active += 1;
+        self.turn += 1;
+        true
+    }
+    /// True when the caller must see whether the microVM is to end.
+    fn leave(&mut self) -> bool {
+        self.active -= 1;
+        self.idle(0)
+    }
+    fn idle(&self, own: i64) -> bool {
+        self.p.on_demand && self.armed && !self.closing && self.active == own
+    }
+    /// Ends it, unless someone came since `turn`.
+    fn close(&mut self, own: i64, turn: i64) -> bool {
+        if self.turn == turn && self.idle(own) {
+            self.closing = true;
+        }
+        self.closing
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Left {
+    Nothing, Ended, Running, Unknown
+}
+
+fn left_in(list: &str) -> Left {
+    let mut left = Left::Nothing;
+    for l in list.lines() {
+        if l.split('\t').nth(1) == Some("running") {
+            return Left::Running;
+        }
+        left = Left::Ended;
+    }
+    left
+}
+
+fn left() -> Left {
+    let vm = dial();
+    if vm < 0 {
+        return Left::Unknown;
+    }
+    client::Request::new("list").send(vm);
+    let said = client::attend(vm, &client::Streams {
+        input: false, tty: false, tar: -1, keep: true
+    });
+    util::close_fd(vm);
+    match said {
+        Ok(e) => left_in(String::from_utf8_lossy(&e.output).to_string().as_str()), Err(_) => Left::Unknown
+    }
+}
+
+/// Ends this process with its microVM if nobody but `own` connections uses it and it has no container. A container that ended without
+/// --rm still counts, for its output and files, until it is removed.
+fn end_if_unused(gate: &Arc<Mutex<Gate>>, own: i64, socket: &str) -> Left {
+    loop {
+        let turn = {
+            let g = gate.lock().unwrap();
+            if !g.idle(own) {
+                return Left::Unknown;
+            }
+            g.turn
+        };
+        let l = left();
+        if l == Left::Nothing {
+            let ends = {
+                let mut g = gate.lock().unwrap();
+                g.close(own, turn)
+            };
+            if ends {
+                let _ = std::fs::remove_file(socket);
+                unsafe {
+                    lk_vm_stop();
+                }
+                std::process::exit(0);
+            }
+            return l;
+        }
+        if l != Left::Running || own > 0 {
+            return l;
+        }
+        // Its command has ended, but the guest is still putting the container away.
+        std::time::sleep_ms(200);
+    }
 }
 
 struct Slot {
@@ -432,19 +623,71 @@ fn pump_out(vm: i64, client_fd: i64) {
     util::hang_up(vm);
 }
 
-fn serve(client_fd: i64, slots: Arc<Mutex<Vec<Slot>>>, socket: String) {
+fn serve(client_fd: i64, slots: Arc<Mutex<Vec<Slot>>>, gate: Arc<Mutex<Gate>>, socket: String) {
+    let entered = {
+        let mut g = gate.lock().unwrap();
+        g.enter()
+    };
+    if !entered {
+        util::close_fd(client_fd);
+        return;
+    }
+    carry(client_fd, slots, &gate, socket.as_str());
+    let last = {
+        let mut g = gate.lock().unwrap();
+        g.leave()
+    };
+    if last {
+        end_if_unused(&gate, 0, socket.as_str());
+    }
+}
+
+fn carry(client_fd: i64, slots: Arc<Mutex<Vec<Slot>>>, gate: &Arc<Mutex<Gate>>, socket: &str) {
     let mut held: Vec<usize> = Vec::new();
     let mut open: Vec<net::Listener> = Vec::new();
     let mut name = String::new();
     let mut detached = false;
     while let Some((kind, body)) = client::next_frame(client_fd) {
         if kind == b'Q' {
-            let _ = std::fs::remove_file(socket.as_str());
+            let _ = std::fs::remove_file(socket);
             unsafe {
                 lk_vm_stop();
             }
             util::send(client_fd, b'X', &vec![0u8, 0, 0, 0]);
             std::process::exit(0);
+        }
+        if kind == b'H' {
+            {
+                let mut g = gate.lock().unwrap();
+                g.armed = true;
+            }
+            util::send(client_fd, b'H', &Vec::new());
+            continue;
+        }
+        if kind == b'U' {
+            let p = {
+                let mut g = gate.lock().unwrap();
+                g.p.on_demand = false;
+                g.p.clone()
+            };
+            match util::write_file(state_path(p.name.as_str()).as_str(), serde_json::to_string(&p).unwrap().as_str()) {
+                Ok(_) => {
+                    util::send(client_fd, b'U', &Vec::new());
+                }
+                Err(e) => {
+                    util::send(client_fd, b'M', &e.into_bytes());
+                }
+            }
+            continue;
+        }
+        if kind == b'G' {
+            let l = end_if_unused(gate, 1, socket);
+            util::send(client_fd, b'G', &vec![if l == Left::Ended || l == Left::Running {
+                1u8
+            } else {
+                0u8
+            }]);
+            continue;
         }
         if kind == b'V' {
             let v: Value = serde_json::from_str(String::from_utf8_lossy(&body).to_string().as_str()).unwrap_or(json!( {}));
@@ -480,6 +723,10 @@ fn serve(client_fd: i64, slots: Arc<Mutex<Vec<Slot>>>, socket: String) {
         }
         if kind == b'R' {
             detached = client::has_field(&body, "detach=1");
+            if detached {
+                let mut g = gate.lock().unwrap();
+                g.armed = true;
+            }
             let vm = unsafe {
                 lk_vm_connect(PORT)
             };
@@ -499,11 +746,13 @@ fn serve(client_fd: i64, slots: Arc<Mutex<Vec<Slot>>>, socket: String) {
         break;
     }
     util::close_fd(client_fd);
-    if detached && !open.is_empty() {
-        // The ports stay open for as long as the container runs.
-        let vm = unsafe {
-            lk_vm_connect(PORT)
-        };
+    let on_demand = {
+        let g = gate.lock().unwrap();
+        g.p.on_demand
+    };
+    if detached && (on_demand || !open.is_empty()) {
+        // The ports stay open for as long as the container runs, and so does a microVM that started for it.
+        let vm = dial();
         let mut r = client::Request::new("wait");
         r.add("name", name.as_str());
         r.send(vm);
@@ -539,7 +788,8 @@ pub fn host(text: &str) -> Result<(), String> {
         }
     };
     if lock.try_lock().is_err() {
-        return Err(format!("the microVM of profile {} is starting or stopping already", p.name));
+        eprintln!("linack: the microVM of profile {} is starting or stopping already", p.name);
+        std::process::exit(BUSY);
     }
     let socket = socket_path(p.name.as_str());
     let _ = std::fs::remove_file(socket.as_str());
@@ -552,6 +802,7 @@ pub fn host(text: &str) -> Result<(), String> {
     let _ = std::fs::set_permissions(socket.as_str(), std::fs::Permissions::from_mode(0o600));
     p.pid = std::process::id() as i64;
     p.started = util::now();
+    p.holds = true;
     util::write_file(state_path(p.name.as_str()).as_str(), serde_json::to_string(&p).unwrap().as_str())?;
     let gone = socket.clone();
     let _watch = std::thread::spawn(move || {
@@ -570,14 +821,62 @@ pub fn host(text: &str) -> Result<(), String> {
         });
     }
     let slots = Arc::new(Mutex::new(list));
+    let gate = Arc::new(Mutex::new(Gate {
+        p: p, active: 0, turn: 0, armed: false, closing: false
+    }));
     loop {
         if let Ok((s, _)) = listener.accept() {
             let fd = s.into_raw_fd() as i64;
             let mine = slots.clone();
+            let users = gate.clone();
             let at = socket.clone();
             let _one = std::thread::spawn(move || {
-                serve(fd, mine, at);
+                serve(fd, mine, users, at);
             });
         }
     }
+}
+
+#[test]
+fn an_on_demand_microvm_ends_only_when_nobody_uses_it() {
+    let mut g = Gate {
+        p: Profile {
+            on_demand: true,..Profile::default()
+        }, active: 0, turn: 0, armed: false, closing: false
+    };
+    // The first look at a new microVM must not end it.
+    assert!(g.enter());
+    assert!(!g.leave());
+    g.armed = true;
+    assert!(g.enter());
+    assert!(g.enter());
+    assert!(!g.leave());
+    assert!(g.leave());
+    // Someone came while the containers were listed.
+    let turn = g.turn;
+    assert!(g.enter());
+    assert!(!g.close(0, turn));
+    assert!(g.leave());
+    assert!(!g.close(0, turn));
+    let now = g.turn;
+    assert!(g.close(0, now));
+    assert!(!g.enter());
+}
+
+#[test]
+fn a_microvm_the_user_started_stays() {
+    let mut g = Gate {
+        p: Profile::default(), active: 0, turn: 0, armed: true, closing: false
+    };
+    assert!(g.enter());
+    assert!(!g.leave());
+    let now = g.turn;
+    assert!(!g.close(0, now));
+}
+
+#[test]
+fn ended_containers_count_until_they_are_removed() {
+    assert_eq!(left_in(""), Left::Nothing);
+    assert_eq!(left_in("a\texited 0\t3\timage\tsh\n"), Left::Ended);
+    assert_eq!(left_in("a\texited 0\t3\timage\tsh\nb\trunning\t1\timage\tsh\n"), Left::Running);
 }

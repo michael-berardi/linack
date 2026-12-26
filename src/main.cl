@@ -398,28 +398,47 @@ fn run(args: &[String]) -> Result<i32, String> {
         return Err("--cold does not go together with -d or --profile".to_string());
     }
     let own_vm = a.has("--cold", "--cold") || ((a.get("--cpus", "--cpu").is_some() || a.get("--memory", "-m").is_some()) && !named && !detach);
+    // A held connection: the microVM of a profile cannot end between here and the request.
+    let mut held: i64 = -1;
     let session = if detach {
-        vm::start_warm(profile.as_str(), &Shape {
+        held = vm::start_and_hold(profile.as_str(), &Shape {
             net: if shape.net == "none" {
                 "user".to_string()
             } else {
                 shape.net.clone()
             },..shape.clone()
-        }, true)?
+        })?;
+        Session {
+            profile: profile.clone()
+        }
     } else if named {
-        session_of(profile.as_str())?
+        let s = session_of(profile.as_str())?;
+        held = match vm::hold(profile.as_str()) {
+            Some(fd) => fd, None => s.open()?
+        };
+        s
     }
     else if own_vm {
         vm::cold(&shape, &volumes)?
     }
     else {
         match vm::running("default") {
-            Some(p) if (p.shape.net == shape.net || shape.net == "none") && (p.shape.rosetta || platform != "linux/amd64") => Session {
-                profile: "default".to_string()
+            Some(p) if (p.shape.net == shape.net || shape.net == "none") && (p.shape.rosetta || platform != "linux/amd64") => match vm::hold("default") {
+                Some(fd) => {
+                    held = fd;
+                    Session {
+                        profile: "default".to_string()
+                    }
+                }
+                None => vm::cold(&shape, &volumes)?
             }, _ => vm::cold(&shape, &volumes)?
         }
     };
-    let fd = session.open()?;
+    let fd = if held >= 0 {
+        held
+    } else {
+        session.open()?
+    };
     for (i, v) in volumes.iter().enumerate() {
         let tag = session.attach(fd, i, v)?;
         r.add("vol", format!("{}|{}|{}|{}", tag, v.name, v.guest, if v.ro {
@@ -564,9 +583,17 @@ fn ps(args: &[String]) -> Result<i32, String> {
         if vm::running(p.as_str()).is_none() {
             continue;
         }
-        for c in containers(&Session {
+        let found = match containers(&Session {
             profile: p.clone()
-        })? {
+        }) {
+            Ok(c) => c,
+            // It ended with its last container just now.
+            Err(_) if vm::running(p.as_str()).is_none() => Vec::new(),
+            Err(e) => {
+                return Err(e);
+            }
+        };
+        for c in found {
             if c[1] != "running" && !a.has("--all", "-a") {
                 continue;
             }
@@ -602,7 +629,9 @@ fn rm(args: &[String]) -> Result<i32, String> {
     }
     // A microVM that only started for a detached container ends with the last one.
     if let Some(p) = vm::running(s.profile.as_str()) {
-        if p.on_demand && containers(&s)?.is_empty() {
+        if p.holds {
+            vm::retire(s.profile.as_str());
+        } else if p.on_demand && containers(&s)?.is_empty() {
             vm::stop_warm(s.profile.as_str())?;
         }
     }
@@ -861,7 +890,7 @@ fn profile_arg(a: &Args) -> Result<String, String> {
 fn start(args: &[String]) -> Result<i32, String> {
     let a = Args::parse(args, &["--rosetta", "--no-rosetta"], &["--profile", "--cpus", "--cpu", "-m", "--memory", "--network", "--net"], true)?;
     let name = profile_arg(&a)?;
-    if vm::running(name.as_str()).is_some() {
+    if vm::keep_up(name.as_str()) {
         println!("{} is running already", name);
         return Ok(0);
     }

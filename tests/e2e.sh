@@ -80,6 +80,22 @@ has "list" "$("$L" ps)" box
 curl -s -m 2 http://127.0.0.1:18473/ >/dev/null; is "the port is closed" $? 7
 "$L" stop >/dev/null; is "stop" "$("$L" status)" "default is stopped"
 "$L" run -d --name auto $I sleep 100 >/dev/null; "$L" rm -f auto >/dev/null; is "a microVM for one container ends with it" "$("$L" status)" "default is stopped"
+stopped() { for _ in $(seq 60); do [ "$("$L" status)" = "default is stopped" ] && break; sleep 0.1; done; "$L" status; }
+"$L" run -d --rm --name one $I sleep 1 >/dev/null; is "a microVM ends when its last container exits" "$(stopped)" "default is stopped"
+"$L" run -d --rm --name short $I sleep 1 >/dev/null; "$L" run -d --rm --name long $I sleep 100 >/dev/null; sleep 3
+is "another container keeps it" "$("$L" ps -q)" long
+"$L" rm -f long >/dev/null; is "and it ends with that one" "$("$L" status)" "default is stopped"
+"$L" run -d --rm --name one $I sleep 1 >/dev/null; is "a command in the foreground keeps it" "$("$L" run --rm $I sh -c 'sleep 3; echo whole')" whole
+is "and it ends after the command" "$(stopped)" "default is stopped"
+"$L" run -d --name kept $I sh -c 'echo said' >/dev/null; sleep 2; is "the output of an ended container stays" "$("$L" logs kept)" said
+"$L" rm kept >/dev/null; is "until it is removed" "$("$L" status)" "default is stopped"
+"$L" run -d --rm --name one $I sleep 1 >/dev/null; "$L" start >/dev/null; sleep 4; has "start makes it stay" "$("$L" status)" "default is running"
+"$L" run -d --rm --name one $I sleep 1 >/dev/null; sleep 3; has "a started microVM stays after a container" "$("$L" status)" "default is running"
+"$L" stop >/dev/null
+for i in $(seq 6); do "$L" run -d --rm --name "p$i" $I sleep 1 >/dev/null 2>>"$W/parallel" || echo "p$i" >>"$W/parallel"; done &
+for i in $(seq 6); do "$L" run -d --rm --name "q$i" $I true >/dev/null 2>>"$W/parallel" || echo "q$i" >>"$W/parallel"; sleep 0.3; done; wait $!
+is "starts while it ends" "$(cat "$W/parallel")" ""
+is "and nothing is left" "$(stopped)" "default is stopped"
 is "nothing keeps running" "$(ps -axo command | grep -c "^$L ")" 0
 
 echo "$passed passed, $failed failed"
