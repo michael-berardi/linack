@@ -2,15 +2,16 @@
 
 Linack runs Linux containers and x86-64 Linux programs on Apple silicon Macs. Each run gets its own small virtual machine, ready in under half a second and gone when the command ends.
 
-Testing on Linux from a Mac usually means a large virtual machine that has to be started first and then stays in memory all day. Linack is one program of less than 1 MB, and nothing runs between commands. It reads ordinary Dockerfiles, downloads the same public images as Docker, and keeps working when a VPN is on.
+Testing on Linux from a Mac usually means a 127 MB toolchain, gigabytes of virtual disks, and a 23-second cold VM start that stays in memory all day. Linack is one 900 KB binary with nothing running between commands. It reads ordinary Dockerfiles, pulls standard public images, runs x86-64 binaries through Rosetta, and keeps working when a VPN is on.
 
-| Alpine 3.20, median of 15 runs | Time |
-| --- | ---: |
-| New microVM, container, command, all gone again | 450 ms |
-| The same for an x86-64 program | 431 ms |
-| Container in a microVM that already runs | 7 ms |
+| Workload (alpine:3, Apple M5 Max) | Linack 0.1.0 | Stock Colima 0.10.3 |
+| --- | ---: | ---: |
+| Installed binaries | 0.9 MB | 127 MB |
+| Cold VM start | 608 ms | 23,024 ms |
+| Warm arm64 container (median) | 7 ms | 171 ms |
+| Warm x86-64 container (median) | 11 ms | 167 ms |
 
-Measured on one Mac with macOS 27; [how](docs/BENCHMARKS.md).
+Measured on one Mac with macOS 27; [details](docs/BENCHMARKS.md).
 
 ## Install
 
