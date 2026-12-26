@@ -1,15 +1,15 @@
 # Linack
 
-Linack ran an arm64 Linux container on Apple silicon in 6.6 ms with a warm VM, 21.8× faster than Docker on stock Colima at 144 ms.
+Linack ran an arm64 Linux container on Apple silicon in 12.6 ms with a warm VM, 16.6× faster than Docker on stock Colima at 210 ms.
 
 One 0.9 MB program starts a small Linux VM for your command and shuts it down when the command exits. No background service is required. For a test suite, keep a VM warm with `linack start` and stop it with `linack stop`.
 
-| Workload (alpine:3, Apple M5 Max) | Linack 0.1.1 | Stock Colima 0.10.3 |
+| Workload (alpine:3, Apple M5 Max) | Linack 0.1.2 | Stock Colima 0.10.3 |
 | --- | ---: | ---: |
-| Warm arm64 container | 6.6 ms | 144 ms |
-| Warm x86-64 container | 10.7 ms | 149 ms |
-| Cold arm64 container, including VM startup | 422 ms | — |
-| Cold x86-64 container, including VM startup | 406 ms | — |
+| Warm arm64 container | 12.6 ms | 210 ms |
+| Warm x86-64 container | 17.6 ms | 245 ms |
+| Cold arm64 container, including VM startup | 473 ms | — |
+| Cold x86-64 container, including VM startup | 501 ms | — |
 
 Medians of 11 runs with images already downloaded. The first run also needs Linux boot files. [Raw timings and setup](docs/BENCHMARKS.md).
 

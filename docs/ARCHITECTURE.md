@@ -17,7 +17,7 @@ The Clack side: `main.cl` (commands), `vm.cl` (microVMs and warm profiles), `cli
 The agent loads the modules, mounts Rosetta and the image store, and listens on a virtio socket. That takes about 0.4 seconds from the start of the command.
 
 - **Cold:** the microVM belongs to the `linack` process. When that ends, also by `kill -9`, macOS ends the microVM.
-- **Warm:** `linack start` leaves a process in the background that owns the microVM and passes connections on from a private Unix socket. `run` uses the warm microVM `default` when it is there, unless `--cold`, `--cpus` or `--memory` ask for a new one. `run -d` starts it if needed, and then it ends with its last container.
+- **Warm:** `linack start` leaves a process in the background that owns the microVM and passes connections on from a private Unix socket. `run` uses the warm microVM `default` when it is there, unless `--cold`, `--cpus` or `--memory` ask for a new one. `run -d` starts it if needed, and it ends when the last `--rm` container exits and the last client disconnects. Detached containers without `--rm` retain their logs and keep the VM until removed. An explicit `linack start` keeps the VM up until stopped.
 
 The binary needs the entitlement `com.apple.security.virtualization`. Releases have it; `scripts/sign_local.sh` adds it to your own build.
 
