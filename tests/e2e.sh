@@ -87,6 +87,11 @@ is "another container keeps it" "$("$L" ps -q)" long
 "$L" rm -f long >/dev/null; is "and it ends with that one" "$("$L" status)" "default is stopped"
 "$L" run -d --rm --name one $I sleep 1 >/dev/null; is "a command in the foreground keeps it" "$("$L" run --rm $I sh -c 'sleep 3; echo whole')" whole
 is "and it ends after the command" "$(stopped)" "default is stopped"
+"$L" run -d --rm --name one $I sleep 100 >/dev/null; "$L" run -d --rm --name two $I sleep 100 >/dev/null; sleep 1
+threads() { ps -M -p "$(ps -axo pid=,command= | awk -v l="$L" '$2 == l { print $1; exit }')" | wc -l; }
+before=$(threads); for _ in $(seq 20); do "$L" ps >/dev/null; done; sleep 0.5; after=$(threads)
+is "clients leave no thread behind ($((before)) to $((after)))" "$((after - before < 5))" 1
+"$L" rm -f one two >/dev/null; is "and both containers end it" "$(stopped)" "default is stopped"
 "$L" run -d --name kept $I sh -c 'echo said' >/dev/null; sleep 2; is "the output of an ended container stays" "$("$L" logs kept)" said
 "$L" rm kept >/dev/null; is "until it is removed" "$("$L" status)" "default is stopped"
 "$L" run -d --rm --name one $I sleep 1 >/dev/null; "$L" start >/dev/null; sleep 4; has "start makes it stay" "$("$L" status)" "default is running"

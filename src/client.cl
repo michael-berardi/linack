@@ -39,6 +39,17 @@ pub fn has_field(request: &Vec<u8>, field: &str) -> bool {
     false
 }
 
+/// The value of `key` in a request, or nothing.
+pub fn field(request: &Vec<u8>, key: &str) -> String {
+    let start = format!("{}=", key);
+    for part in String::from_utf8_lossy(request).to_string().split('\0') {
+        if part.starts_with(start.as_str()) {
+            return part[start.len()..].to_string();
+        }
+    }
+    String::new()
+}
+
 pub fn next_frame(fd: i64) -> Option<(u8, Vec<u8>)> {
     let mut h: Vec<u8> = Vec::new();
     if util::read_full(fd, &mut h, 5) != 5 {
@@ -155,4 +166,8 @@ fn requests_are_lists_of_fields() {
     assert!(has_field(&r.bytes, "detach=1"));
     assert!(has_field(&r.bytes, "op=run"));
     assert!(!has_field(&r.bytes, "tty=1"));
+    r.add("arg", "name=wrong");
+    assert_eq!(field(&r.bytes, "name"), "");
+    r.add("name", "box");
+    assert_eq!(field(&r.bytes, "name"), "box");
 }

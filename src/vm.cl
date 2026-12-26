@@ -468,7 +468,7 @@ pub fn stop_warm(name: &str) -> Result<bool, String> {
 
 /// Who uses the microVM of this process. One that only started for detached containers ends when nobody does.
 struct Gate {
-    p: Profile, active: i64, turn: i64, armed: bool, closing: bool
+    p: Profile, active: i64, turn: i64, armed: bool, closing: bool, watched: bool
 }
 
 impl Gate {
@@ -487,6 +487,19 @@ impl Gate {
     }
     fn idle(&self, own: i64) -> bool {
         self.p.on_demand && self.armed && !self.closing && self.active == own
+    }
+    /// True for the one caller that is to look until the microVM ends or is in use again.
+    fn watch(&mut self) -> bool {
+        let first = !self.watched;
+        self.watched = true;
+        first
+    }
+    /// Stops looking, unless someone came since `turn`: they left that look to this one.
+    fn unwatch(&mut self, turn: i64) -> bool {
+        if self.turn == turn {
+            self.watched = false;
+        }
+        !self.watched
     }
     /// Ends it, unless someone came since `turn`.
     fn close(&mut self, own: i64, turn: i64) -> bool {
@@ -533,8 +546,11 @@ fn left() -> Left {
 fn end_if_unused(gate: &Arc<Mutex<Gate>>, own: i64, socket: &str) -> Left {
     loop {
         let turn = {
-            let g = gate.lock().unwrap();
+            let mut g = gate.lock().unwrap();
             if !g.idle(own) {
+                if own == 0 {
+                    g.watched = false;
+                }
                 return Left::Unknown;
             }
             g.turn
@@ -552,10 +568,19 @@ fn end_if_unused(gate: &Arc<Mutex<Gate>>, own: i64, socket: &str) -> Left {
                 }
                 std::process::exit(0);
             }
+        }
+        if own > 0 {
             return l;
         }
-        if l != Left::Running || own > 0 {
-            return l;
+        if l != Left::Running {
+            let done = {
+                let mut g = gate.lock().unwrap();
+                g.unwatch(turn)
+            };
+            if done {
+                return l;
+            }
+            continue;
         }
         // Its command has ended, but the guest is still putting the container away.
         std::time::sleep_ms(200);
@@ -635,7 +660,7 @@ fn serve(client_fd: i64, slots: Arc<Mutex<Vec<Slot>>>, gate: Arc<Mutex<Gate>>, s
     carry(client_fd, slots, &gate, socket.as_str());
     let last = {
         let mut g = gate.lock().unwrap();
-        g.leave()
+        g.leave() && g.watch()
     };
     if last {
         end_if_unused(&gate, 0, socket.as_str());
@@ -708,7 +733,7 @@ fn carry(client_fd: i64, slots: Arc<Mutex<Vec<Slot>>>, gate: &Arc<Mutex<Gate>>, 
         }
         if kind == b'P' {
             let v: Value = serde_json::from_str(String::from_utf8_lossy(&body).to_string().as_str()).unwrap_or(json!( {}));
-            name = v["name"].as_str().unwrap_or("").to_string();
+            let name = v["name"].as_str().unwrap_or("").to_string();
             let p: Port = serde_json::from_value(v["port"].clone()).unwrap_or(Port::default());
             match net::listen(&p, name.as_str()) {
                 Ok(l) => {
@@ -723,6 +748,7 @@ fn carry(client_fd: i64, slots: Arc<Mutex<Vec<Slot>>>, gate: &Arc<Mutex<Gate>>, 
         }
         if kind == b'R' {
             detached = client::has_field(&body, "detach=1");
+            name = client::field(&body, "name");
             if detached {
                 let mut g = gate.lock().unwrap();
                 g.armed = true;
@@ -822,7 +848,7 @@ pub fn host(text: &str) -> Result<(), String> {
     }
     let slots = Arc::new(Mutex::new(list));
     let gate = Arc::new(Mutex::new(Gate {
-        p: p, active: 0, turn: 0, armed: false, closing: false
+        p: p, active: 0, turn: 0, armed: false, closing: false, watched: false
     }));
     loop {
         if let Ok((s, _)) = listener.accept() {
@@ -842,7 +868,7 @@ fn an_on_demand_microvm_ends_only_when_nobody_uses_it() {
     let mut g = Gate {
         p: Profile {
             on_demand: true,..Profile::default()
-        }, active: 0, turn: 0, armed: false, closing: false
+        }, active: 0, turn: 0, armed: false, closing: false, watched: false
     };
     // The first look at a new microVM must not end it.
     assert!(g.enter());
@@ -864,9 +890,28 @@ fn an_on_demand_microvm_ends_only_when_nobody_uses_it() {
 }
 
 #[test]
+fn only_one_connection_watches_an_idle_microvm() {
+    let mut g = Gate {
+        p: Profile {
+            on_demand: true,..Profile::default()
+        }, active: 0, turn: 0, armed: true, closing: false, watched: false
+    };
+    assert!(g.enter());
+    assert!(g.leave() && g.watch());
+    let turn = g.turn;
+    assert!(g.enter());
+    assert!(!(g.leave() && g.watch()));
+    // The one that watches looks again for the one that came and left meanwhile.
+    assert!(!g.unwatch(turn));
+    let now = g.turn;
+    assert!(g.unwatch(now));
+    assert!(g.watch());
+}
+
+#[test]
 fn a_microvm_the_user_started_stays() {
     let mut g = Gate {
-        p: Profile::default(), active: 0, turn: 0, armed: true, closing: false
+        p: Profile::default(), active: 0, turn: 0, armed: true, closing: false, watched: false
     };
     assert!(g.enter());
     assert!(!g.leave());
