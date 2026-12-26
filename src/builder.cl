@@ -393,7 +393,7 @@ impl Build {
         for l in layers {
             r.add("layer", l.as_str());
         }
-        let tar = format!("{}/run/{}.tar", util::cache_dir(), util::random_id());
+        let tar = format!("{}/run/build-{}-{}.tar", util::cache_dir(), std::process::id(), util::random_id());
         let file = match std::fs::File::create(tar.as_str()) {
             Ok(f) => f, Err(e) => {
                 return Err(format!("cannot create {}: {}", tar, e));
@@ -480,7 +480,9 @@ impl Build {
             return None;
         }
         let id = std::fs::read_to_string(format!("{}/{}", util::build_dir(), key)).ok()?;
-        if id.is_empty() || util::exists(util::layer_path(id.as_str()).as_str()) {
+        if id == "empty-v1" {
+            Some(String::new())
+        } else if !id.is_empty() && util::exists(util::layer_path(id.as_str()).as_str()) {
             Some(id)
         } else {
             None
@@ -673,7 +675,7 @@ impl Build {
                     if from.is_empty() {
                         let (id, entries) = self.context_layer(&list).map_err(|e| format!("line {}: {}", s.line, e))?;
                         key = format!("{} {}", key, id);
-                        let name = format!("ctx-{}", util::random_id());
+                        let name = format!("ctx-{}-{}", std::process::id(), util::random_id());
                         r.add("from", name.as_str());
                         packed = Some((name, entries));
                     } else {
@@ -727,7 +729,7 @@ impl Build {
                     let _ = std::fs::remove_file(temporary.as_str());
                 }
                 let id = made?;
-                util::write_file(format!("{}/{}", util::build_dir(), hash).as_str(), id.as_str())?;
+                util::write_file(format!("{}/{}", util::build_dir(), hash).as_str(), if id.is_empty() { "empty-v1" } else { id.as_str() })?;
                 id
             }
         };
@@ -787,7 +789,11 @@ fn empty_layer() -> Result<String, String> {
 }
 
 fn store(tar: &str) -> Result<String, String> {
-    if util::size_of(tar) <= 1024 {
+    let size = std::fs::metadata(tar).map_err(|e| format!("cannot read exported build layer {}: {}", tar, e))?.len();
+    if size < 1024 || size % 512 != 0 {
+        return Err(format!("incomplete build layer {} ({} bytes)", tar, size));
+    }
+    if size == 1024 {
         return Ok(String::new());
     }
     let id = std::crypto::sha256::file(tar)?;
@@ -983,4 +989,15 @@ fn ignore_patterns() {
     assert!(ignored("node_modules/a/b", &rules));
     assert!(ignored("x.md", &rules));
     assert!(!ignored("README.md", &rules));
+}
+
+#[test]
+fn a_missing_export_is_not_an_empty_layer() {
+    let path = format!("{}/{}.tar", std::env::temp_dir().display(), util::random_id());
+    assert!(store(path.as_str()).is_err());
+    std::fs::write(path.as_str(), vec![0u8; 512]).unwrap();
+    assert!(store(path.as_str()).is_err());
+    std::fs::write(path.as_str(), vec![0u8; 1024]).unwrap();
+    assert_eq!(store(path.as_str()).unwrap(), "");
+    std::fs::remove_file(path.as_str()).unwrap();
 }

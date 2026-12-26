@@ -455,6 +455,14 @@ pub fn sweep() -> u64 {
 }
 
 fn left_over(name: &str) -> bool {
+    // The export stays untouched for the entire RUN. Age alone does not mean the builder died.
+    if name.starts_with("build-") || name.starts_with("ctx-") {
+        if let Some(part) = name.split('-').nth(1) {
+            if let Ok(pid) = part.parse::<i64>() {
+                if pid > 1 && pid <= 2147483647 && util::alive(pid) { return false; }
+            }
+        }
+    }
     name.ends_with(".tmp") || name.ends_with(".swap") || name.ends_with(".log") || name.ends_with(".tar") || name.starts_with("ctx-") || name.starts_with("cp-")
 }
 
@@ -490,7 +498,7 @@ pub fn collect(everything: bool) -> u64 {
     }
     for f in util::files_in(util::store_dir().as_str()) {
         let path = format!("{}/{}", util::store_dir(), f);
-        if left_over(f.as_str()) || used.contains(&f.replace(".sqfs", "")) {
+        if f.starts_with("ctx-") || left_over(f.as_str()) || used.contains(&f.replace(".sqfs", "")) {
             continue;
         }
         free += util::size_of(path.as_str());
@@ -504,6 +512,9 @@ fn only_left_over_files_are_swept() {
     assert!(left_over("abc.sqfs.0123.tmp") && left_over("0123.tar") && left_over("ctx-1.sqfs"));
     assert!(!left_over("abc.sqfs") && !left_over("Image") && !left_over("scratch.sqfs"));
     assert!(!quiet_for("/no/such/file", 0));
+    assert!(!left_over(format!("build-{}-x.tar", std::process::id()).as_str()));
+    assert!(!left_over(format!("ctx-{}-x.sqfs", std::process::id()).as_str()));
+    assert!(left_over("build-0-x.tar"));
 }
 
 #[test]

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.4 (2026-12-26)
+
+- Keep active exports during concurrent image pulls and builds. A missing or truncated export stops the build instead of caching an empty layer. Rebuild old empty cache records once to verify them.
+
 ## 0.1.3 (2026-12-26)
 
 - Wait by name for detached containers without published ports. Repeated status checks no longer leave a thread per client. The 0.1.2 benchmarks cover foreground commands, not the detached cleanup path.
