@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.3 (2026-12-26)
+
+- Wait by name for detached containers without published ports. Repeated status checks no longer leave a thread per client. The 0.1.2 benchmarks cover foreground commands, not the detached cleanup path.
+
 ## 0.1.2 (2026-12-26)
 
 - Stop an on-demand microVM after the last detached `--rm` container exits, including natural exits. Protect concurrent starts and leave user-started microVMs running.
