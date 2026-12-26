@@ -1,20 +1,21 @@
 #!/usr/bin/env bash
-# Measures the times in docs/BENCHMARKS.md: medians in milliseconds on the clock, including the start of the command itself.
-# Usage: bench/bench.sh [BINARY] [RUNS]
+# Usage: bench/bench.sh [linack] [docker-context]. Pre-pull alpine:3 for both architectures in each runtime.
 set -euo pipefail
-L="${1:-$(dirname "$0")/../.clack-out/linack}"; N="${2:-15}"
-export LINACK_NO_UPDATE_CHECK=1
-if "$L" status >/dev/null; then echo "stop the warm microVM first: linack stop" >&2; exit 1; fi
-"$L" pull -q alpine:3.20 >/dev/null
-measure() {
-  local label="$1"; shift
-  for _ in $(seq "$N"); do perl -MTime::HiRes=time -e '$t = time; system(@ARGV) == 0 or die "failed"; printf "%.1f\n", (time - $t) * 1000' "$@" 2>/dev/null | tail -1; done | sort -n | awk -v l="$label" '{ v[NR] = $1 } END { printf "%-44s %8.1f ms  (%.1f to %.1f)\n", l, v[int((NR + 1) / 2)], v[1], v[NR] }'
+L="${1:-$(dirname "$0")/../.clack-out/linack}"
+T=$(mktemp -d); export LINACK_NO_UPDATE_CHECK=1 LINACK_DATA_DIR="$T/data"
+cleanup() { "$L" stop >/dev/null 2>&1 || true; rm -rf "$T"; }
+trap cleanup EXIT
+clack build --release "$(dirname "$0")/time.cl" -o "$T/time"
+run() {
+    local arch=$1 cpu=aarch64; shift
+    if [ "$arch" = amd64 ]; then cpu=x86_64; fi
+    echo "$arch: $*"
+    "$T/time" 11 "$cpu" "$@" --platform "linux/$arch" alpine:3 uname -m
 }
-measure "cold container, no network" "$L" run --rm --network none alpine:3.20 true
-measure "cold container" "$L" run --rm alpine:3.20 true
-"$L" info | grep 'rosetta *installed' >/dev/null && { "$L" pull -q --platform linux/amd64 alpine:3.20 >/dev/null; measure "cold container, x86-64" "$L" run --rm --platform linux/amd64 alpine:3.20 true; }
-"$L" start
-trap '"$L" stop' EXIT
-measure "warm container" "$L" run --rm alpine:3.20 true
-measure "warm container, x86-64" "$L" run --rm --platform linux/amd64 alpine:3.20 true
-measure "command in the warm microVM" "$L" exec true
+for arch in arm64 amd64; do run "$arch" "$L" run --rm --cold; done
+echo 'Start VM'
+"$T/time" 1 - "$L" start
+for arch in arm64 amd64; do
+    run "$arch" "$L" run --rm
+    if [ -n "${2:-}" ]; then run "$arch" docker --context "$2" run --rm; fi
+done

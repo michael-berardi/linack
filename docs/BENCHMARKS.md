@@ -1,42 +1,30 @@
-# Benchmarks
+# Linux containers on an Apple M5 Max
 
-Measured on an Apple M5 Max with macOS 27.0.1 on 2026-12-26. Both tools ran stock on the same computer with the same `alpine:3` image downloaded beforehand.
+Linack 0.1.1 and stock Colima 0.10.3 on macOS 27.0.1, 2026-12-26. Each command starts a fresh `alpine:3` container, prints `uname -m` and exits. Both architectures were already downloaded. Wall-clock times include command startup and output; a wrong architecture or nonzero exit stops the benchmark.
 
-## Linack 0.1.0 vs stock Colima 0.10.3
-
-Colima 0.10.3 ran with its stock Apple Virtualization and Rosetta setup (`colima start --arch aarch64 --vm-type vz --vz-rosetta --cpu 2 --memory 2 --disk 10` for the cold start, and the stock running `default` profile via `docker run --rm alpine:3 uname -m` for warm container runs). Linack 0.1.0 ran stock (`linack start --cpus 2 --memory 2048` for the warm VM start, and `linack run --rm alpine:3 uname -m` for cold and warm runs). Only CPU count (2) and memory (2 GB) were matched on cold start.
-
-| Workload (`alpine:3`, Apple M5 Max) | Linack 0.1.0 | Stock Colima 0.10.3 | Ratio |
+| Median of 11 runs | Linack | Docker on Colima | Speed ratio |
 | --- | ---: | ---: | ---: |
-| Cold VM start (2 CPU, 2 GB) | 608 ms | 23,024 ms | 37.9x faster |
-| Cold ephemeral container (`arm64`) | 468 ms | 23,024 ms+ | 49x faster |
-| Cold ephemeral container (`amd64` Rosetta) | 422 ms | 23,024 ms+ | 54x faster |
-| Warm container (`arm64`, median of 11) | 7 ms | 171 ms | 24.4x faster |
-| Warm container (`amd64`, median of 11) | 11 ms | 167 ms | 15.2x faster |
-| Installed binaries on disk | 0.9 MB | 127 MB | 141x smaller |
+| Warm VM, arm64 | 6.584 ms | 143.772 ms | 21.8× |
+| Warm VM, x86-64 | 10.717 ms | 148.642 ms | 13.9× |
+| Cold ephemeral VM, arm64 | 421.686 ms | — | — |
+| Cold ephemeral VM, x86-64 | 405.708 ms | — | — |
 
-Colima's installed binaries are `colima` (10 MB) + `lima` (79 MB) + `lima-additional-guestagents` (38 MB) = 127 MB, plus a 100 GiB default sparse VM disk (43 GB in `~/.colima` on the test machine). Linack is one 900 KB binary plus 86 MB of cached Alpine boot files and images in `~/.cache/linack`.
+Linack used its defaults (4 CPUs, 2 GiB). Colima used the running default profile (4 CPUs, 4 GiB) with Docker 29.9.2. Both use Apple virtualization and Rosetta for x86-64. Only `--platform` and the Docker context selected a target. The warm comparison includes Docker's daemon on Colima; Linack has no Docker service, Compose or private registry support. `linack start` took 668 ms once. Starting a persistent Docker service is not the same workload as running an ephemeral container, so there is no cold speed ratio.
 
-## Detailed Linack timings
+The signed Linack binary is 939,664 bytes. It needs Alpine boot files (about 70 MiB cached) and the images you use. Colima's installed components were 10 MB for Colima, 79 MB for Lima and 38 MB for additional guest agents, excluding Docker, QEMU, images and writable disks. These are not total disk requirements.
 
-Median of 11 runs (7 for cold), min to max in brackets, `alpine:3`:
+## Reproduce
 
-```text
-cold container, arm64                           468 ms  (424 to 627)
-cold container, amd64 (Rosetta)                 422 ms  (387 to 463)
-warm VM start (2 CPU, 2 GB)                     608 ms
-warm container, arm64                             7 ms  (6 to 10)
-warm container, amd64 (Rosetta)                  11 ms  (10 to 14)
-```
+Start the Colima VM, pull `alpine:3` for both `linux/arm64` and `linux/amd64` with both runtimes, then run `bench/bench.sh "$(command -v linack)" colima` with Clack 0.10.0. Omit the context to time just Linack. `--cold` forces one VM per command; warm trials share a VM. The test stops its own VM at exit.
 
-Stock Colima 0.10.3 (`docker run --rm alpine:3 uname -m`, median of 11):
+Raw observations in microseconds, in order:
 
 ```text
-cold start (2 CPU, 2 GB, 10 GB disk)          23024 ms
-warm container, arm64                           171 ms  (149 to 333)
-warm container, amd64 (Rosetta)                 167 ms  (149 to 218)
+cold arm64   [694857, 439960, 423325, 463172, 387187, 429824, 421686, 412704, 375637, 396561, 405569]
+cold x86-64  [435770, 386686, 397623, 405708, 423841, 389735, 411197, 402741, 381854, 429034, 416076]
+start        [667593]
+warm arm64   [9415, 6620, 6899, 5778, 5424, 6584, 6055, 6695, 7146, 5689, 5977]
+Colima arm64 [265830, 143772, 162142, 150927, 154206, 129521, 139405, 149846, 128950, 141823, 137590]
+warm x86-64  [13930, 10550, 10790, 11036, 10265, 9987, 10717, 11056, 10276, 10690, 11420]
+Colima x86-64 [139838, 148847, 137409, 133216, 136891, 141040, 148642, 150665, 151327, 158156, 171926]
 ```
-
-An idle warm Linack microVM had a memory footprint of 181 MB (macOS `footprint`), and the owning `linack` process 19 MB.
-
-Repeat Linack's suite with `bench/bench.sh`.

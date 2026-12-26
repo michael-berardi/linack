@@ -109,9 +109,10 @@ static i64 num(const char *s) { i64 v = 0; int neg = *s == '-'; if (neg) s++; wh
 static i64 oct(const char *s) { i64 v = 0; while (*s >= '0' && *s <= '7') v = v * 8 + (*s++ - '0'); return v; }
 
 static u8 arena[ARENA] __attribute__((aligned(16)));
-static u64 used;
+// Per-entry scratch grows up; hard-link records needed throughout one archive grow down.
+static u64 used, limit = ARENA;
 static void fatal(const char *why);
-static void *alloc(u64 n) { n = (n + 15) & ~15ul; if (n > ARENA - used) fatal("the guest agent is out of memory"); void *p = arena + used; used += n; return p; }
+static void *alloc(u64 n) { n = (n + 15) & ~15ul; if (n > limit - used) fatal("the guest agent is out of memory"); void *p = arena + used; used += n; return p; }
 
 static char *put_num(char *p, i64 v) { char t[24]; int n = 0; if (v < 0) { *p++ = '-'; v = -v; } do t[n++] = (char)('0' + v % 10); while (v /= 10); while (n) *p++ = t[--n]; *p = 0; return p; }
 // Joins texts up to a final NULL.
@@ -208,6 +209,15 @@ static void pax_add(const char *key, const void *v, u64 n) {
 }
 struct seen { u64 dev, ino; const char *path; struct seen *next; };
 static struct seen *seen_list[1024];
+static struct seen *remember_link(const char *path) {
+    u64 len = strlen(path) + 1, bytes = (sizeof(struct seen) + len + 15) & ~15ul;
+    if (bytes > limit - used) fatal("too many hard links in the archive");
+    limit -= bytes;
+    struct seen *entry = (struct seen *)(arena + limit);
+    memcpy(entry + 1, path, len);
+    entry->path = (const char *)(entry + 1);
+    return entry;
+}
 
 // Writes what `dir`/`name` is under the archive name `as`. `layer`: overlay marks become the whiteouts of an image layer.
 static void tar_node(int dir, const char *name, const char *as, int layer);
@@ -217,9 +227,11 @@ static void tar_children(int fd, const char *as, int layer) {
         for (i64 at = 0; at < n;) {
             struct dent *d = (struct dent *)(buf + at); at += d->len;
             if (eq(d->name, ".") || eq(d->name, "..")) continue;
+            u64 mark = used;
             const char *sub = *as ? cat(as, "/", d->name, NULL) : cat(d->name, NULL);
-            if (layer && (eq(sub, "etc/resolv.conf") || eq(sub, "etc/hosts") || eq(sub, "etc/hostname"))) continue;
-            tar_node(fd, d->name, sub, layer);
+            if (!layer || !(eq(sub, "etc/resolv.conf") || eq(sub, "etc/hosts") || eq(sub, "etc/hostname")))
+                tar_node(fd, d->name, sub, layer);
+            used = mark;
         }
     if (n < 0) fatal(cat("cannot read ", *as ? as : "/", ": ", reason(n), NULL));
 }
@@ -241,7 +253,7 @@ static void tar_node(int dir, const char *name, const char *as, int layer) {
         struct seen **b = &seen_list[(s.ino ^ s.dev) & 1023], *x = *b;
         while (x && (x->ino != s.ino || x->dev != s.dev)) x = x->next;
         if (x) { type = '1'; link = (char *)x->path; }
-        else { x = alloc(sizeof *x); x->dev = s.dev; x->ino = s.ino; x->path = as; x->next = *b; *b = x; }
+        else { x = remember_link(as); x->dev = s.dev; x->ino = s.ino; x->next = *b; *b = x; }
     }
     int fd = -1;
     if (type == '0' || type == '5') { fd = (int)openat_(dir, name, O_CLOEXEC | O_NOFOLLOW | (type == '5' ? O_DIRECTORY : 0), 0); if (fd < 0) fatal(cat("cannot open ", as, ": ", reason(fd), NULL)); }
@@ -272,16 +284,12 @@ static void tar_node(int dir, const char *name, const char *as, int layer) {
     }
     if (type == '5') {
         if (layer && opaque) tar_head(cat(as, "/.wh..wh..opq", NULL), '0', 0, 0, 0, 0, s.mtime, "", 0);
-        // A hard-link name must outlive this folder's scratch memory, so only a tree without such links gives it back.
-        u64 mark = used; int linked = 0;
         tar_children(fd, as, layer);
-        for (int i = 0; i < 1024 && !linked; i++) if (seen_list[i]) linked = 1;
-        if (!linked) used = mark;
     }
     close_(fd);
 }
 static void tar_begin(int fd) { tar_fd = fd; tar_buf = alloc(FRAME); pax = alloc(FRAME * 4 + 64); tar_n = 0; }
-static void tar_end(void) { static const u8 zero[1024]; tar_out(zero, 1024); tar_flush(); }
+static void tar_end(void) { static const u8 zero[1024]; tar_out(zero, 1024); tar_flush(); limit = ARENA; memset(seen_list, 0, sizeof seen_list); }
 
 // ---- Tar input, for files copied into a container. Names are relative to the folder `dir`. ----
 static void tar_in(int dir) {

@@ -1,17 +1,17 @@
 # Linack
 
-Linack runs Linux containers and x86-64 Linux programs on Apple silicon Macs. Each run gets its own small virtual machine, ready in under half a second and gone when the command ends.
+Linack ran an arm64 Linux container on Apple silicon in 6.6 ms with a warm VM, 21.8× faster than Docker on stock Colima at 144 ms.
 
-Testing on Linux from a Mac usually means a 127 MB toolchain, gigabytes of virtual disks, and a 23-second cold VM start that stays in memory all day. Linack is one 900 KB binary with nothing running between commands. It reads ordinary Dockerfiles, pulls standard public images, runs x86-64 binaries through Rosetta, and keeps working when a VPN is on.
+One 0.9 MB program starts a small Linux VM for your command and shuts it down when the command exits. No background service is required. For a test suite, keep a VM warm with `linack start` and stop it with `linack stop`.
 
-| Workload (alpine:3, Apple M5 Max) | Linack 0.1.0 | Stock Colima 0.10.3 |
+| Workload (alpine:3, Apple M5 Max) | Linack 0.1.1 | Stock Colima 0.10.3 |
 | --- | ---: | ---: |
-| Installed binaries | 0.9 MB | 127 MB |
-| Cold VM start | 608 ms | 23,024 ms |
-| Warm arm64 container (median) | 7 ms | 171 ms |
-| Warm x86-64 container (median) | 11 ms | 167 ms |
+| Warm arm64 container | 6.6 ms | 144 ms |
+| Warm x86-64 container | 10.7 ms | 149 ms |
+| Cold arm64 container, including VM startup | 422 ms | — |
+| Cold x86-64 container, including VM startup | 406 ms | — |
 
-Measured on one Mac with macOS 27; [details](docs/BENCHMARKS.md).
+Medians of 11 runs with images already downloaded. The first run also needs Linux boot files. [Raw timings and setup](docs/BENCHMARKS.md).
 
 ## Install
 

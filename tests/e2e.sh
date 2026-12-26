@@ -56,6 +56,13 @@ D
 is "built image" "$("$L" run --rm e2e | tr '\n' ' ')" "hi there me Dockerfile a.txt list who 65534 640 2 0 "
 "$L" build -t e2e --build-arg WHO=me . 2>&1 >/dev/null | grep -c '^      cached' >"$W/n"; is "second build comes from the cache" "$(tr -d ' ' <"$W/n")" 6
 printf 'FROM alpine:3.20\nRUN exit 9\n' >bad; "$L" build -t bad -f bad . >/dev/null 2>&1; is "failing build" $? 125
+# Over 64 MiB of cumulative xattr scratch. Hard-link targets must survive each rewind.
+cat >many <<'D'
+FROM alpine:3.20
+RUN mkdir /left /right /many && echo first >/left/file && ln /left/file /right/other && seq 1 1500 | xargs -n 100 sh -c 'cd /many; touch "$@"' sh
+D
+"$L" build -t many -f many . > /dev/null 2>"$W/many.log"; is "large layer export" $? 0
+is "large layer count and cross-folder hard link" "$("$L" run --rm many sh -c 'test /left/file -ef /right/other && cat /right/other && ls /many | wc -l' | xargs)" "first 1500"
 cd - >/dev/null
 
 "$L" start >/dev/null; is "warm start" $? 0

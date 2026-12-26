@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.1 (2026-12-26)
+
+- Dockerfile builds and file copies reuse temporary memory after every archive entry. Large package installs no longer exhaust the guest agent’s 64 MiB arena. Hard links across folders keep their original target.
+
 ## 0.1.0 (2026-12-26)
 
 First release.

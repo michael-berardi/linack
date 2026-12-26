@@ -10,7 +10,7 @@ use std::process:: {
     Command, Stdio
 };
 
-pub const VERSION: &str = "0.1.0";
+pub const VERSION: &str = "0.1.1";
 
 const AGENT: &str = "linack-update-check";
 const DAY: u64 = 86400;
