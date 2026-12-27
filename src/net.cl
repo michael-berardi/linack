@@ -230,6 +230,8 @@ fn targets(h: &Vec<u8>) -> Vec<String> {
 
 extern "C" {
     #[axiom]
+    fn lk_lookup(name:String,v6:i64,out:&mut Vec<u8>)->i64;
+    #[axiom]
     fn lk_echo(fd:i64,h:&Vec<u8>);
     #[axiom]
     fn lk_relay(a:i64,b:i64,udp:i64);
@@ -295,6 +297,26 @@ fn send_packet(fd: i64, data: &Vec<u8>, tcp: bool) -> bool {
     util::write_fd(fd, &m)
 }
 
+fn native_answer(q:&Vec<u8>)->Option<Vec<u8>> {
+    if std::env::consts::OS!="macos" || q.len()<17 || q[2]&248!=0 || q[4]!=0 || q[5]!=1 {return None;}
+    let name=question(q);
+    if name.is_empty() || !name.chars().all(|x|x.is_ascii_alphanumeric() || "-_.".contains(x)) {return None;}
+    let at=13+name.len();
+    if at+5>q.len() || q[at]!=0 || q[at+1]!=0 || !matches!(q[at+2],1|28) || q[at+3]!=0 || q[at+4]!=1 {return None;}
+    let v6=q[at+2]==28;let width=if v6 {16}else{4};let mut bytes=Vec::new();
+    let count=unsafe {lk_lookup(format!("{}.",name),if v6 {1}else{0},&mut bytes)};
+    let mut reply=q[..at+5].to_vec();reply[2]=129;reply[3]=if count<0 {130}else{128};
+    for i in 6..12 {reply[i]=0;}
+    if count>0 {
+        reply[7]=count as u8;
+        for address in bytes.chunks(width) {
+            util::append(&mut reply,&vec![192u8,12,0,q[at+2],0,1,0,0,0,0,0,width as u8]);
+            util::append(&mut reply,&address.to_vec());
+        }
+    }
+    Some(reply)
+}
+
 fn dns(fd: i64, tcp: bool) {
     let Some(rows) = packet(fd, false) else { return; };
     let table = format!("10.0.2.2 host.linack.internal host.docker.internal\n{}", String::from_utf8_lossy(&rows).to_string());
@@ -303,6 +325,10 @@ fn dns(fd: i64, tcp: bool) {
     while let Some(query) = packet(fd, tcp) {
         if let Some(a) = local_answer(&query, table.as_str()) {
             if !send_packet(fd, &a, tcp) { break; }
+            continue;
+        }
+        if let Some(a)=native_answer(&query) {
+            if !send_packet(fd,&a,tcp) {break;}
             continue;
         }
         let resolvers=host_dns_servers(question(&query).as_str());

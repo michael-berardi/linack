@@ -59,6 +59,23 @@ int64_t lk_send_dgram(int64_t fd, const ClackVec *data) {
     return k < 0 ? -1 : 0;
 }
 
+// System address lookup delegates split DNS, interface policy, VPN changes
+// and positive/negative caching to the native resolver, not a private TTL cache.
+int64_t lk_lookup(ClackString name,int64_t v6,ClackVec *out) {
+    ClackCStr host; if (!clack_cstr_open(&host,name)) return -1;
+    struct addrinfo hints={.ai_family=AF_UNSPEC,.ai_socktype=SOCK_STREAM},*list=NULL;
+    int rc=getaddrinfo(host.p,NULL,&hints,&list);clack_cstr_close(&host);
+    if (rc) return rc==EAI_NONAME ? 0:-1;
+    size_t width=v6?16:4;clack_vec_reserve(out,8*width);
+    for (struct addrinfo *a=list;a && out->len<8*width;a=a->ai_next) {
+        if (a->ai_family!=(v6?AF_INET6:AF_INET)) continue;
+        if (v6 && ((struct sockaddr_in6 *)a->ai_addr)->sin6_scope_id) continue;
+        const void *address=v6?(void *)&((struct sockaddr_in6 *)a->ai_addr)->sin6_addr:(void *)&((struct sockaddr_in *)a->ai_addr)->sin_addr;
+        memcpy((uint8_t *)out->data+out->len,address,width);out->len+=width;
+    }
+    freeaddrinfo(list);return out->len/width;
+}
+
 // Unprivileged datagram ICMP only. Confirm the exact target, id, sequence and payload.
 void lk_echo(int64_t fd,const ClackVec *h) {
     uint16_t size; uint8_t query[4096],reply[4200];

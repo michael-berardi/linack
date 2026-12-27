@@ -388,6 +388,7 @@ is 'Node on ephemeral port' "$(curl --retry 12 --retry-delay 1 --retry-all-error
 "$L" run -d --name python -p 8080 python:3.12-alpine python -m http.server 8080 >/dev/null
 pyhost=$("$L" port python | awk '{print $3}')
 has 'Python HTTP server' "$(curl --retry 12 --retry-all-errors --retry-delay 1 --max-time 3 -fsS "http://$pyhost" 2>/dev/null)" 'Directory listing'
+has "system resolver A lookup" "$("$L" exec python python -c 'import socket;print(socket.gethostbyname("example.com"))')" .
 "$L" exec -i python python - "${pyhost##*:}" <<'PY'
 import socket,sys
 s=[socket.create_connection(('host.docker.internal',int(sys.argv[1])),timeout=5) for _ in range(36)]
