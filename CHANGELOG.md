@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.2 (2026-12-27)
+
+- Move inline `gitleaks:allow` annotations in vendored `platform/zstd/zstddeclib.c` onto the exact `data_key_lo`/`data_key_hi` AVX-512 `_mm512_srli_epi64` lines so `oss_release_audit.py --leaks` passes cleanly.
+
 ## 0.2.1 (2026-12-27)
 
 - Annotate two upstream AVX-512 XXH3 intrinsic lines in vendored `platform/zstd/zstddeclib.c` so secret scanners do not false-positive on `_mm512_loadu_si512(secret)`.
