@@ -1,15 +1,18 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 (2026-12-27)
+
+Before upgrading, back up important data and shut down any warm Linack VMs you own with the previous binary. Start them again after upgrading to load the new guest agent. The first start of an older profile or Linux volume may need space for a second copy during journal migration.
 
 - Start an official BuildKit worker on demand for the Engine docker driver. Support Docker Buildx and Compose builds, multi-platform loads, and the docker-container driver. Stop the owned worker and remove registry staging files when the adapter exits normally.
 - Store nonzero SquashFS data blocks with LZ4 when smaller and overlap config verification with layer downloads. Older uncompressed image layers remain readable.
 - Isolate default and named container networks, allow identical container ports in separate namespaces, and forward ICMPv6 echo through the Mac.
-
 - Retain detached writable changes through container stop/start, support stopped copies and `commit`, and add pause, resume, output attach, `--init`, cgroup limits, restart policies, detached PTYs and rolling logs. Retained containers persist across VM shutdown on a journaled profile disk. Unjournaled disks are copied and checked before replacement.
 - Add named networks and DNS, real upstream TCP refusal, bounded guest flow tables, ephemeral and UDP port publishing, dynamic warm shares and Linux-owned database volumes. Save explicit VM shape settings.
 - Add registry credentials, tag/push/save/load/inspect, built-in zstd decoding, heredocs, build mounts, ADD archives and URLs, streaming build exports, a Compose subset and an optional foreground Docker API adapter. See the architecture guide for limits.
 - Fix VM, input, update, layer and archive handling. Mark caches with `CACHEDIR.TAG`, sweep stale work and apply a throttled 4 GiB rootfs eviction target by default. This can remove unused local images; `LINACK_MAX_CACHE_BYTES=0` disables automatic size eviction.
+- Add a smaller boot image for cold commands, sparse image layers and parallel independent build stages. [Timings and storage measurements](docs/BENCHMARKS.md) compare two development builds, not the previous release.
+- The Docker API adapter is a subset. Host networking, live network attachment and full Compose YAML support remain unavailable. See [compatibility and limits](docs/ARCHITECTURE.md).
 
 ## 0.1.4 (2026-12-26)
 
