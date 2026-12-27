@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Start an official BuildKit worker on demand for the Engine docker driver. Support Docker Buildx and Compose builds, multi-platform loads, and the docker-container driver. Stop the owned worker and remove registry staging files when the adapter exits normally.
+
 - Retain detached writable changes through container stop/start, support stopped copies and `commit`, and add pause, resume, output attach, `--init`, cgroup limits, restart policies, detached PTYs and rolling logs. VM shutdown still discards containers.
 - Add named networks and DNS, real upstream TCP refusal, bounded guest flow tables, ephemeral and UDP port publishing, dynamic warm shares and Linux-owned database volumes. Save explicit VM shape settings.
 - Add registry credentials, tag/push/save/load/inspect, built-in zstd decoding, heredocs, build mounts, ADD archives and URLs, streaming build exports, a Compose subset and an optional foreground Docker API adapter. See the architecture guide for limits.

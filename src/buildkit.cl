@@ -693,19 +693,14 @@ fn mirror_manifest_for(reg: &RegState, repo: &str, reference: &str) -> Option<(S
         let g = reg.lock().unwrap();
         (g.work.clone(), g.want_platforms.clone())
     };
-    let full = if reference.starts_with("sha256:") {
-        format!("docker.io/{}@{}", repo, reference)
-    } else {
-        format!("docker.io/{}:{}", repo, reference)
-    };
-    let all = oci::all();
-    let mut matches: Vec<oci::Image> = Vec::new();
-    for img in all {
-        if img.name == full || (reference.starts_with("sha256:") && img.digest == reference) {
-            matches.push(img);
-        }
+    // A reconstructed layer tar has a different digest from the original.
+    // Let upstream serve digest-pinned bases unless we have the exact bytes.
+    if reference.starts_with("sha256:") { return None; }
+    let full = format!("docker.io/{}:{}", repo, reference);
+    let mut matches = Vec::new();
+    for p in ["linux/arm64", "linux/amd64"] {
+        if let Ok(Some(i)) = oci::find(full.as_str(), p) { matches.push(i); }
     }
-    if matches.is_empty() { return None; }
     let need_plats = if want_plats.is_empty() { vec![oci::native_platform()] } else { want_plats };
     for wp in &need_plats {
         if !matches.iter().any(|i| i.platform == *wp) {
@@ -739,7 +734,7 @@ fn mirror_manifest_for(reg: &RegState, repo: &str, reference: &str) -> Option<(S
                 };
                 let sz = util::size_of(tmp.as_str());
                 let dst = format!("{}/{}", mdir, h);
-                let _ = std::fs::rename(tmp.as_str(), dst.as_str());
+                std::fs::rename(tmp.as_str(), dst.as_str()).ok()?;
                 reg.lock().unwrap().exported_layers.insert(lid.clone(), (h.clone(), sz));
                 (h, sz)
             };
@@ -753,7 +748,7 @@ fn mirror_manifest_for(reg: &RegState, repo: &str, reference: &str) -> Option<(S
         let cfg = oci::config_json_of(img, &diff_ids).to_string();
         let cfg_hex = std::crypto::sha256::str(cfg.as_str());
         let cfg_path = format!("{}/{}", mdir, cfg_hex);
-        if std::fs::write(cfg_path.as_str(), cfg.as_bytes()).is_err() { return None; }
+        util::write_file(cfg_path.as_str(), cfg.as_str()).ok()?;
         let man = json!({
             "schemaVersion": 2,
             "mediaType": "application/vnd.oci.image.manifest.v1+json",
@@ -766,7 +761,7 @@ fn mirror_manifest_for(reg: &RegState, repo: &str, reference: &str) -> Option<(S
         }).to_string();
         let man_hex = std::crypto::sha256::str(man.as_str());
         let man_path = format!("{}/man-{}", mdir, man_hex);
-        let _ = std::fs::write(man_path.as_str(), man.as_bytes());
+        util::write_file(man_path.as_str(), man.as_str()).ok()?;
         let arch = img.platform.strip_prefix("linux/").unwrap_or("arm64");
         manifest_descs.push(json!({
             "mediaType": "application/vnd.oci.image.manifest.v1+json",
@@ -791,7 +786,7 @@ fn mirror_manifest_for(reg: &RegState, repo: &str, reference: &str) -> Option<(S
     }).to_string();
     let idx_hex = std::crypto::sha256::str(idx.as_str());
     let idx_path = format!("{}/idx-{}", mdir, idx_hex);
-    let _ = std::fs::write(idx_path.as_str(), idx.as_bytes());
+    util::write_file(idx_path.as_str(), idx.as_str()).ok()?;
     Some((
         "application/vnd.oci.image.index.v1+json".to_string(),
         format!("sha256:{}", idx_hex),
@@ -930,10 +925,17 @@ fn reg_serve_conn(fd: i64, reg: RegState) {
             (g.work.clone(), g.token.clone())
         };
         let load_prefix = format!("linack-load-{}/", token);
+        let mirror_prefix = format!("linack-mirror-{}/", token);
         let ok = if path == "/v2/" || path == "/v2" {
             let _ = reg_read_body(fd, size, chunked, None);
             reg_reply(fd, 200, "", "application/json", b"{}", head)
         } else if let Some(rest) = path.strip_prefix("/v2/") {
+            let mirror = rest.strip_prefix(mirror_prefix.as_str());
+            if mirror.is_none() && !rest.starts_with(load_prefix.as_str()) {
+                let _ = reg_404(fd, "NAME_UNKNOWN", head);
+                break;
+            }
+            let rest = mirror.unwrap_or(rest);
             if let Some((repo, tail)) = rest.split_once("/blobs/uploads/") {
                 reg_handle_upload(fd, method, repo, tail, query, size, chunked, head, work.as_str(), load_prefix.as_str())
             } else if let Some((repo, dig)) = rest.split_once("/blobs/") {
@@ -980,7 +982,7 @@ fn start_registry() -> Result<RegState, String> {
     for folder in ["blobs", "manifests", "uploads"] { util::make_dir(format!("{}/{}", work, folder).as_str())?; }
     let state: RegState = Arc::new(Mutex::new(RegInner {
         port,
-        token: util::random_id(),
+        token: format!("{}{}{}", util::random_id(), util::random_id(), util::random_id()),
         work,
         jobs: HashMap::new(),
         want_platforms: Vec::new(),
@@ -1173,7 +1175,8 @@ fn rewrite_solve_response(msg: &[u8], rw: &SolveRewrite, reg: &RegState) -> Vec<
             let mut vp = vstart;
             if let Some(len) = pb_read_varint(msg, &mut vp) {
                 let (k, mut v) = pb_parse_map_entry(&msg[vp..(vp + len as usize)]);
-                if k == "image.name" && !rw.orig_names.is_empty() {
+                if k == "image.name" {
+                    if rw.orig_names.is_empty() { continue; }
                     v = rw.orig_names.clone();
                 }
                 entries.push((k, v));
@@ -1232,6 +1235,7 @@ fn sanitize_vertex_names(msg: &[u8], replacements: &Vec<(String, String)>) -> Ve
                             for (from, to) in replacements {
                                 if s.contains(from.as_str()) {
                                     s = s.replace(from.as_str(), to.as_str());
+                                    s = s.replace("pushing manifest for ", "loading image ");
                                     changed = true;
                                 }
                             }
@@ -1259,6 +1263,31 @@ pub struct Buildkit {
 }
 
 impl Buildkit {
+    // The Engine owns only the worker it labelled, never an arbitrary
+    // container with the same name. The named cache volume survives exit.
+    fn remove_worker(owner: &str) -> Result<(), String> {
+        let session = vm::Session { profile: "default".to_string() };
+        if !crate::containers(&session)?.iter().any(|c| c[0] == CONTAINER_NAME) { return Ok(()); }
+        let meta = crate::metadata(&session, CONTAINER_NAME)?;
+        let label = meta["Config"]["Labels"]["io.linack.buildkit.owner"].as_str().unwrap_or("");
+        if label.is_empty() || (!owner.is_empty() && owner != label) {
+            return Err(format!("container name {} already in use", CONTAINER_NAME));
+        }
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let out = Command::new(exe).env("LINACK_NO_UPDATE_CHECK", "1").args(["rm", "-f", CONTAINER_NAME]).output().map_err(|e|e.to_string())?;
+        if !out.status.success() { return Err(String::from_utf8_lossy(&out.stderr).to_string()); }
+        Ok(())
+    }
+
+    pub fn shutdown(&self) {
+        let mut guard = self.gate.lock().unwrap();
+        if let Some(reg) = guard.take() {
+            let work = reg.lock().unwrap().work.clone();
+            if let Err(e) = Buildkit::remove_worker(work.as_str()) { eprintln!("linack: {}", e); }
+            let _ = std::fs::remove_dir_all(std::path::Path::new(work.as_str()));
+        }
+    }
+
     pub fn new() -> Arc<Buildkit> {
         Arc::new(Buildkit { gate: Mutex::new(None) })
     }
@@ -1294,9 +1323,9 @@ impl Buildkit {
             *guard = Some(r.clone());
             r
         };
-        let (port, work) = {
+        let (port, work, token) = {
             let g = reg.lock().unwrap();
-            (g.port, g.work.clone())
+            (g.port, g.work.clone(), g.token.clone())
         };
         let image = std::env::var("LINACK_BUILDKIT_IMAGE").unwrap_or(DEFAULT_IMAGE.to_string());
         oci::need(image.as_str(), "linux/arm64", false)?;
@@ -1306,17 +1335,18 @@ impl Buildkit {
             "[\"linux/arm64\"]"
         };
         let toml = format!(
-            "[worker.oci]\n  enabled = true\n  platforms = {}\n  snapshotter = \"overlayfs\"\n[worker.containerd]\n  enabled = false\n[registry.\"10.0.2.2:{}\"]\n  http = true\n[registry.\"docker.io\"]\n  mirrors = [\"10.0.2.2:{}\"]\n",
-            plats, port, port
+            "[worker.oci]\n  enabled = true\n  platforms = {}\n  snapshotter = \"overlayfs\"\n[worker.containerd]\n  enabled = false\n[registry.\"10.0.2.2:{}\"]\n  http = true\n[registry.\"docker.io\"]\n  mirrors = [\"10.0.2.2:{}/linack-mirror-{}\"]\n",
+            plats, port, port, token
         );
         let cfg_path = format!("{}/buildkitd.toml", work);
         std::fs::write(cfg_path.as_str(), toml.as_bytes()).map_err(|e| e.to_string())?;
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-        let _ = Command::new(&exe).env("LINACK_NO_UPDATE_CHECK", "1").args(["rm", "-f", CONTAINER_NAME]).output();
+        Buildkit::remove_worker("")?;
         let out = Command::new(&exe)
             .env("LINACK_NO_UPDATE_CHECK", "1")
             .args([
                 "run", "-d", "--name", CONTAINER_NAME, "--privileged", "--pull", "never",
+                "--label", format!("io.linack.buildkit.owner={}", work).as_str(),
                 "-v", format!("{}:/var/lib/buildkit", STATE_VOLUME).as_str(),
                 "-v", format!("{}:/etc/buildkit/buildkitd.toml:ro", cfg_path).as_str(),
                 "--entrypoint", "/bin/sh",
@@ -1391,11 +1421,12 @@ pub fn handle_session(client_fd: i64, req_headers: &Vec<(String, String)>, bk: &
     }
 
     // Track outbound flow-control windows (conn, stream 1)
-    let send_win: Arc<Mutex<(i64, i64)>> = Arc::new(Mutex::new((65535, 65535)));
+    let send_win: Arc<Mutex<(i64, i64, bool)>> = Arc::new(Mutex::new((65535, 65535, false)));
     let wlock_r = write_lock.clone();
     let swin_r = send_win.clone();
     let reader = std::thread::spawn(move || {
         let mut grpc_buf: Vec<u8> = Vec::new();
+        let mut initial = 65535;
         while let Some(f) = h2_read_frame(bk_fd) {
             if f.ftype == 4 && (f.flags & 1) == 0 {
                 // SETTINGS -> check INITIAL_WINDOW_SIZE (id 4) and ACK
@@ -1406,7 +1437,7 @@ pub fn handle_session(client_fd: i64, req_headers: &Vec<(String, String)>, bk: &
                         | ((f.payload[i + 4] as u32) << 8) | (f.payload[i + 5] as u32);
                     if id == 4 {
                         let mut w = swin_r.lock().unwrap();
-                        w.1 += (val as i64) - 65535;
+                        w.1 += (val as i64) - initial; initial = val as i64;
                     }
                     i += 6;
                 }
@@ -1432,6 +1463,7 @@ pub fn handle_session(client_fd: i64, req_headers: &Vec<(String, String)>, bk: &
                     let raw = pb_decode_bytes_msg(&grpc_buf[5..(5 + mlen)]);
                     grpc_buf.drain(0..(5 + mlen));
                     if !raw.is_empty() && !util::write_fd(client_fd, &raw) {
+                        swin_r.lock().unwrap().2 = true;
                         util::no_more(bk_fd);
                         return;
                     }
@@ -1443,7 +1475,8 @@ pub fn handle_session(client_fd: i64, req_headers: &Vec<(String, String)>, bk: &
                 break;
             }
         }
-        util::no_more(client_fd);
+        swin_r.lock().unwrap().2 = true;
+        util::hang_up(client_fd);
     });
 
     // Forward client raw HTTP/2 bytes -> BytesMessage DATA frames on stream 1
@@ -1458,6 +1491,7 @@ pub fn handle_session(client_fd: i64, req_headers: &Vec<(String, String)>, bk: &
         while off < framed.len() {
             let take = loop {
                 let mut w = send_win.lock().unwrap();
+                if w.2 { break 0; }
                 let avail = if w.0 < w.1 { w.0 } else { w.1 };
                 if avail > 0 {
                     let left = framed.len() - off;
@@ -1470,7 +1504,7 @@ pub fn handle_session(client_fd: i64, req_headers: &Vec<(String, String)>, bk: &
                 drop(w);
                 std::time::sleep_ms(1);
             };
-            if !h2_write_frame(bk_fd, &write_lock, 0, 0, 1, &framed[off..(off + take)]) {
+            if take == 0 || !h2_write_frame(bk_fd, &write_lock, 0, 0, 1, &framed[off..(off + take)]) {
                 off = framed.len() + 1;
                 break;
             }
@@ -1555,8 +1589,7 @@ pub fn handle_grpc(client_fd: i64, bk: &Arc<Buildkit>) -> Result<(), String> {
                 let reps: Vec<(String, String)> = {
                     let g = reg_r.lock().unwrap();
                     g.jobs.values()
-                        .filter(|j| !j.orig_names.is_empty())
-                        .map(|j| (j.internal_ref.clone(), j.orig_names.clone()))
+                        .map(|j| (j.internal_ref.clone(), if j.orig_names.is_empty() { "local image".to_string() } else { j.orig_names.clone() }))
                         .collect()
                 };
                 if !reps.is_empty() {

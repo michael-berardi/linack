@@ -749,11 +749,17 @@ pub fn serve()->Result<i32,String> {
     let path=format!("{}/docker.sock",root); let _=std::fs::remove_file(path.as_str());
     let listener=UnixListener::bind(path.as_str()).map_err(|e|e.to_string())?;
     std::fs::set_permissions(path.as_str(),std::fs::Permissions::from_mode(0o600)).map_err(|e|e.to_string())?;
-    let _held=vm::start_and_hold("default",&vm::default_shape())?;
+    let held=vm::start_and_hold("default",&vm::default_shape())?;
     eprintln!("export DOCKER_HOST=unix://{}",path);
     let state:Store=Arc::new(Mutex::new(HashMap::new()));
     let bk=buildkit::Buildkit::new();
-    while let Ok((s,_))=listener.accept() {
+    let signals=util::sig_watch(false);
+    if signals<0 {return Err("cannot watch Engine shutdown signals".to_string());}
+    loop {
+        match util::poll_event(signals,listener.as_raw_fd() as i64,-1) {
+            -2=>{}, 0=>continue, _=>break,
+        }
+        let Ok((s,_))=listener.accept() else {break;};
         let db=state.clone();
         let bk_ref=bk.clone();
         let _worker=std::thread::spawn(move || {
@@ -761,6 +767,11 @@ pub fn serve()->Result<i32,String> {
             if let Err(e)=route(fd,db,bk_ref) {reject(fd,400,e.as_str());}
         });
     }
+    drop(listener);
+    let _=std::fs::remove_file(path.as_str());
+    bk.shutdown();
+    util::close_fd(held);
+    util::sig_unwatch();
     Ok(0)
 }
 

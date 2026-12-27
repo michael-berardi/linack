@@ -606,10 +606,10 @@ is 'same-network peer by IP' "$("$L" exec iso-c1 wget -qO- -T 3 "http://$ip_a2:8
 "$L" network rm iso-a iso-b >/dev/null
 
 # 2. ICMPv6 echo (global unicast + unreachable timeout + loopback)
-has 'ICMPv6 loopback echo' "$("$L" run --rm "$I" ping -6 -c 1 -W 2 ::1 2>&1)" '0% packet loss'
+has 'ICMPv6 loopback echo' "$("$L" run --rm "$I" ping -6 -c 1 -W 2 ::1 2>&1)" ', 0% packet loss'
 "$L" run --rm "$I" ping -6 -c 1 -W 1 2001:db8::1 >/dev/null 2>&1; is 'ICMPv6 unreachable has no fake reply' "$( [ $? -ne 0 ] && echo ok )" ok
-if ping6 -c 1 -W 2 2606:4700:4700::1111 >/dev/null 2>&1; then
-  has 'ICMPv6 global echo' "$("$L" run --rm "$I" ping -6 -c 1 -W 3 2606:4700:4700::1111 2>&1)" '0% packet loss'
+if ping6 -n -c 1 2606:4700:4700::1111 >/dev/null 2>&1; then
+  has 'ICMPv6 global echo' "$("$L" run --rm "$I" ping -6 -c 1 -W 3 2606:4700:4700::1111 2>&1)" ', 0% packet loss'
 fi
 
 # 3. Row 93: LZ4 SquashFS shrinks compressible layer and round-trips through save/load
@@ -667,6 +667,7 @@ if command -v docker >/dev/null && [ -x /opt/homebrew/bin/docker-buildx ]; then
   printf 'FROM %s\nRUN echo bk-plain-ok >/msg\n' "$I" >"$W/bk-ctx/Dockerfile"
   dbk build -q -t bk-e2e-plain:1 "$W/bk-ctx" >/dev/null; is 'BuildKit docker build (no env vars)' $? 0
   is 'BuildKit docker build output' "$(dbk run --rm bk-e2e-plain:1 cat /msg)" bk-plain-ok
+  has "BuildKit started on demand" "$("$L" ps)" _linack_buildkit
   echo 'e2e-sec-99' >"$W/bk-sec.txt"
   eval "$(ssh-agent -s)" >/dev/null; bk_ssh_pid="$SSH_AGENT_PID"
   cat >"$W/bk-ctx/Dockerfile.adv" <<'DF'
@@ -715,6 +716,8 @@ DF
   fi
   dbk rmi bk-e2e-plain:1 bk-e2e-adv:1 bk-e2e-mp:1 bk-e2e-dc:1 >/dev/null 2>&1 || true
   kill "$api" 2>/dev/null; wait "$api" 2>/dev/null; api=
+  is "Engine removes owned BuildKit worker" "$("$L" ps -a 2>/dev/null | grep -c _linack_buildkit)" 0
+  is "Engine releases registry staging files" "$(find "$LINACK_CACHE_DIR/run" -name "bkreg-*" | wc -l | tr -d " ")" 0
   "$L" vm stop >/dev/null
 fi
 
