@@ -586,7 +586,7 @@ static int open_in(int root, const char *path, int flags) { u64 how[3] = {(u64)(
 // ---- Requests ----
 #define MAX_ITEMS 4096
 struct req {
-    const char *parents, *input, *execid, *interval, *timeout, *period, *retries, *maxretry;
+    const char *caps, *rlimits, *parents, *input, *execid, *interval, *timeout, *period, *retries, *maxretry;
     const char *probe[256]; int nprobe;
     const char *credit, *dns, *since, *networks, *aliases, *hosts, *meta, *policy, *sig, *grace, *tail;
     const char *init, *readonly, *memory, *quota, *pids, *follow, *timestamps, *udp;
@@ -609,7 +609,7 @@ static void parse(char *b, u64 n) {
 #define TEXT(f) else if (eq(k, #f)) q.f = v
 #define LIST(key, f, c, max) else if (eq(k, key)) { if (q.c >= (max)) fatal("the request has too many entries: " key); q.f[q.c++] = v; }
         if (0) {} TEXT(op); TEXT(name); TEXT(cwd); TEXT(user); TEXT(internal); TEXT(net); TEXT(host); TEXT(info); TEXT(own); TEXT(mode); TEXT(dst);
-        TEXT(parents); TEXT(input); TEXT(execid); TEXT(interval); TEXT(timeout); TEXT(period); TEXT(retries); TEXT(maxretry);
+        TEXT(caps); TEXT(rlimits); TEXT(parents); TEXT(input); TEXT(execid); TEXT(interval); TEXT(timeout); TEXT(period); TEXT(retries); TEXT(maxretry);
         LIST("probe",probe,nprobe,256)
         TEXT(credit); TEXT(dns); TEXT(since); TEXT(networks); TEXT(aliases); TEXT(hosts); TEXT(meta); TEXT(policy); TEXT(sig); TEXT(grace); TEXT(tail);
         TEXT(init); TEXT(readonly); TEXT(memory); TEXT(quota); TEXT(pids); TEXT(follow); TEXT(timestamps); TEXT(udp);
@@ -1356,6 +1356,21 @@ static void __attribute__((noreturn)) run_child(int in, int out, int err, int fr
     const char *cwd = q.cwd && *q.cwd ? q.cwd : "/"; i64 r;
     if (*cwd != '/') cwd = cat("/", cwd, NULL);
     mkdirs(cwd, 0755); if ((r = SC(49, cwd, 0, 0, 0, 0)) < 0) refuse(125, cat("cannot enter ", cwd, ": ", reason(r), NULL));
+    for (const char *p=q.rlimits;p;) {
+        const char *a=chr(p,':'), *b=a?chr(a+1,':'):NULL;
+        if (!b) refuse(125,"bad ulimit");
+        u64 pair[2]={num(a+1),num(b+1)};
+        if (SC(261,0,num(p),pair,0,0)) refuse(125,"cannot set ulimit");
+        p=chr(b,','); if (p) p++;
+    }
+    // Drop from the bounding set before setuid; exec recomputes the root
+    // permitted/effective sets from this bound. Keep setup privileges until then.
+    if (q.caps) {
+        u64 mask=num(q.caps);
+        for (int i=0;i<64 && SC(167,23,i,0,0,0)>=0;i++) {
+            if (!(mask&(1ULL<<i)) && SC(167,24,i,0,0,0)) refuse(125,"cannot restrict capabilities");
+        }
+    }
     if (q.tty) SC(55, 0, uid, 5, 0, 0);
     if (SC(159, ng, groups, 0, 0, 0) < 0 || SC(144, gid, 0, 0, 0, 0) < 0 || SC(146, uid, 0, 0, 0, 0) < 0) refuse(125, "cannot change to the user");
     q.args[q.na] = NULL; q.env[q.ne] = NULL; SC(166, 022, 0, 0, 0, 0);
@@ -1883,6 +1898,11 @@ static void op_run(int inside) {
         if (!stopped_copy && q.meta) spill_text(cat(dir, "/meta", NULL), q.meta);
         const char *host = q.host ? q.host : q.name; q.host = host;
         char *d = alloc(1 << 20), *p = d;
+        if (q.caps) {char *line=cat("caps=",q.caps,NULL); memcpy(p,line,strlen(line)+1); p+=strlen(line)+1;}
+        if (q.rlimits) {
+            if (strlen(q.rlimits)>4096) fatal("too many ulimits");
+            char *line=cat("rlimits=",q.rlimits,NULL); memcpy(p,line,strlen(line)+1); p+=strlen(line)+1;
+        }
         for (int i = -3; i < q.ne; i++) {
             const char *k = i == -3 ? "host=" : i == -2 ? "cwd=" : i == -1 ? "user=" : "env=";
             const char *v = i == -3 ? host : i == -2 ? (q.cwd ? q.cwd : "") : i == -1 ? (q.user ? q.user : "") : q.env[i];

@@ -58,8 +58,13 @@ fn add_list(args:&mut Vec<String>,flag:&str,values:&Value) {
 fn run_args(name:&str,c:&Value)->Result<Vec<String>,String> {
     let h=&c["HostConfig"]; let image=text(&c["Image"]);
     if !util::plain_name(name) || image.is_empty() || image.starts_with("-") || c.to_string().contains("\\u0000") {return Err("invalid name, image or NUL in configuration".to_string());}
-    if !h["CapAdd"].as_array().map(|a|a.is_empty()).unwrap_or(true) || !h["SecurityOpt"].as_array().map(|a|a.is_empty()).unwrap_or(true) || !h["Ulimits"].as_array().map(|a|a.is_empty()).unwrap_or(true) || yes(&h["Privileged"]) || !h["Devices"].as_array().map(|a|a.is_empty()).unwrap_or(true) || !h["CapDrop"].as_array().map(|a|a.is_empty()).unwrap_or(true) {return Err("unsupported isolation options".to_string());}
+    if !h["SecurityOpt"].as_array().map(|a|a.is_empty()).unwrap_or(true) || !h["Devices"].as_array().map(|a|a.is_empty()).unwrap_or(true) {return Err("unsupported isolation options".to_string());}
     let mut args=crate::row(&["run","-d","--name",name,"--pull","never"]);
+    if yes(&h["Privileged"]) {args.push("--privileged".to_string());}
+    add_list(&mut args,"--cap-add",&h["CapAdd"]); add_list(&mut args,"--cap-drop",&h["CapDrop"]);
+    if let Some(limits)=h["Ulimits"].as_array() {for l in limits {
+        append(&mut args,"--ulimit",format!("{}={}:{}",text(&l["Name"]),l["Soft"],l["Hard"]).as_str());
+    }}
     for (key,flag) in [("WorkingDir","-w"),("User","-u"),("Hostname","--hostname")] {
         if !text(&c[key]).is_empty() {append(&mut args,flag,text(&c[key]));}
     }

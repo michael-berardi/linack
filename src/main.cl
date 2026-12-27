@@ -98,6 +98,7 @@ Options of run
   --cpus N  --memory SIZE                             --entrypoint PROGRAM
   --hostname NAME  --pull always|missing|never        --rm             remove after exit
   --network-alias NAME  --add-host NAME:IP            -p HOST:PORT/udp publish UDP
+  --cap-add NAME  --cap-drop NAME  --ulimit NAME=SOFT[:HARD]
   --read-only  --init  --pids-limit N  --tmpfs PATH[:OPTS]  --mount type=bind|volume|tmpfs,...
   --restart no|always|unless-stopped|on-failure  --shm-size SIZE  --dns IP  --label KEY=VALUE
   --cold               use a new microVM also when a warm one runs
@@ -390,9 +391,40 @@ fn configure_health(a:&Args,cfg:&mut Value,r:&mut Request,detach:bool)->Result<(
     hc["Retries"]=json!(retries); r.add("retries",format!("{}",retries).as_str()); Ok(())
 }
 
+// Linux capability and RLIMIT numbers are guest ABI, not macOS values.
+fn limits(a:&Args,r:&mut Request)->Result<Value,String> {
+    let names="CHOWN DAC_OVERRIDE DAC_READ_SEARCH FOWNER FSETID KILL SETGID SETUID SETPCAP LINUX_IMMUTABLE NET_BIND_SERVICE NET_BROADCAST NET_ADMIN NET_RAW IPC_LOCK IPC_OWNER SYS_MODULE SYS_RAWIO SYS_CHROOT SYS_PTRACE SYS_PACCT SYS_ADMIN SYS_BOOT SYS_NICE SYS_RESOURCE SYS_TIME SYS_TTY_CONFIG MKNOD LEASE AUDIT_WRITE AUDIT_CONTROL SETFCAP MAC_OVERRIDE MAC_ADMIN SYSLOG WAKE_ALARM BLOCK_SUSPEND AUDIT_READ PERFMON BPF CHECKPOINT_RESTORE";
+    let all=(1u64<<41)-1;
+    let privileged=a.has("--privileged","--privileged");
+    let mut caps=if privileged {all}else{0xa80425fb};
+    let mut opts=json!({"Privileged":privileged});
+    for (flag,key) in [("--cap-drop","CapDrop"),("--cap-add","CapAdd")] {
+        let values=a.all(flag,flag);
+        for value in &values {
+            let upper=value.to_uppercase();let name=upper.strip_prefix("CAP_").unwrap_or(upper.as_str());
+            let bits=if name=="ALL" {all} else {1u64<<names.split_whitespace().position(|n|n==name).ok_or(format!("unknown capability {}",value))?};
+            if flag=="--cap-drop" {caps &= !bits;} else {caps |= bits;}
+        }
+        opts[key]=json!(values);
+    }
+    r.add("caps",format!("{}",caps).as_str());
+    let mut limits=Vec::new();
+    let mut wire=Vec::new();
+    for spec in a.all("--ulimit","--ulimit") {
+        let (key,value)=spec.split_once('=').ok_or("expected --ulimit NAME=SOFT[:HARD]".to_string())?;
+        let n="cpu fsize data stack core rss nproc nofile memlock as locks sigpending msgqueue nice rtprio rttime".split_whitespace().position(|k|k==key).ok_or(format!("unknown limit {}",key))?;
+        let (a,b)=value.split_once(':').unwrap_or((value,value));
+        let soft=a.parse::<i64>().unwrap_or(-2);let hard=b.parse::<i64>().unwrap_or(-2);
+        if soft< -1 || hard< -1 || (hard>=0 && (soft<0 || soft>hard)) {return Err(format!("invalid limit {}",spec));}
+        wire.push(format!("{}:{}:{}",n,soft,hard));limits.push(json!({"Name":key,"Soft":soft,"Hard":hard}));
+    }
+    if !wire.is_empty() {r.add("rlimits",wire.join(",").as_str());}
+    opts["Ulimits"]=json!(limits);Ok(opts)
+}
+
 fn run(args: &[String]) -> Result<i32, String> {
     let a = Args::parse(args, &["-i", "--interactive", "-t", "--tty", "-d", "--detach", "--rm", "--cold", "--init", "--privileged", "--read-only", "--no-healthcheck"],
-    &["-v", "--volume", "-e", "--env", "--env-file", "-w", "--workdir", "-u", "--user", "--name", "--platform", "--network", "--net", "--cpus", "--cpu", "-m", "--memory", "--entrypoint", "-h", "--hostname", "--pull", "--profile", "-p", "--publish", "--network-alias", "--tmpfs", "--add-host", "--restart", "--pids-limit", "--mount", "--label", "-l", "--dns", "--shm-size", "--health-cmd", "--health-test", "--health-retries", "--health-interval", "--health-timeout", "--health-start-period"], false)?;
+    &["-v", "--volume", "-e", "--env", "--env-file", "-w", "--workdir", "-u", "--user", "--name", "--platform", "--network", "--net", "--cpus", "--cpu", "-m", "--memory", "--entrypoint", "-h", "--hostname", "--pull", "--profile", "-p", "--publish", "--network-alias", "--tmpfs", "--add-host", "--restart", "--pids-limit", "--mount", "--label", "-l", "--dns", "--shm-size", "--health-cmd", "--health-test", "--health-retries", "--health-interval", "--health-timeout", "--health-start-period","--cap-add","--cap-drop","--ulimit"], false)?;
     if a.rest.is_empty() {
         return Err("run needs an image, for example: linack run alpine:3.20 uname -a".to_string());
     }
@@ -457,7 +489,7 @@ fn run(args: &[String]) -> Result<i32, String> {
         "always" => oci::pull(a.rest[0].as_str(),platform.as_str(),false)?,
         _ => return Err("--pull needs always, missing or never".to_string())
     };
-    if a.has("--privileged","--privileged") { eprintln!("linack: --privileged does not change the privileges of VM root"); }
+
     if let Some(size) = a.get("--shm-size","--shm-size") { tmpfs.push(format!("/dev/shm:mode=1777,size={}",util::parse_bytes(size.as_str())?)); }
     // An image VOLUME is writable even on a read-only root. A user mount
     // always takes precedence over an anonymous volume.
@@ -467,6 +499,7 @@ fn run(args: &[String]) -> Result<i32, String> {
         tmpfs.push(dest.clone());
     }
     let mut r = Request::new("run");
+    let limits=limits(&a,&mut r)?;
     let streams = terminal(&mut r, &a)?;
     for l in &image.layers {
         r.add("layer", l.as_str());
@@ -589,6 +622,7 @@ fn run(args: &[String]) -> Result<i32, String> {
     if let Some(ep) = a.get("--entrypoint", "--entrypoint") { cfg["Entrypoint"] = json!([ep]); }
     let mut meta = json!({"Created":util::now(),"Id":util::random_id(), "Name":name, "Image":image.digest, "Config":cfg, "Mounts":mounts, "Architecture":image.platform.replace("linux/", ""), "Layers": image.layers,
         "NetworkSettings":{"Networks":netmap,"Ports":{}}, "RunArgs":restart, "HostConfig":{"RestartPolicy":{"Name":policy,"MaximumRetryCount":retries},"ReadonlyRootfs":a.has("--read-only", "--read-only")}});
+    for (k,v) in limits.as_object().unwrap() {meta["HostConfig"][k.as_str()]=v.clone();}
     let profile = profile_of(&a);
     let named = a.get("--profile", "--profile").is_some();
     if a.has("--cold", "--cold") && (detach || named) {

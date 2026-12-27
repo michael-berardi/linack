@@ -71,6 +71,9 @@ cd - >/dev/null
 "$L" start >/dev/null; is "warm start" $? 0
 is "exec in the microVM" "$("$L" exec --vm uname -m)" aarch64
 "$L" exec nonexistent ls 2>/dev/null; is "exec on missing container errors" $? 125
+is 'soft and hard nofile' "$("$L" run --rm --ulimit nofile=71:83 "$I" sh -c 'echo $(ulimit -Sn) $(ulimit -Hn)')" '71 83'
+"$L" run --rm --cap-drop CHOWN "$I" sh -c 'touch /tmp/x; chown 42 /tmp/x' 2>/dev/null; is 'drop CHOWN enforced' $? 1
+"$L" run --rm --cap-drop ALL --cap-add CAP_CHOWN "$I" sh -c 'touch /tmp/x; chown 42 /tmp/x'; is 'add CHOWN enforced' $? 0
 is "warm container" "$("$L" run --rm $I echo warm)" warm
 is "40 concurrent runs (bounded batches)" "$({ for i in $(seq 40); do "$L" run --rm $I echo "$i" & if ((i%3==0)); then wait; fi; done; wait; } | sort -u | wc -l | tr -d ' ')" 40
 "$L" run -d --name box -p 127.0.0.1:18473:80 $I sh -c 'while :; do printf "HTTP/1.0 200 OK\r\n\r\nserved\n" | nc -l -p 80 >/dev/null; done' >/dev/null
@@ -429,6 +432,9 @@ if command -v docker >/dev/null; then
   d rm http-test >/dev/null
   is 'Docker CLI run' "$(d run --rm "$I" echo hello)" hello
   is 'Docker CLI host' "$("$L" engine --host)" "unix://$sock"
+  d run -d --name limited --ulimit nofile=72:80 --cap-drop ALL --cap-add chown "$I" sleep 60 >/dev/null
+  is 'Engine exec inherits caps and ulimits' "$(d exec limited sh -c 'ulimit -Sn; ulimit -Hn; grep ^CapEff /proc/self/status' | xargs)" '72 80 CapEff: 0000000000000001'
+  d rm -f limited >/dev/null
   d network create --label demo=yes http-net >/dev/null
   is 'Docker CLI network filter' "$(d network ls --filter label=demo=yes --format '{{.Name}}')" http-net
   is 'Docker CLI volume create' "$(d volume create --label demo=yes http-vol)" http-vol
