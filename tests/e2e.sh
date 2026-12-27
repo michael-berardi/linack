@@ -580,5 +580,143 @@ compose up -d >/dev/null
 is 'Linux-owned named volume survives VM' "$(compose exec db psql -U postgres -Atc 'SELECT n FROM durable')" 7
 compose down -v >/dev/null; is 'database down' $? 0
 
+# ---- Wave 5: BuildKit, LZ4 SquashFS, Row 91 isolation, ICMPv6 echo, unjournaled disk migration ----
+
+# 1. Row 91: separate network namespaces, cross-network & default-network isolation, same container port
+"$L" start >/dev/null
+"$L" network create iso-a >/dev/null
+"$L" network create iso-b >/dev/null
+iso_srv='while :; do printf "HTTP/1.0 200 OK\r\n\r\n%s\n" "$TAG" | nc -l -p 8080 >/dev/null; done'
+"$L" run -d --name iso-c1 --network iso-a -e TAG=A1 -p 127.0.0.1:18301:8080 "$I" sh -c "$iso_srv" >/dev/null
+"$L" run -d --name iso-c2 --network iso-b -e TAG=B1 -p 127.0.0.1:18302:8080 "$I" sh -c "$iso_srv" >/dev/null
+"$L" run -d --name iso-c3 --network iso-a -e TAG=A2 -p 127.0.0.1:18303:8080 "$I" sh -c "$iso_srv" >/dev/null
+"$L" run -d --name iso-def -e TAG=DEF -p 127.0.0.1:18304:8080 -p 127.0.0.1:18305:5556 "$I" sh -c 'while :; do printf "HTTP/1.0 200 OK\r\n\r\nP5556\n" | nc -l -p 5556 >/dev/null; done & '"$iso_srv" >/dev/null
+sleep .3
+is 'same port 8080 across 4 containers' "$(curl -fsS --max-time 3 http://127.0.0.1:18301/) $(curl -fsS --max-time 3 http://127.0.0.1:18302/) $(curl -fsS --max-time 3 http://127.0.0.1:18303/) $(curl -fsS --max-time 3 http://127.0.0.1:18304/)" 'A1 B1 A2 DEF'
+is 'container can bind port 5556' "$(curl -fsS --max-time 3 http://127.0.0.1:18305/)" P5556
+ip_a1=$("$L" exec iso-c1 sh -c "awk '/iso-c1/{print \$1; exit}' /etc/hosts")
+ip_b1=$("$L" exec iso-c2 sh -c "awk '/iso-c2/{print \$1; exit}' /etc/hosts")
+ip_a2=$("$L" exec iso-c3 sh -c "awk '/iso-c3/{print \$1; exit}' /etc/hosts")
+is 'same-network peer by DNS' "$("$L" exec iso-c1 wget -qO- -T 3 http://iso-c3:8080/)" A2
+is 'same-network peer by IP' "$("$L" exec iso-c1 wget -qO- -T 3 "http://$ip_a2:8080/")" A2
+"$L" exec iso-c1 wget -qO- -T 2 http://iso-c2:8080/ >/dev/null 2>&1; is 'cross-network DNS isolated' "$( [ $? -ne 0 ] && echo ok )" ok
+"$L" exec iso-c1 wget -qO- -T 2 "http://$ip_b1:8080/" >/dev/null 2>&1; is 'cross-network IP isolated' "$( [ $? -ne 0 ] && echo ok )" ok
+"$L" exec iso-def wget -qO- -T 2 "http://$ip_a1:8080/" >/dev/null 2>&1; is 'default-network IP isolated from named net' "$( [ $? -ne 0 ] && echo ok )" ok
+"$L" rm -f iso-c1 iso-c2 iso-c3 iso-def >/dev/null
+"$L" network rm iso-a iso-b >/dev/null
+
+# 2. ICMPv6 echo (global unicast + unreachable timeout + loopback)
+has 'ICMPv6 loopback echo' "$("$L" run --rm "$I" ping -6 -c 1 -W 2 ::1 2>&1)" '0% packet loss'
+"$L" run --rm "$I" ping -6 -c 1 -W 1 2001:db8::1 >/dev/null 2>&1; is 'ICMPv6 unreachable has no fake reply' "$( [ $? -ne 0 ] && echo ok )" ok
+if ping6 -c 1 -W 2 2606:4700:4700::1111 >/dev/null 2>&1; then
+  has 'ICMPv6 global echo' "$("$L" run --rm "$I" ping -6 -c 1 -W 3 2606:4700:4700::1111 2>&1)" '0% packet loss'
+fi
+
+# 3. Row 93: LZ4 SquashFS shrinks compressible layer and round-trips through save/load
+mkdir -p "$W/lz4-ctx"
+printf 'FROM %s\nRUN dd if=/dev/zero bs=1024 count=64 2>/dev/null | tr "\\0" "A" >/big.txt\n' "$I" >"$W/lz4-ctx/Dockerfile"
+"$L" build -q -t lz4-test:1 "$W/lz4-ctx" >/dev/null
+"$L" save -o "$W/lz4.tar" lz4-test:1; "$L" rmi lz4-test:1 >/dev/null; "$L" load -i "$W/lz4.tar" >/dev/null
+is 'LZ4 SquashFS roundtrip content' "$("$L" run --rm lz4-test:1 sh -c 'wc -c </big.txt')" 65536
+"$L" rmi lz4-test:1 >/dev/null
+
+# 4. Safe migration of existing unjournaled profile and volume disks (plus rollback safety)
+"$L" run -d --name mig-kept "$I" sh -c 'echo mig-ok >/kept.txt; echo mig-log' >/dev/null
+"$L" wait mig-kept >/dev/null
+"$L" vm stop >/dev/null
+mig_prof="$LINACK_DATA_DIR/profiles/default"
+"$L" run --rm --cold -v "$mig_prof:/prof" "$I" sh -ec 'apk add -q e2fsprogs e2fsprogs-extra >/dev/null; tune2fs -f -O ^has_journal /prof/containers.ext >/dev/null; e2fsck -fy /prof/containers.ext >/dev/null || true'
+is 'profile disk stripped of journal' "$(clack -e 'let f=std::fs::File::open(std::env::args()[1].as_str()).unwrap(); let mut sb=vec![0u8;1024]; f.read_exact_at(&mut sb,1024).unwrap(); println!("{}", (sb[92]&4)!=0);' -- "$mig_prof/containers.ext")" false
+"$L" start >/dev/null
+is 'profile disk migrated to journal on first start' "$(clack -e 'let f=std::fs::File::open(std::env::args()[1].as_str()).unwrap(); let mut sb=vec![0u8;1024]; f.read_exact_at(&mut sb,1024).unwrap(); println!("{}", (sb[92]&4)!=0);' -- "$mig_prof/containers.ext")" true
+is 'migrated profile keeps container data' "$("$L" cp mig-kept:/kept.txt "$W/mig-kept.txt" && cat "$W/mig-kept.txt")" mig-ok
+is 'migrated profile keeps container logs' "$("$L" logs mig-kept)" mig-log
+"$L" rm -f mig-kept >/dev/null
+"$L" volume create mig-vol >/dev/null
+mig_vdir="$LINACK_DATA_DIR/volumes/mig-vol"
+"$L" run --rm --cold -v "$mig_vdir:/v" "$I" sh -ec 'apk add -q e2fsprogs >/dev/null; mkdir /tmp/s; echo vol-ok >/tmp/s/f; ln /tmp/s/f /tmp/s/h; truncate -s 64M /v/data.ext; mke2fs -q -t ext2 -b 4096 -d /tmp/s /v/data.ext'
+printf '1' >"$mig_vdir/.linux-volume"
+mkdir -p "$W/mig-vctx"; printf 'FROM %s\nVOLUME /vdata\n' "$I" >"$W/mig-vctx/Dockerfile"
+"$L" build -q -t mig-vol-img:1 "$W/mig-vctx" >/dev/null
+is 'volume disk migrated and preserves hardlink' "$("$L" run --rm -v mig-vol:/vdata mig-vol-img:1 sh -ec 'test "$(stat -c %i /vdata/f)" = "$(stat -c %i /vdata/h)"; cat /vdata/f')" vol-ok
+is 'volume disk now has journal' "$(clack -e 'let f=std::fs::File::open(std::env::args()[1].as_str()).unwrap(); let mut sb=vec![0u8;1024]; f.read_exact_at(&mut sb,1024).unwrap(); println!("{}", (sb[92]&4)!=0);' -- "$mig_vdir/data.ext")" true
+"$L" volume rm mig-vol >/dev/null; "$L" rmi mig-vol-img:1 >/dev/null
+"$L" vm stop >/dev/null
+bad_prof="$LINACK_DATA_DIR/profiles/migbad"
+mkdir -p "$bad_prof"
+clack -e 'use std::io::Write; let mut b=vec![0u8;65536]; b[1080]=0x53; b[1081]=0xef; std::fs::File::create(std::env::args()[1].as_str()).unwrap().write_all(&b).unwrap();' -- "$bad_prof/containers.ext"
+bad_sha=$(shasum -a 256 "$bad_prof/containers.ext" | awk '{print $1}')
+"$L" vm start migbad >/dev/null 2>&1; is 'corrupt disk migration fails' "$( [ $? -ne 0 ] && echo ok )" ok
+is 'corrupt disk kept untouched' "$(shasum -a 256 "$bad_prof/containers.ext" | awk '{print $1}')" "$bad_sha"
+is 'corrupt disk leaves no .migrating' "$( [ ! -e "$bad_prof/containers.ext.migrating" ] && echo ok )" ok
+rm -rf "$bad_prof"
+
+# 5. BuildKit (unmodified docker CLI + buildx + compose with NO env vars, plus docker-container driver)
+if command -v docker >/dev/null && [ -x /opt/homebrew/bin/docker-buildx ]; then
+  "$L" engine >"$W/engine-bk" 2>&1 & api=$!
+  sock=$LINACK_DATA_DIR/profiles/default/docker.sock
+  for _ in $(seq 80); do curl -sf --unix-socket "$sock" http://localhost/_ping >/dev/null && break; sleep .05; done
+  mkdir -p "$W/bk-docker/cli-plugins" "$W/bk-ctx" "$W/bk-out"
+  ln -sf /opt/homebrew/bin/docker-buildx "$W/bk-docker/cli-plugins/docker-buildx"
+  if [ -n "${LINACK_COMPOSE_PLUGIN:-}" ] && [ -x "$LINACK_COMPOSE_PLUGIN" ]; then
+    ln -sf "$LINACK_COMPOSE_PLUGIN" "$W/bk-docker/cli-plugins/docker-compose"
+  elif [ -n "${LINACK_CLIENT_CONFIG:-}" ] && [ -x "$LINACK_CLIENT_CONFIG/cli-plugins/docker-compose" ]; then
+    ln -sf "$LINACK_CLIENT_CONFIG/cli-plugins/docker-compose" "$W/bk-docker/cli-plugins/docker-compose"
+  fi
+  dbk() { env -u DOCKER_CONTEXT -u DOCKER_BUILDKIT -u COMPOSE_BAKE DOCKER_CONFIG="$W/bk-docker" DOCKER_HOST="unix://$sock" docker "$@"; }
+  printf 'FROM %s\nRUN echo bk-plain-ok >/msg\n' "$I" >"$W/bk-ctx/Dockerfile"
+  dbk build -q -t bk-e2e-plain:1 "$W/bk-ctx" >/dev/null; is 'BuildKit docker build (no env vars)' $? 0
+  is 'BuildKit docker build output' "$(dbk run --rm bk-e2e-plain:1 cat /msg)" bk-plain-ok
+  echo 'e2e-sec-99' >"$W/bk-sec.txt"
+  eval "$(ssh-agent -s)" >/dev/null; bk_ssh_pid="$SSH_AGENT_PID"
+  cat >"$W/bk-ctx/Dockerfile.adv" <<'DF'
+# syntax=docker/dockerfile:1
+FROM alpine:3.20 AS b
+RUN --mount=type=cache,target=/c --mount=type=secret,id=s --mount=type=ssh sh <<EOF
+set -e
+cat /run/secrets/s >/s.out
+test -S "\$SSH_AUTH_SOCK"
+echo ok >/ssh.out
+echo cv >/c/v && cp /c/v /c.out
+EOF
+COPY <<EOF /h.txt
+heredoc-ok
+EOF
+FROM alpine:3.20 AS mid
+COPY --from=b /s.out /s.out
+COPY --from=b /ssh.out /ssh.out
+COPY --from=b /c.out /c.out
+COPY --from=b /h.txt /h.txt
+FROM alpine:3.20 AS last
+RUN echo skip >/skip
+DF
+  dbk buildx build -q -f "$W/bk-ctx/Dockerfile.adv" --secret id=s,src="$W/bk-sec.txt" --ssh default --target mid --load -t bk-e2e-adv:1 "$W/bk-ctx" >/dev/null; is 'BuildKit buildx cache+secret+ssh+heredoc+target+load' $? 0
+  is 'BuildKit buildx adv contents' "$(dbk run --rm bk-e2e-adv:1 sh -ec 'test ! -e /skip; echo "$(cat /s.out) $(cat /ssh.out) $(cat /c.out) $(cat /h.txt)"')" 'e2e-sec-99 ok cv heredoc-ok'
+  dbk buildx build -q -f "$W/bk-ctx/Dockerfile.adv" --secret id=s,src="$W/bk-sec.txt" --ssh default --target mid --output "type=local,dest=$W/bk-out" "$W/bk-ctx" >/dev/null; is 'BuildKit buildx --output local' $? 0
+  is 'BuildKit buildx --output file' "$(cat "$W/bk-out/h.txt")" heredoc-ok
+  kill "$bk_ssh_pid" 2>/dev/null || true
+  printf 'FROM %s\nRUN uname -m >/arch\n' "$I" >"$W/bk-ctx/Dockerfile.mp"
+  dbk buildx build -q -f "$W/bk-ctx/Dockerfile.mp" --platform linux/arm64,linux/amd64 --load -t bk-e2e-mp:1 "$W/bk-ctx" >/dev/null; is 'BuildKit multi-platform --load' $? 0
+  is 'BuildKit multi-platform arm64+amd64' "$(dbk run --rm --platform linux/arm64 bk-e2e-mp:1 cat /arch) $(dbk run --rm --platform linux/amd64 bk-e2e-mp:1 cat /arch)" 'aarch64 x86_64'
+  printf 'FROM %s\nRUN echo bk-fail-msg >&2; exit 42\n' "$I" >"$W/bk-ctx/Dockerfile.err"
+  bk_err=$(dbk build --progress=plain -f "$W/bk-ctx/Dockerfile.err" "$W/bk-ctx" 2>&1 || true)
+  has 'BuildKit error text' "$bk_err" 'exit code: 42'
+  dbk buildx create --name e2edc --driver docker-container --bootstrap >/dev/null 2>&1; is 'BuildKit docker-container bootstrap' $? 0
+  dbk buildx build --builder e2edc -q --load -t bk-e2e-dc:1 "$W/bk-ctx" >/dev/null; is 'BuildKit docker-container --load' $? 0
+  is 'BuildKit docker-container image' "$(dbk run --rm bk-e2e-dc:1 cat /msg)" bk-plain-ok
+  dbk buildx rm e2edc >/dev/null 2>&1
+  if [ -x "$W/bk-docker/cli-plugins/docker-compose" ]; then
+    mkdir -p "$W/bk-comp"
+    printf 'FROM %s\nRUN echo comp-bk-ok >/ok\n' "$I" >"$W/bk-comp/Dockerfile"
+    printf 'name: bke2e\nservices:\n  app:\n    build: .\n    command: ["sh","-c","cat /ok; exec sleep 60"]\n' >"$W/bk-comp/compose.yaml"
+    (cd "$W/bk-comp" && dbk compose build >/dev/null 2>&1 && dbk compose up -d --build >/dev/null 2>&1); is 'BuildKit docker compose up --build' $? 0
+    is 'BuildKit docker compose exec' "$(cd "$W/bk-comp" && dbk compose exec -T app cat /ok)" comp-bk-ok
+    (cd "$W/bk-comp" && dbk compose down -v >/dev/null 2>&1)
+  fi
+  dbk rmi bk-e2e-plain:1 bk-e2e-adv:1 bk-e2e-mp:1 bk-e2e-dc:1 >/dev/null 2>&1 || true
+  kill "$api" 2>/dev/null; wait "$api" 2>/dev/null; api=
+  "$L" vm stop >/dev/null
+fi
+
 echo "$passed passed, $failed failed"
 [ "$failed" = 0 ]

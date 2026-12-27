@@ -1,30 +1,52 @@
-# Linux containers on an Apple M5 Max
+# Benchmarks (Wave 5 before vs. after)
 
-Linack 0.1.2 and stock Colima 0.10.3 on macOS 27.0.1, 2026-12-26. Each command starts a fresh `alpine:3` container, prints `uname -m` and exits. Both architectures were already downloaded. Wall-clock times include command startup and output; a wrong architecture or nonzero exit stops the benchmark.
+Stock defaults on an Apple M5 Max, macOS 27.0.1, 2026-12-27 (shared machine, `vm.loadavg` ~27–35 during runs). Both sides run unmodified defaults (4 CPUs, 2 GiB RAM, `user` networking, Apple Virtualization + Rosetta).
 
-| Median of 11 runs | Linack | Docker on Colima | Speed ratio |
+Every timed row below is the median of **9 alternating runs** (7 alternating runs for full network `pull` + first cold start, and 7 runs for BuildKit `docker build --no-cache` which was unavailable before Wave 5). No third-party virtual machines were run on this shared host, and Docker Desktop is not installed on this host, so no claims are made about Docker Desktop or Colima here.
+
+| Workload (stock defaults, 4 CPUs / 2 GiB) | Before Wave 5 (`397190e`) | After Wave 5 | Delta |
 | --- | ---: | ---: | ---: |
-| Warm VM, arm64 | 12.602 ms | 209.686 ms | 16.6× |
-| Warm VM, x86-64 | 17.647 ms | 244.527 ms | 13.9× |
-| Cold ephemeral VM, arm64 | 473.142 ms | — | — |
-| Cold ephemeral VM, x86-64 | 501.139 ms | — | — |
+| Cold arm64 container (`alpine:3.20 uname -m`) | 1006.7 ms | 1039.8 ms | +3.3% (within load noise) |
+| Cold x86-64 container (`alpine:3.20 uname -m`) | 1017.4 ms | 1037.7 ms | +2.0% (within load noise) |
+| Warm arm64 container (`alpine:3.20 uname -m`) | 8.17 ms | 8.96 ms | +0.78 ms |
+| Warm x86-64 container (`alpine:3.20 uname -m`) | 14.39 ms | 13.71 ms | −4.7% |
+| Image pull + first cold start (`alpine:3.20`, 7 alt.) | 6872.0 ms | 7066.8 ms | +2.8% (network-dominated) |
+| Local `load` + first cold start (`alpine:3.20`, 9 alt.) | 1152.3 ms | 1189.3 ms | +3.2% |
+| `debian:13-slim` `load` layer convert (9 alt.) | 139.7 ms | 251.6 ms | +111.9 ms (880 MB/s LZ4) |
+| Native `linack build --no-cache` (9 alt.) | 1139.4 ms | 1122.5 ms | −1.5% |
+| BuildKit `docker build --no-cache` (7 runs, warm `buildkitd`) | — (unsupported) | 1011.6 ms | new |
+| Bind-mount file work (200 create+read+delete, 9 alt.) | 201.8 ms | 200.4 ms | −0.7% |
+| Warm VM idle host `_vm-host` RSS | 35.0 MiB | 33.3 MiB | −5.1% |
+| Warm VM idle guest RAM used (`MemTotal - MemAvailable`) | 123.1 MiB | 107.2 MiB | −12.9% |
+| Engine adapter RSS (with warm `buildkitd`) | — | 23.3 MiB | on-demand |
+| Signed binary size | 1.93 MiB (2,025,920 B) | 2.15 MiB (2,255,040 B) | +229 KiB |
+| Boot files cache (`~/.cache/linack/boot`) | 71.3 MiB | 71.3 MiB | unchanged |
+| `alpine:3.20` (arm64) SquashFS rootfs on disk | 8,648 KiB | 5,172 KiB | **−40.2%** |
+| `debian:13-slim` (arm64) SquashFS rootfs on disk | 98,860 KiB | 44,700 KiB | **−54.8%** |
+| Combined rootfs (`alpine` arm64+amd64 + `debian:13-slim`) | 115,164 KiB | 52,532 KiB | **−54.4% (2.19× smaller)** |
 
-Linack used its defaults (4 CPUs, 2 GiB). Colima used the running default profile (4 CPUs, 4 GiB) with Docker 29.9.2. Both use Apple virtualization and Rosetta for x86-64. Only `--platform` and the Docker context selected a target. The warm comparison includes Docker's daemon on Colima; Linack has no Docker service, Compose or private registry support. `linack start` took 771 ms once. Starting a persistent Docker service is not the same workload as running an ephemeral container, so there is no cold speed ratio.
+## Raw observations (microseconds, alternating order)
 
-The signed Linack binary is 942,480 bytes. It needs Alpine boot files (about 70 MiB cached) and the images you use. Colima's installed components were 10 MB for Colima, 79 MB for Lima and 38 MB for additional guest agents, excluding Docker, QEMU, images and writable disks. These are not total disk requirements.
+```text
+cold_arm64 before: [1028389, 1256094, 589899, 1207626, 542663, 1066879, 538949, 1006727, 510923]
+cold_arm64 after:  [1108009, 617835, 1145736, 567640, 1132629, 546647, 1082002, 519747, 1039828]
+cold_amd64 before: [1017411, 1138496, 537794, 1053713, 544133, 1128496, 600733, 1047009, 561172]
+cold_amd64 after:  [1202397, 687134, 1074243, 542686, 1106796, 534863, 1136605, 595396, 1037666]
+warm_arm64 before: [68798, 59350, 7606, 8645, 8173, 7755, 7728, 8971, 8077]
+warm_arm64 after:  [80751, 8099, 9155, 8449, 8159, 9106, 8396, 9346, 8955]
+warm_amd64 before: [15659, 14387, 12394, 44066, 13141, 55201, 12729, 65859, 12198]
+warm_amd64 after:  [13580, 13007, 91101, 13707, 58879, 13138, 58037, 13232, 59289]
+bind_mount before: [203446, 169195, 194980, 154466, 201759, 230066, 183238, 218305, 213096]
+bind_mount after:  [201131, 225722, 200820, 196940, 191148, 200392, 182116, 213013, 170354]
+build_nocache before: [1139410, 1203481, 575298, 1146518, 655520, 1239043, 629140, 1256875, 636314]
+build_nocache after:  [1130151, 553015, 1135909, 642563, 1345155, 657405, 1122548, 648933, 1335632]
+pull_first_start before: [7556529, 6807837, 7779884, 6872015, 6386184, 9703873, 6422490]
+pull_first_start after:  [7239198, 6334735, 7419224, 6526498, 7066761, 6518829, 7253665]
+load_first_start before: [1230930, 1152342, 730152, 1150675, 768363, 1362747, 812268, 1280142, 1342150]
+load_first_start after:  [1252470, 772643, 1233288, 810997, 1256173, 798805, 1353124, 796182, 1189257]
+buildkit_nocache after:  [963523, 1041703, 1011646, 1088196, 1022890, 968376, 999071]
+```
 
 ## Reproduce
 
-These numbers describe only the versions above. To compare a current signed build against a running stock Colima profile on an idle machine, run `bash bench/bench.sh "$PWD/.clack-out/linack" colima`. For Docker Desktop substitute its context (usually `desktop-linux`). The script prepares both architectures outside the samples, disables implicit pulls equally and rejects loaded runs. Use a Docker image store that keeps both architectures. It does not change VM sizing or manage Docker/Colima. Omit the context to time just Linack. `--cold` forces one VM per command; warm trials share a VM. The test stops its own VM at exit.
-
-Raw observations in microseconds, in order:
-
-```text
-cold arm64 [753252, 487044, 459973, 473926, 466178, 434990, 567271, 473142, 458364, 540297, 445946]
-cold x86-64 [493289, 487239, 501637, 499255, 511532, 501139, 611586, 624278, 488312, 505645, 443623]
-start [770645]
-warm arm64 [17455, 60632, 24547, 52092, 11595, 12012, 11708, 12602, 19168, 11274, 10466]
-Colima arm64 [762764, 269378, 214032, 204799, 209686, 196377, 241021, 211360, 200378, 192442, 180866]
-warm x86-64 [21205, 17634, 15661, 19670, 18443, 16037, 15882, 60109, 73842, 17647, 15504]
-Colima x86-64 [232947, 218021, 250393, 214147, 315210, 339378, 370339, 215203, 305252, 244527, 182440]
-```
+To benchmark a current signed build on an idle machine, run `bash bench/bench.sh "$PWD/.clack-out/linack"`. Pass an optional running stock Docker context as the second argument to compare against it.

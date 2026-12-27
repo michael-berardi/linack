@@ -4,16 +4,18 @@ Run Linux containers on Apple silicon without a permanent daemon. Linack has its
 
 One program starts a Linux VM for your command and shuts it down when the command exits. No background service is required. For a test suite, keep a VM warm with `linack start` and stop it with `linack stop`.
 
-Historical measurements, not results for the current build:
+Measured stock defaults on an Apple M5 Max (macOS 27.0.1, 4 CPUs / 2 GiB, medians of 9 alternating runs before vs. after Wave 5):
 
-| Workload (alpine:3, Apple M5 Max) | Linack 0.1.2 | Stock Colima 0.10.3 |
+| Workload (`alpine:3.20`, stock defaults) | Before Wave 5 | After Wave 5 |
 | --- | ---: | ---: |
-| Warm arm64 container | 12.6 ms | 210 ms |
-| Warm x86-64 container | 17.6 ms | 245 ms |
-| Cold arm64 container, including VM startup | 473 ms | — |
-| Cold x86-64 container, including VM startup | 501 ms | — |
+| Warm arm64 container | 8.17 ms | 8.96 ms |
+| Warm x86-64 container (Rosetta) | 14.39 ms | 13.71 ms |
+| Bind-mount work (200 create/read/delete) | 201.8 ms | 200.4 ms |
+| Native `linack build --no-cache` | 1139.4 ms | 1122.5 ms |
+| BuildKit `docker build --no-cache` | — | 1011.6 ms |
+| Combined rootfs on disk (`alpine` + `debian:13-slim`) | 112.5 MiB | 51.3 MiB (−54.4%) |
 
-Medians of 11 runs with images already downloaded. The first run also needs Linux boot files. [Raw timings and setup](docs/BENCHMARKS.md).
+No claims are made about Docker Desktop or Colima without a run of them. [Full comparison table, memory, disk and raw timings](docs/BENCHMARKS.md).
 
 ## Install
 
@@ -75,11 +77,11 @@ Use `linack run --ulimit nofile=1024:4096 --cap-drop ALL --cap-add CHOWN IMAGE` 
 
 `linack history IMAGE` shows recorded image instructions and stored layer sizes. `linack top NAME` lists guest processes. `linack diff NAME` shows additions, changes and deletions in the writable layer. `linack export -o root.tar NAME` streams the merged filesystem without mounted volume contents. Stop writes first for a consistent archive.
 
-Detached containers without `--rm` keep their writable changes when stopped. `linack start NAME` resumes one; `linack cp` works while stopped. They also survive `linack vm stop` and `linack vm start` on a sparse 4 GiB profile disk. New disks use ext4 journaling; existing disks keep their original format. Stop cleanly and back up important data. `linack vm delete NAME` destroys the profile, including its containers. Use named volumes for data and `linack commit NAME IMAGE` followed by `linack save` for a portable snapshot. The 4 GiB default layer cache can evict unused images, including locally built ones; `LINACK_MAX_CACHE_BYTES=0` disables automatic size eviction.
+Detached containers without `--rm` keep their writable changes when stopped. `linack start NAME` resumes one; `linack cp` works while stopped. They also survive `linack vm stop` and `linack vm start` on a sparse 4 GiB profile disk. New disks use ext4 journaling; existing unjournaled disks are migrated safely on first start, keeping the old disk untouched until the new journaled disk is proven. Stop cleanly and back up important data. `linack vm delete NAME` destroys the profile, including its containers. Use named volumes for data and `linack commit NAME IMAGE` followed by `linack save` for a portable snapshot. The 4 GiB default layer cache can evict unused images, including locally built ones; `LINACK_MAX_CACHE_BYTES=0` disables automatic size eviction.
 
 ## Optional Docker CLI adapter
 
-In one terminal, run `linack engine`. In another, run `export DOCKER_HOST="$(linack engine --host)"`, then try `docker run --rm alpine:3.20 echo hello`. Stop the adapter with Ctrl-C. Only trusted local clients should access this socket: they can run commands and request host mounts. It supports interactive containers, network and volume operations, `docker cp`, and local builds with `DOCKER_BUILDKIT=0 docker build`. For Docker Compose v2 builds use `DOCKER_BUILDKIT=0 COMPOSE_BAKE=false docker compose up -d --build`. This uses the classic builder, not BuildKit or Buildx sessions. Tested with Compose 2.40.3, Python Testcontainers 4.16.0 including Ryuk, and Dev Containers CLI 0.93.0 with an image-based workspace. Mounting the Linack socket or `/var/run/docker.sock` through the adapter grants **full control of the Engine**, even with `:ro`. Only give it to trusted containers.
+In one terminal, run `linack engine`. In another, run `export DOCKER_HOST="$(linack engine --host)"`, then try `docker run --rm alpine:3.20 echo hello`. Stop the adapter with Ctrl-C. Only trusted local clients should access this socket: they can run commands and request host mounts. It supports interactive containers, network and volume operations, `docker cp`, and full BuildKit builds with unmodified `docker build`, `docker buildx build` (default `docker` driver and `docker-container` driver, including cache/secret/SSH mounts, heredocs, multi-stage, `--target`, `--platform linux/arm64,linux/amd64`, `--output`, and `--load`), and `docker compose build` / `up --build` with no environment variables. BuildKit starts on demand inside the guest VM via `/grpc` and `/session` (classic `DOCKER_BUILDKIT=0` builds remain available). Tested with Docker CLI 29.9.2, Buildx 0.38.1, Compose 5.8.1, Python Testcontainers 4.16.0 including Ryuk, and Dev Containers CLI 0.93.0. Mounting the Linack socket or `/var/run/docker.sock` through the adapter grants **full control of the Engine**, even with `:ro`. Only give it to trusted containers.
 
 [All commands and limits](docs/ARCHITECTURE.md), [updates](docs/updates.md), [changes](CHANGELOG.md).
 
