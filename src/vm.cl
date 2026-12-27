@@ -90,7 +90,7 @@ pub fn default_shape() -> Shape {
     }
 }
 
-fn start(shape: &Shape, volumes: &Vec<Volume>, warm_vols: bool) -> Result<(), String> {
+fn start(shape: &Shape, volumes: &Vec<Volume>, profile: &str) -> Result<(), String> {
     boot::prepare(false)?;
     util::make_dir(util::store_dir().as_str())?;
     let dir = format!("{}/run", util::cache_dir());
@@ -105,6 +105,18 @@ fn start(shape: &Shape, volumes: &Vec<Volume>, warm_vols: bool) -> Result<(), St
         let _ = std::fs::remove_file(swap.as_str());
         return Err(format!("cannot create {}: {}", swap, e));
     }
+    // Only a newly created staging file may be formatted. Publish it after
+    // the guest has mounted it, while the profile lock is held.
+    let warm_vols=!profile.is_empty();
+    let disk=format!("{}/containers.ext",profile_dir(profile));
+    let fresh=warm_vols && !util::exists(disk.as_str());
+    let attach=if fresh {format!("{}.new",disk)} else {disk.clone()};
+    if fresh {
+        let _=std::fs::remove_file(attach.as_str());
+        if let Err(e)=std::fs::File::create(attach.as_str()).and_then(|f| f.set_len(4294967296)) {
+            let _=std::fs::remove_file(swap.as_str()); return Err(format!("cannot create profile disk: {}",e));
+        }
+    }
     let mut shares: Vec<Value> = Vec::new();
     for (i, v) in volumes.iter().enumerate() {
         shares.push(json!( {
@@ -113,7 +125,8 @@ fn start(shape: &Shape, volumes: &Vec<Volume>, warm_vols: bool) -> Result<(), St
     }
     let config = json!( {
         "kernel": boot::kernel(), "initrd": boot::initrd(), "modules": boot::modules(), "swap": swap.clone(), "console": console.clone(),
-        "cmdline": format!("console=hvc0 quiet panic=1 root=/dev/ram0 rdinit=/init linack.net={} linack.rosetta={}", if shape.net == "nat" {
+        "persistent":attach.clone(),
+        "cmdline": format!("console=hvc0 quiet panic=1 root=/dev/ram0 rdinit=/init linack.disk={} linack.net={} linack.rosetta={}",if fresh {2} else if warm_vols {1} else {0}, if shape.net == "nat" {
             1
         } else if shape.net == "user" {
             2
@@ -191,11 +204,15 @@ fn start(shape: &Shape, volumes: &Vec<Volume>, warm_vols: bool) -> Result<(), St
         for file in locks { let _ = file.into_raw_fd(); }
     }
     let _ = std::fs::remove_file(console.as_str());
+    if fresh {
+        if result.is_ok() {std::fs::rename(attach.as_str(),disk.as_str()).map_err(|e|format!("cannot save profile disk: {}",e))?;}
+        else {let _=std::fs::remove_file(attach.as_str());}
+    }
     result
 }
 
 pub fn cold(shape: &Shape, volumes: &Vec<Volume>) -> Result<Session, String> {
-    start(shape, volumes, false)?;
+    start(shape, volumes, "")?;
     Ok(Session {
         profile: String::new()
     })
@@ -583,9 +600,7 @@ fn end_if_unused(gate: &Arc<Mutex<Gate>>, own: i64, socket: &str) -> Left {
             };
             if ends {
                 let _ = std::fs::remove_file(socket);
-                unsafe {
-                    lk_vm_stop();
-                }
+                shutdown();
                 std::process::exit(0);
             }
         }
@@ -700,6 +715,15 @@ fn serve(client_fd: i64, shares: Arc<Mutex<Shares>>, gate: Arc<Mutex<Gate>>, soc
     }
 }
 
+fn shutdown() {
+    let fd=dial();
+    if fd>=0 {
+        client::Request::new("shutdown").send(fd);
+        let _=client::next_frame(fd); util::close_fd(fd);
+    }
+    unsafe {lk_vm_stop();}
+}
+
 fn carry(client_fd: i64, shares: Arc<Mutex<Shares>>, gate: &Arc<Mutex<Gate>>, socket: &str) {
     let mut disk_locks=Vec::new();
     let mut held: Vec<String> = Vec::new();
@@ -709,11 +733,7 @@ fn carry(client_fd: i64, shares: Arc<Mutex<Shares>>, gate: &Arc<Mutex<Gate>>, so
     while let Some((kind, body)) = client::next_frame(client_fd) {
         if kind == b'Q' {
             let _ = std::fs::remove_file(socket);
-            let guest=dial();
-            if guest>=0 { client::Request::new("sync").send(guest); let _=client::next_frame(guest); util::close_fd(guest); }
-            unsafe {
-                lk_vm_stop();
-            }
+            shutdown();
             util::send(client_fd, b'X', &vec![0u8, 0, 0, 0]);
             std::process::exit(0);
         }
@@ -875,7 +895,7 @@ pub fn host(text: &str) -> Result<(), String> {
     util::redirect_stderr(log_path(p.name.as_str()).as_str());
     let socket = socket_path(p.name.as_str());
     let _ = std::fs::remove_file(socket.as_str());
-    start(&p.shape, &Vec::new(), true)?;
+    start(&p.shape, &Vec::new(), p.name.as_str())?;
     let listener = match UnixListener::bind(socket.as_str()) {
         Ok(l) => l, Err(e) => {
             return Err(format!("cannot listen on {}: {}", socket, e));
@@ -885,7 +905,6 @@ pub fn host(text: &str) -> Result<(), String> {
     p.pid = std::process::id() as i64;
     p.started = util::now();
     p.holds = true;
-    util::write_file(state_path(p.name.as_str()).as_str(), serde_json::to_string(&p).unwrap().as_str())?;
     let gone = socket.clone();
     let _watch = std::thread::spawn(move || {
         while unsafe {
@@ -899,9 +918,18 @@ pub fn host(text: &str) -> Result<(), String> {
     let shares = Arc::new(Mutex::new(Shares {
         next: 0, list: Vec::new()
     }));
+    let host=p.clone();
     let gate = Arc::new(Mutex::new(Gate {
-        p: p, active: 0, turn: 0, armed: false, closing: false, watched: false
+        p: p, active: 1, turn: 0, armed: false, closing: false, watched: false
     }));
+    let ready=gate.clone();
+    let _restore=std::thread::spawn(move || {
+        if let Err(e)=crate::restore_profile(host.name.as_str()) {eprintln!("restore: {}",e);}
+        { let mut g=ready.lock().unwrap(); g.active-=1; }
+        if let Err(e)=util::write_file(state_path(host.name.as_str()).as_str(),serde_json::to_string(&host).unwrap().as_str()) {
+            eprintln!("{}",e); shutdown(); std::process::exit(1);
+        }
+    });
     loop {
         if let Ok((s, _)) = listener.accept() {
             let fd = s.into_raw_fd() as i64;

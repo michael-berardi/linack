@@ -1579,7 +1579,14 @@ pub fn active_protected() -> Protected {
                 }
             }
         } else {
-            clear_profile_uses(p.as_str());
+            let dir=vm::profile_dir(p.as_str());
+            if util::exists(format!("{}/containers.ext",dir).as_str()) {
+                for f in util::files_in(dir.as_str()) {
+                    if f.starts_with("container-") && f.ends_with(".use") && util::exists(format!("{}/{}.json",dir,f.trim_end_matches(".use")).as_str()) {
+                        parse_use_file(format!("{}/{}",dir,f).as_str(),&mut out);
+                    }
+                }
+            } else {clear_profile_uses(p.as_str());}
         }
     }
     out

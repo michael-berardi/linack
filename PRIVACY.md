@@ -19,4 +19,4 @@ Files on your Mac, in folders that only you can open:
 
 `linack engine` is opt-in and runs in the foreground. Its local Unix socket is owner-only. A client can request host mounts, use configured registry access and read container configuration, including environment variables. Never expose the socket to untrusted clients. Build caches, images and commits can contain data copied by your commands.
 
-Except for mounted data and saved images, what containers write is kept in memory and in a scratch file that has no name on the disk; both are gone when the microVM ends. `LINACK_CACHE_DIR`, `LINACK_DATA_DIR` and `LINACK_CONFIG_DIR` choose other folders.
+Profiles retain detached containers without `--rm`, including configuration, environment variables, logs and writable layers on the profile disk across VM shutdown. `linack rm` removes a container, not its volumes or images. Deletion is not secure erasure. `LINACK_CACHE_DIR`, `LINACK_DATA_DIR` and `LINACK_CONFIG_DIR` choose other folders.

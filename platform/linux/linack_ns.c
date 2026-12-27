@@ -1440,7 +1440,7 @@ static void forget(const char *dir) {
     int rw=open_(cat(dir,"/rw",NULL),O_DIRECTORY|O_NOFOLLOW,0);
     if (rw>=0) { discard_children(rw); close_(rw); }
     for (int i = 0; i < q.nsecret; i++) unlink_(cat(dir, "/secret", str(i), NULL));
-    const char *f[] = {"/pid", "/exit", "/info", "/defaults", "/log", "/log.tmp", "/resolv", "/hosts", "/hostname", "/ip", "/meta", "/request", "/guard", "/stop", "/restart"};
+    const char *f[] = {"/pid", "/exit", "/info", "/defaults", "/log", "/log.tmp", "/resolv", "/hosts", "/hostname", "/ip", "/meta", "/request", "/guard", "/result", "/stop", "/restart"};
     for (u64 i = 0; i < sizeof f / sizeof *f; i++) unlink_(cat(dir, f[i], NULL));
     const char *d[] = {"/rw", "/root", "/from", ""}; for (int i = 0; i < 4; i++) SC(35, AT_CWD, cat(dir, d[i], NULL), 0x200, 0, 0);
 }
@@ -1465,10 +1465,10 @@ static char mounted_tags[64][65]; static int nmounted_tags;
 static int block_write(int fd, u32 index, void *page) {
     return SC(68,fd,page,4096,(u64)index*4096,0)!=4096;
 }
-static int format_volume(int fd) {
+static int format_volume(int fd, int block_device) {
     enum { groups=32, blocks=32768, inodes=8192, first=4+inodes/16 };
     static u8 sb[4096], desc[4096], buf[4096];
-    if (SC(46,fd,(u64)groups*blocks*4096,0,0,0)) return -1;
+    if (!block_device && SC(46,fd,(u64)groups*blocks*4096,0,0,0)) return -1;
     u32 *s=(void *)sb;
     s[0]=groups*inodes; s[1]=groups*blocks; s[3]=groups*(blocks-first)-1; s[4]=groups*inodes-10;
     s[6]=s[7]=2; s[8]=s[9]=blocks; s[10]=inodes; s[12]=now_s();
@@ -1512,7 +1512,7 @@ static char *linux_volume(char *at) {
     char *path=cat(at,"/data.ext",NULL);
     int back=open_(path,O_RDWR|O_NOFOLLOW|O_CREAT|O_EXCL,0600);
     if (back>=0) {
-        if (format_volume(back)) { unlink_(path); fatal("cannot initialize volume"); }
+        if (format_volume(back,0)) { unlink_(path); fatal("cannot initialize volume"); }
     } else if (back==-EEXIST) back=open_(path,O_RDWR|O_NOFOLLOW,0600);
     if (back<0) fatal(cat("cannot open volume: ",reason(back),NULL));
     char *mnt=cat("/run/vol/d",str(ntrees),NULL); mkdir_(mnt,0700);
@@ -1764,7 +1764,7 @@ again:;
         int automatic = q.policy && (eq(q.policy, "always") || eq(q.policy, "unless-stopped") || (code && eq(q.policy, "on-failure")));
         if (q.detach && (requested || automatic) && statat(AT_CWD, cat(dir, "/stop", NULL), &st, 0)) {
             if (!requested) sleep_ms(200);
-            if (statat(AT_CWD, cat(dir, "/stop", NULL), &st, 0)) goto again;
+            if (statat(AT_CWD,"/run/shutdown",&st,0) && statat(AT_CWD, cat(dir, "/stop", NULL), &st, 0)) goto again;
         }
     }
     if (q.export && code == 0) {
@@ -1793,6 +1793,33 @@ again:;
         c_dir = NULL;
     }
     frame_exit(code); leave();
+}
+// Never act on a PID from a previous boot. Only requests retained by -d
+// without --rm survive; interrupted ephemeral builds are discarded.
+static int sweep(int boot, int sig) {
+    int d=open_("/run/c",O_DIRECTORY,0), active=0; char buf[8192]; i64 n;
+    u64 mark=used;
+    while (d>=0 && (n=SC(61,d,buf,sizeof buf,0,0))>0) for (int i=0;i<n;) {
+        struct dent *e=(void *)(buf+i); i+=e->len;
+        if (!plain_name(e->name)) continue;
+        used=mark;
+        char *dir=cat("/run/c/",e->name,NULL), *pid=cat(dir,"/pid",NULL), *ex=cat(dir,"/exit",NULL);
+        struct st st;
+        if (boot) {
+            if (statat(AT_CWD,cat(dir,"/request",NULL),&st,0)) {
+                int fd=open_(dir,O_DIRECTORY|O_NOFOLLOW,0);
+                if (fd>=0) {discard_children(fd); close_(fd); SC(35,d,e->name,0x200,0,0);}
+                continue;
+            }
+            unlink_(pid); unlink_(cat(dir,"/ip",NULL)); unlink_(cat(dir,"/restart",NULL));
+            if (statat(AT_CWD,ex,&st,0) && spill_text(ex,"137")) fatal("cannot recover container state");
+        } else if (statat(AT_CWD,ex,&st,0)) {
+            active++;
+            char *p=slurp(pid,32,NULL);
+            if (sig && p && num(p)>1) kill_(num(p),sig);
+        }
+    }
+    used=mark; close_(d); return active;
 }
 static void op_list(void) {
     int d = (int)open_("/run/c", O_DIRECTORY, 0); char *buf = alloc(32768); i64 n; struct st s;
@@ -1828,6 +1855,8 @@ static void op_manage(void) {
         tar_begin(-1); tar_children(fd,"",1); tar_end(); close_(fd);
     } else if (eq(q.op,"pause") || eq(q.op,"unpause")) {
         if (!pid || spill_text(cat(CG "/",q.name,"/cgroup.freeze",NULL),eq(q.op,"pause")?"1":"0")) fatal("cannot change freezer state");
+    } else if (eq(q.op,"manual")) {
+        struct st st; if (!statat(AT_CWD,cat(dir,"/stop",NULL),&st,0)) frame_text('O',"yes");
     } else if (eq(q.op, "meta")) {
         char *meta = slurp(cat(dir, "/meta", NULL), 2 << 20, NULL);
         char *ip = slurp(cat(dir, "/ip", NULL), 24, NULL);
@@ -1927,14 +1956,22 @@ static void serve(void) {
     b[n] = 0; q.rows = 24; q.cols = 80; parse(b, n); if (!q.op) fatal("the request names no operation");
     // The clock stops while the Mac sleeps.
     if (q.time) { i64 d = q.time - now_s(); if (d > 1 || d < -1) { struct ts t = {q.time, 0}; SC(112, 0, &t, 0, 0, 0); } }
+    if (eq(q.op,"shutdown")) {
+        spill_text("/run/shutdown","");
+        for (int i=0; i<400 && sweep(0,i==0 ? 15 : i>=100 ? SIGKILL : 0); i++) sleep_ms(10);
+        SC(81,0,0,0,0,0); SC(39,"/run/c",0,0,0,0); frame_exit(0); leave();
+    }
     if (eq(q.op,"sync")) { SC(81,0,0,0,0,0); frame_exit(0); leave(); }
     if (eq(q.op, "ping")) { char *up = slurp("/run/boot-ms", 32, NULL), *ip = slurp("/run/net-ready", 64, NULL); frame_text('O', cat(up ? up : "", "\t", ip ? ip : "", NULL)); frame_exit(0); leave(); }
-    if (eq(q.op, "run") || eq(q.op,"resume")) op_run(0);
+    if (eq(q.op, "run") || eq(q.op,"resume")) {
+        struct st st; if (!statat(AT_CWD,"/run/shutdown",&st,0)) fatal("VM shutting down");
+        op_run(0);
+    }
     if (eq(q.op, "exec")) op_run(1);
     if (eq(q.op, "list")) op_list();
     if (eq(q.op, "remove")) op_remove();
     if (eq(q.op, "logs")) op_logs();
-    if (eq(q.op,"commit") || eq(q.op,"pause") || eq(q.op,"unpause") || eq(q.op, "meta") || eq(q.op, "stats") || eq(q.op, "signal") || eq(q.op, "restart")) op_manage();
+    if (eq(q.op,"manual") || eq(q.op,"commit") || eq(q.op,"pause") || eq(q.op,"unpause") || eq(q.op, "meta") || eq(q.op, "stats") || eq(q.op, "signal") || eq(q.op, "restart")) op_manage();
     if (eq(q.op, "wait")) op_wait();
     if (eq(q.op, "dial")) op_dial();
     fatal("unknown operation");
@@ -2037,7 +2074,7 @@ __attribute__((used)) void agent_main(void) {
     mount_("devpts", "/dev/pts", "devpts", MS_NOSUID | MS_NOEXEC, "ptmxmode=0666,mode=620,gid=5"); mount_("shm", "/dev/shm", "tmpfs", MS_NOSUID | MS_NODEV, "mode=1777");
     SC(36, "/proc/self/fd", AT_CWD, "/dev/fd", 0, 0); net_up("lo"); SC(161, "linack", 6, 0, 0, 0);
     setup_groups();
-    char *cmd = slurp("/proc/cmdline", 4096, NULL); int net = 0, ros = 0; if (cmd) for (char *p = cmd; p; p = chr(p, ' ') ? chr(p, ' ') + 1 : NULL) { if (after(p, "linack.net=1")) net = 1; if (after(p, "linack.net=2")) net = 2; if (after(p, "linack.rosetta=1")) ros = 1; }
+    char *cmd = slurp("/proc/cmdline", 4096, NULL); int disk=0, net = 0, ros = 0; if (cmd) for (char *p = cmd; p; p = chr(p, ' ') ? chr(p, ' ') + 1 : NULL) { if (after(p,"linack.disk=")) disk=num(p+12); if (after(p, "linack.net=1")) net = 1; if (after(p, "linack.net=2")) net = 2; if (after(p, "linack.rosetta=1")) ros = 1; }
     if (net==1) load_list("/lib/linack/net", "");
     load_list("/lib/linack/first", "");
     mkdir_("/run/modloop", 0755); mkdir_("/run/store", 0755); mkdir_("/run/l", 0755); i64 r = -1; for (int i = 0; i < 200 && (r = mount_("/dev/vda", "/run/modloop", "squashfs", MS_RDONLY, NULL)) < 0; i++) sleep_ms(1);
@@ -2045,6 +2082,16 @@ __attribute__((used)) void agent_main(void) {
     load_list("/lib/linack/second", "/run/modloop/");
     char *rel = slurp("/proc/sys/kernel/osrelease", 128, NULL); if (rel && chr(rel, '\n')) *chr(rel, '\n') = 0;
     if (r == 0 && rel) mount_(cat("/run/modloop/modules/", rel, NULL), cat("/lib/modules/", rel, NULL), NULL, MS_BIND, NULL);  // for modprobe
+    if (disk) {
+        mkdir_("/run/c",0700);
+        if (disk==2) {
+            int fd=open_("/dev/vdc",O_RDWR,0);
+            if (fd<0 || format_volume(fd,1)) fatal("cannot format new profile disk");
+            close_(fd);
+        }
+        if (mount_("/dev/vdc","/run/c","ext4",MS_NODEV|MS_NOSUID,"errors=remount-ro")) fatal("cannot mount profile disk; not reformatting");
+        sweep(1,0);
+    }
     if (!fork_(0)) {swap_disk("/dev/vdb"); exit_(0);}
     if ((r = mount_("store", "/run/store", "virtiofs", MS_RDONLY, NULL)) < 0) note(cat("the image store: ", reason(r), NULL));
     if (ros) {

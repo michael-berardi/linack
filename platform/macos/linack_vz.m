@@ -91,6 +91,11 @@ ClackString lk_vm_start(ClackString config) {
         d = [[VZDiskImageStorageDeviceAttachment alloc] initWithURL:file(o[@"swap"]) readOnly:NO cachingMode:VZDiskImageCachingModeCached synchronizationMode:VZDiskImageSynchronizationModeNone error:&e];
         if (!d) return problem(@"cannot attach the scratch disk", e);
         [disks addObject:[[VZVirtioBlockDeviceConfiguration alloc] initWithAttachment:d]];
+        if ([o[@"vols"] boolValue]) {
+            d = [[VZDiskImageStorageDeviceAttachment alloc] initWithURL:file(o[@"persistent"]) readOnly:NO error:&e];
+            if (!d) return problem(@"cannot attach the profile disk", e);
+            [disks addObject:[[VZVirtioBlockDeviceConfiguration alloc] initWithAttachment:d]];
+        }
         c.storageDevices = disks;
 
         if ([o[@"net"] boolValue]) {

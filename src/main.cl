@@ -632,6 +632,11 @@ fn run(args: &[String]) -> Result<i32, String> {
     session.end();
     if detach && ended.as_ref().map(|e|e.code==0).unwrap_or(false) {
         oci::record_container_use(session.profile.as_str(),name.as_str(),&image);
+        if !a.has("--rm","--rm") {
+            // Reconnect mounts from trusted host input only, never from guest metadata.
+            let trusted=json!({"Id":meta["Id"],"HostConfig":meta["HostConfig"],"Mounts":meta["Mounts"],"NetworkSettings":meta["NetworkSettings"]});
+            util::write_secret_file(saved_path(session.profile.as_str(),name.as_str()).as_str(),trusted.to_string().as_str())?;
+        }
         println!("{}", name);
     }
     lease.release();
@@ -675,11 +680,40 @@ fn connect_mounts(session:&Session, fd:i64, volumes:&Vec<Volume>, ports:&Vec<Por
     setup_err
 }
 
-fn resume(s:&Session, name:&str, v:&mut Value) -> Result<(),String> {
+fn saved_path(profile:&str,name:&str)->String {format!("{}/container-{}.json",vm::profile_dir(profile),name)}
+
+fn saved(profile:&str,name:&str)->Result<Value,String> {
+    if !util::plain_name(name) {return Err("invalid container name".to_string());}
+    let data=std::fs::read_to_string(saved_path(profile,name)).map_err(|_|format!("no retained configuration for {}",name))?;
+    serde_json::from_str(data.as_str()).map_err(|_|"bad saved container".to_string())
+}
+
+fn restore_profile(profile:&str)->Result<(),String> {
+    let s=Session{profile:profile.to_string()};
+    for c in containers(&s)? {
+        let n=c[0].as_str();
+        let Ok(v)=saved(profile,n) else {continue;};
+        let policy=v["HostConfig"]["RestartPolicy"]["Name"].as_str().unwrap_or("no");
+        if policy=="unless-stopped" {
+            let mut r=Request::new("manual"); r.add("name",n);
+            if !simple(&s,&r,true)?.output.is_empty() {continue;}
+        } else if policy!="always" {continue;}
+        if let Err(e)=resume(&s,n,&mut metadata(&s,n)?) {eprintln!("cannot restore {}: {}",n,e);}
+    }
+    Ok(())
+}
+
+fn resume(s:&Session, name:&str, current:&mut Value) -> Result<(),String> {
+    let mut v=saved(s.profile.as_str(),name)?;
+    if v["Id"].as_str()!=current["Id"].as_str() {return Err("saved container identity mismatch".to_string());}
     let mut volumes=Vec::new(); let mut ports=Vec::new();
     if let Some(ms)=v["Mounts"].as_array() {
         for m in ms {
             if m["Type"].as_str()==Some("tmpfs") { continue; }
+            let source=m["Source"].as_str().unwrap_or("");
+            if std::fs::canonicalize(source).map(|p|p.display().to_string()).unwrap_or_default()!=source {
+                return Err("mount source moved or missing; check the original path".to_string());
+            }
             let mut vol=volume(format!("{}:{}:{}",m["Source"].as_str().unwrap_or(""),m["Destination"].as_str().unwrap_or(""),if m["RW"].as_bool()==Some(true) {"rw"} else {"ro"}).as_str())?;
             vol.disk=m["LinuxVolume"].as_bool()==Some(true); volumes.push(vol);
         }
@@ -693,7 +727,7 @@ fn resume(s:&Session, name:&str, v:&mut Value) -> Result<(),String> {
     }
     let mut r=Request::new("resume"); r.add("name",name); r.add("detach","1");
     let fd=s.open()?;
-    let err=connect_mounts(s,fd,&volumes,&ports,name,v,&mut r);
+    let err=connect_mounts(s,fd,&volumes,&ports,name,&mut v,&mut r);
     if !err.is_empty() { util::close_fd(fd); return Err(err); }
     r.send(fd);
     let end=attend(fd,&Streams{keep:true,..Streams::default()}); util::close_fd(fd);
@@ -900,6 +934,7 @@ fn rm(args: &[String]) -> Result<i32, String> {
         r.flag("keep", a.has("--force", "-f"));
         if let Err(e)=simple(&s,&r,false) { errors.push(e); continue; }
         oci::clear_container_use(s.profile.as_str(), n.as_str());
+        if util::plain_name(n.as_str()) {let _=std::fs::remove_file(saved_path(s.profile.as_str(),n.as_str()));}
         println!("{}", n);
     }
     // A microVM that only started for a detached container ends with the last one.
@@ -1239,7 +1274,6 @@ fn stop(args: &[String]) -> Result<i32, String> {
     };
     for n in names {
         let was = vm::stop_warm(n.as_str())?;
-        oci::clear_profile_uses(n.as_str());
         if was || !a.has("--all", "-a") {
             println!("{} {}", n, if was {
                 "stopped"
@@ -1490,7 +1524,17 @@ fn metadata(s: &Session, name: &str) -> Result<Value, String> {
 fn uses(kind: &str, name: &str) -> Result<Vec<Value>, String> {
     let mut users = Vec::new();
     for p in vm::profiles() {
-        if vm::running(p.as_str()).is_none() { continue; }
+        if vm::running(p.as_str()).is_none() {
+            for f in util::files_in(vm::profile_dir(p.as_str()).as_str()) {
+                if let Some(n)=f.strip_prefix("container-").and_then(|x|x.strip_suffix(".json")) {
+                    let v=saved(p.as_str(),n)?;
+                    if v["NetworkSettings"]["Networks"][name].is_object() && kind=="network" || kind=="volume" && v["Mounts"].as_array().map(|l|l.iter().any(|m|m["Name"].as_str()==Some(name))).unwrap_or(false) {
+                        users.push(json!({"Name":n}));
+                    }
+                }
+            }
+            continue;
+        }
         let s = Session { profile: p };
         for c in containers(&s)? {
             let v = metadata(&s, c[0].as_str())?;
@@ -1692,6 +1736,9 @@ fn command(name: &str, rest: &[String]) -> Result<i32, String> {
         "cp" => copy(rest),
         "start" => {
             let a=Args::parse(rest,&["--rosetta","--no-rosetta"], &["--profile","--cpus","--cpu","-m","--memory","--network","--net"],true)?;
+            if !a.rest.is_empty() && util::plain_name(profile_of(&a).as_str()) && saved(profile_of(&a).as_str(),a.rest[0].as_str()).is_ok() {
+                vm::start_warm(profile_of(&a).as_str(),&vm::default_shape(),true)?;
+            }
             if !a.rest.is_empty() { if let Ok(s)=session_of(profile_of(&a).as_str()) {
                 if containers(&s)?.iter().any(|c|c[0]==a.rest[0]) { return manage("start",rest); }
             } }

@@ -1,6 +1,6 @@
 # Architecture
 
-Linack is one Clack program. Platform-specific interfaces and the compression adapter use C or Objective-C:
+Linack is one Clack program (built with Clack 0.10.3). Platform-specific interfaces and the compression adapter use C or Objective-C:
 
 | File | What it does |
 | --- | --- |
@@ -36,7 +36,7 @@ Each container has its own mount, process, host name, IPC and network namespaces
 
 Shared folders use virtiofs. Files that a container creates there belong to you on the Mac. Warm microVMs add and release entries in a multiple-directory share as containers come and go. `-v name:/path` keeps a folder in `~/.local/share/linack/volumes`. A new, empty named volume at an image-declared `VOLUME` uses a sparse 4 GiB Linux filesystem (`data.ext`) for ownership, case sensitivity and hard links. This is single-mount and unjournaled: stop the database cleanly, back it up, and do not edit the disk while mounted. Other named volumes and bind mounts retain Mac filesystem semantics; Linux `chown` may fail there. Image volumes without a user mount are temporary tmpfs, not durable anonymous volumes.
 
-`linack exec NAME` targets a running container; use `linack exec --vm` for the VM itself. `stop NAME` prefers a running container over a VM; `vm stop NAME` is unambiguous. Container stop honors `STOPSIGNAL` (default TERM), then KILL after the timeout. Restart policies operate within the VM lifetime. `start NAME` and `restart NAME` reuse the saved guest request, writable layer, identity and port numbers for detached containers without `--rm`. Stopped `cp` sees the root filesystem, not the contents of detached mounts. `commit` streams changes into an image; it excludes mounted data and does not quiesce a live process. `pause` and `unpause` use the cgroup freezer. `attach` follows new log output only; it does not reconnect stdin. `-dit` allocates a PTY. `logs --since` accepts integer durations, epoch seconds and UTC timestamps at second resolution. Logs keep a rolling window of roughly 8–16 MiB. Explicit `vm start` remembers CPUs, RAM, network and Rosetta, not folder shares. Stopping a VM discards all containers. Use named volumes for persistent data. `--init` inserts a signal-forwarding PID 1 that reaps children. `logs -ft --tail 50`, `port`, `inspect` and `stats --no-stream` query the VM without a separate daemon.
+`linack exec NAME` targets a running container; use `linack exec --vm` for the VM itself. `stop NAME` prefers a running container over a VM; `vm stop NAME` is unambiguous. Container stop honors `STOPSIGNAL` (default TERM), then KILL after the timeout. `always` and `unless-stopped` also run at VM startup; the latter honors manual stops. `on-failure` operates within the VM lifetime. `start NAME` and `restart NAME` reuse the saved guest request, writable layer, identity and port numbers for detached containers without `--rm`. Stopped `cp` sees the root filesystem, not the contents of detached mounts. `commit` streams changes into an image; it excludes mounted data and does not quiesce a live process. `pause` and `unpause` use the cgroup freezer. `attach` follows new log output only; it does not reconnect stdin. `-dit` allocates a PTY. `logs --since` accepts integer durations, epoch seconds and UTC timestamps at second resolution. Logs keep a rolling window of roughly 8–16 MiB. Explicit `vm start` remembers CPUs, RAM, network and Rosetta, not folder shares. A sparse 4 GiB Linux disk per warm profile persists detached, retained containers, their logs and requests. The guest clears stale PIDs on startup and syncs on orderly shutdown. The disk is unjournaled; a crash can lose data. Only newly created disks are formatted. Use named volumes for persistent data. `--init` inserts a signal-forwarding PID 1 that reaps children. `logs -ft --tail 50`, `port`, `inspect` and `stats --no-stream` query the VM without a separate daemon.
 
 ## Network
 
@@ -70,4 +70,4 @@ A frame is one byte for its kind, four for the length and the content. The first
 
 ## Not there
 
-Linux and Intel hosts, persistent VM disks, full Docker Engine/BuildKit parity, SSH agent mounts, remote build caches, parallel build stages, YAML anchors and advanced Compose extensions.
+Linux and Intel hosts, full Docker Engine/BuildKit parity, SSH agent mounts, remote build caches, parallel build stages, YAML anchors and advanced Compose extensions.

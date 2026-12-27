@@ -215,6 +215,20 @@ is "named volume" "$("$L" run --rm -v store:/data:ro "$I" cat /data/file)" held
 "$L" run -d --name retry --restart on-failure "$I" sh -c 'if [ ! -e /once ]; then touch /once; echo first; exit 1; fi; echo second' >/dev/null
 is "policy and logs follow" "$("$L" logs -f retry | xargs)" 'first second'
 "$L" rm retry >/dev/null
+"$L" run -d --name durable -v durable-volume:/mnt "$I" sh -c 'echo run >>/count; echo log; sleep 90' >/dev/null
+"$L" run -d --name resume-me --restart always "$I" sleep 90 >/dev/null
+"$L" run -d --name stay-down --restart unless-stopped "$I" sleep 90 >/dev/null
+"$L" stop -t 0 stay-down >/dev/null
+"$L" vm stop >/dev/null
+"$L" volume rm durable-volume >/dev/null 2>&1; is 'offline volume protected' $? 125
+"$L" vm start >/dev/null
+is 'boot restart policies' "$("$L" ps -q)" resume-me
+has 'durable listing' "$("$L" ps -aq)" durable
+is 'durable log' "$("$L" logs durable)" log
+"$L" start durable >/dev/null
+is 'durable upper' "$("$L" exec durable cat /count | xargs)" 'run run'
+"$L" rm -f durable resume-me stay-down >/dev/null
+"$L" volume rm durable-volume >/dev/null
 "$L" vm stop >/dev/null
 
 cat >"$W/compose.yaml" <<'YAML'
