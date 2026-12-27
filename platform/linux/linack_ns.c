@@ -809,7 +809,7 @@ static int to_mac(u8 proto, const u8 *addr) {  // addr: struct sockaddr_in
 }
 static void one_way(int from, int to) { static u8 b[262144]; i64 n; while ((n = read_(from, b, sizeof b)) > 0) if (write_all(to, b, (u64)n) < 0) break; SC(210, to, 1, 0, 0, 0); }
 static void __attribute__((noreturn)) both_ways(int a, int b) {
-    i64 pid = fork_(0); if (!pid) { one_way(a, b); exit_(0); }
+    i64 pid = fork_(0); if (!pid) { SC(167,1,SIGKILL,0,0,0); one_way(a, b); exit_(0); }
     one_way(b, a); int st; wait_(pid, &st, 0); exit_(0);
 }
 // Hold outbound SYNs at LOCAL_OUT until the real peer has answered. Only
@@ -1566,7 +1566,9 @@ static void forget(const char *dir) {
 }
 static int resuming;
 static char *c_dir, *c_root, *c_rw, *c_from;
+static void close_sockets(void);
 static void cleanup_container(void) {
+    close_sockets();
     if (c_dir && endpoint) unlink_(endpoint);
     if (c_from) { SC(39, c_from, 2, 0, 0, 0); c_from = NULL; }
     if (c_root) { SC(39, c_root, 2, 0, 0, 0); c_root = NULL; }
@@ -1651,9 +1653,43 @@ static char *linux_volume(char *at) {
     if (r) fatal(cat("cannot mount volume: ",reason(r),NULL));
     disk_mounts[ndisks++]=mnt; return mnt;
 }
+// Unix socket mounts live outside the layer. A per-request opaque token
+// selects a host-approved endpoint; never expose a host directory.
+static int socket_workers[64], nworkers;
+static void close_sockets(void) {
+    for (int i=0;i<nworkers;i++) {
+        int status; kill_(socket_workers[i],SIGKILL); wait_(socket_workers[i],&status,0);
+    }
+    nworkers=0;
+}
+static void socket_tree(const char *token,const char *to) {
+    if (strlen(token)!=48 || !plain_name(token) || *to!='/') fatal(cat("invalid socket mount: ",str(strlen(token))," to ",to,NULL));
+    char *path=cat("/run/sock-",token,NULL); unlink_(path);
+    struct {u16 family; char path[108];} addr={1,{0}};
+    memcpy(addr.path,path,strlen(path));
+    int listener=SC(198,1,1|O_CLOEXEC,0,0,0);
+    if (listener<0 || SC(200,listener,&addr,sizeof addr,0,0)<0 || SC(201,listener,64,0,0,0)<0 || SC(53,AT_CWD,path,0600,0,0)<0) fatal("cannot bind forwarded socket");
+    take_tree(path,to,0);
+    int worker=fork_(0);
+    if (worker<0) fatal("cannot start socket forwarder");
+    if (worker) {socket_workers[nworkers++]=worker; close_(listener); return;}
+    SC(167,1,SIGKILL,0,0,0); close_(conn); signal_(SIGCHLD,1);
+    for (;;) {
+        int c=SC(242,listener,0,0,O_CLOEXEC,0);
+        if (c<0) exit_(0);
+        if (!fork_(0)) {
+            SC(167,1,SIGKILL,0,0,0); signal_(SIGCHLD,0);close_(listener);
+            u8 addr[16]={0}; int fd=to_mac(1,addr);
+            if (fd<0 || write_all(fd,token,48)) exit_(1);
+            both_ways(c,fd);
+        }
+        close_(c);
+    }
+}
 static void mount_volume(const char *v) {  // tag|name in the share|guest path|ro or rw
     char *tag = cat(v, NULL), *name = chr(tag, '|'); if (!name) fatal("bad volume"); *name++ = 0;
     char *to = chr(name, '|'); if (!to) fatal("bad volume"); *to++ = 0; char *how = rchr(to, '|'); if (!how) fatal("bad volume"); *how++ = 0;
+    if (eq(tag,"socket")) {socket_tree(name,to);return;}
     if (!plain_name(tag) || strlen(tag) > 64) fatal("bad volume");
     if (*name) check_rel_path(name);
     char *at = cat("/run/vol/", tag, NULL); mkdirs("/run/vol", 0700); mkdir_(at, 0700);
@@ -1892,7 +1928,7 @@ again:;
     i64 pid = fork_(!inside && !base ? NEWPID | NEWNS : 0);
     if (pid < 0) fatal(cat("cannot start a process: ", reason(pid), NULL));
     if (!pid) {
-        c_dir = c_root = c_rw = c_from = NULL;
+        c_dir = c_root = c_rw = c_from = NULL; nworkers=0;
         tell = pt[1]; hear = ph[0]; close_(pt[0]); close_(ph[1]); close_(pi[1]); close_(po[0]); close_(pe[0]);
         SC(167, 1, SIGKILL, 0, 0, 0);
         if (conn >= 0) { close_(conn); conn = -1; }
@@ -1934,6 +1970,8 @@ again:;
     }
     if (q.detach && !started) { started = 1; log_fd = (int)open_(log_path, O_RDWR | O_CREAT | (resuming ? 0 : O_TRUNC), 0600); log_n=SC(62,log_fd,0,2,0,0); frame('S', "", 0); frame_exit(0); close_(conn); conn = -1; }
     int code = supervise(pid, in, out, err);
+    close_sockets();
+    for (int i=0;i<q.nv;i++) if (after(q.vols[i],"socket|")) {char *path=cat("/run/sock-",q.vols[i]+7,NULL); *chr(path,'|')=0; unlink_(path);}
     if (term) unlink_(term);
     if (watcher>0) {int st; kill_(watcher,SIGKILL); wait_(watcher,&st,0);}
     if (inside && conn<0) exit_(code);

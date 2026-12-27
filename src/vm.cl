@@ -90,7 +90,7 @@ pub fn default_shape() -> Shape {
     }
 }
 
-fn start(shape: &Shape, volumes: &Vec<Volume>, profile: &str) -> Result<(), String> {
+fn start(shape: &Shape, volumes: &Vec<Volume>, profile: &str, sockets:net::Sockets) -> Result<(), String> {
     boot::prepare(false)?;
     util::make_dir(util::store_dir().as_str())?;
     let dir = format!("{}/run", util::cache_dir());
@@ -166,8 +166,9 @@ fn start(shape: &Shape, volumes: &Vec<Volume>, profile: &str) -> Result<(), Stri
                     if fd < 0 {
                         break;
                     }
+                    let allowed=sockets.clone();
                     let _one = std::thread::spawn(move || {
-                        net::carry(fd);
+                        net::carry(fd,&allowed);
                     });
                 }
             });
@@ -212,7 +213,11 @@ fn start(shape: &Shape, volumes: &Vec<Volume>, profile: &str) -> Result<(), Stri
 }
 
 pub fn cold(shape: &Shape, volumes: &Vec<Volume>) -> Result<Session, String> {
-    start(shape, volumes, "")?;
+    cold_with_sockets(shape,volumes,net::Sockets::default())
+}
+
+pub fn cold_with_sockets(shape:&Shape,volumes:&Vec<Volume>,sockets:net::Sockets)->Result<Session,String> {
+    start(shape, volumes, "",sockets)?;
     Ok(Session {
         profile: String::new()
     })
@@ -632,6 +637,7 @@ struct Share {
 }
 
 struct Shares {
+    sockets:net::Sockets,
     next: usize, list: Vec<Share>
 }
 
@@ -725,6 +731,7 @@ fn shutdown() {
 }
 
 fn carry(client_fd: i64, shares: Arc<Mutex<Shares>>, gate: &Arc<Mutex<Gate>>, socket: &str) {
+    let mut grants=Vec::new();
     let mut disk_locks=Vec::new();
     let mut held: Vec<String> = Vec::new();
     let mut open: Vec<net::Listener> = Vec::new();
@@ -769,6 +776,14 @@ fn carry(client_fd: i64, shares: Arc<Mutex<Shares>>, gate: &Arc<Mutex<Gate>>, so
                 0u8
             }]);
             continue;
+        }
+        if kind == b'J' {
+            let g=gate.lock().unwrap();
+            if g.p.name!="default" || g.p.shape.net!="user" || grants.len()>=64 {
+                util::send(client_fd,b'M',&b"Engine socket requires the default user-network VM".to_vec());continue;
+            }
+            let id=net::grant(&shares.lock().unwrap().sockets,format!("{}/docker.sock",profile_dir("default")).as_str());
+            grants.push(id.clone());util::send(client_fd,b'J',&id.into_bytes());continue;
         }
         if kind == b'V' {
             let v: Value = serde_json::from_str(String::from_utf8_lossy(&body).to_string().as_str()).unwrap_or(json!( {}));
@@ -853,7 +868,7 @@ fn carry(client_fd: i64, shares: Arc<Mutex<Shares>>, gate: &Arc<Mutex<Gate>>, so
         let g = gate.lock().unwrap();
         g.p.on_demand
     };
-    if detached && (on_demand || !open.is_empty() || !held.is_empty()) {
+    if detached && (on_demand || !open.is_empty() || !held.is_empty() || !grants.is_empty()) {
         // Ports and shared folders stay active until the container exits, and so does an on-demand microVM.
         let vm = dial();
         if vm >= 0 {
@@ -870,6 +885,7 @@ fn carry(client_fd: i64, shares: Arc<Mutex<Shares>>, gate: &Arc<Mutex<Gate>>, so
     }
     drop(disk_locks);
     let mut s = shares.lock().unwrap();
+    for id in grants {s.sockets.lock().unwrap().remove(&id);}
     release_shares(&mut s, &held);
 }
 
@@ -895,7 +911,8 @@ pub fn host(text: &str) -> Result<(), String> {
     util::redirect_stderr(log_path(p.name.as_str()).as_str());
     let socket = socket_path(p.name.as_str());
     let _ = std::fs::remove_file(socket.as_str());
-    start(&p.shape, &Vec::new(), p.name.as_str())?;
+    let sockets=net::Sockets::default();
+    start(&p.shape, &Vec::new(), p.name.as_str(),sockets.clone())?;
     let listener = match UnixListener::bind(socket.as_str()) {
         Ok(l) => l, Err(e) => {
             return Err(format!("cannot listen on {}: {}", socket, e));
@@ -916,7 +933,7 @@ pub fn host(text: &str) -> Result<(), String> {
         std::process::exit(1);
     });
     let shares = Arc::new(Mutex::new(Shares {
-        next: 0, list: Vec::new()
+        sockets:sockets, next: 0, list: Vec::new()
     }));
     let host=p.clone();
     let gate = Arc::new(Mutex::new(Gate {

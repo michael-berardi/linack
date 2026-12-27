@@ -30,10 +30,10 @@ fn decode(s:&str) -> Result<String,String> {
 
 fn write(fd:i64,text:&str) -> bool { util::write_fd(fd,&text.to_string().into_bytes()) }
 fn response(fd:i64,status:i64,kind:&str,body:&str) {
-    let reason=match status {200=>"OK",201=>"Created",204=>"No Content",400=>"Bad Request",404=>"Not Found",409=>"Conflict",_=>"Not Implemented"};
-    write(fd,format!("HTTP/1.1 {} {}\r\nApi-Version: 1.45\r\nOstype: linux\r\nDocker-Experimental: false\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",status,reason,kind,body.len(),body).as_str());
+    let reason=match status {200=>"OK",201=>"Created",204=>"No Content",304=>"Not Modified",400=>"Bad Request",404=>"Not Found",409=>"Conflict",_=>"Not Implemented"};
+    write(fd,format!("HTTP/1.1 {} {}\r\nBuilder-Version: 1\r\nApi-Version: 1.45\r\nOstype: linux\r\nDocker-Experimental: false\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",status,reason,kind,body.len(),body).as_str());
 }
-fn reply(fd:i64,status:i64,obj:Value) {response(fd,status,"application/json",if status==204 {String::new()} else {obj.to_string()}.as_str());}
+fn reply(fd:i64,status:i64,obj:Value) {response(fd,status,"application/json",if status==204 || status==304 {String::new()} else {obj.to_string()}.as_str());}
 fn reject(fd:i64,status:i64,text:&str) {reply(fd,status,json!({"message":text}));}
 fn line(fd:i64) -> Result<String,String> {
     let mut bytes=Vec::new(); let mut buf=Vec::new();
@@ -75,11 +75,16 @@ fn run_args(name:&str,c:&Value)->Result<Vec<String>,String> {
     if yes(&h["Init"]) {args.push("--init".to_string());}
     if let Some(list)=h["Binds"].as_array() {for b in list {
         let source=text(b).split(':').next().unwrap_or("");
-        if source.ends_with(".sock") {return Err("socket mounts are not supported".to_string());}
+        let socket=format!("{}/docker.sock",vm::profile_dir("default"));
+        if source=="/var/run/docker.sock" {append(&mut args,"-v",format!("{}{}",socket,&text(b)[source.len()..]).as_str());}
+        else if source.ends_with(".sock") && source!=socket.as_str() {return Err("only Linack's own Engine socket can be mounted".to_string());}
+        else {append(&mut args,"-v",text(b));}
     }}
-    for (key,flag) in [("Binds","-v"),("ExtraHosts","--add-host"),("Dns","--dns")] {add_list(&mut args,flag,&h[key]);}
+    for (key,flag) in [("ExtraHosts","--add-host"),("Dns","--dns")] {add_list(&mut args,flag,&h[key]);}
     if let Some(items)=h["Mounts"].as_array() {for m in items {
-        append(&mut args,"--mount",format!("type={},source={},target={}{}",text(&m["Type"]),text(&m["Source"]),text(&m["Target"]),if yes(&m["ReadOnly"]) {",ro"} else {""}).as_str());
+        let mut source=text(&m["Source"]).to_string();
+        if source=="/var/run/docker.sock" {source=format!("{}/docker.sock",vm::profile_dir("default"));}
+        append(&mut args,"--mount",format!("type={},source={},target={}{}",text(&m["Type"]),source,text(&m["Target"]),if yes(&m["ReadOnly"]) {",ro"} else {""}).as_str());
     }}
     if let Some(map)=h["Tmpfs"].as_object() {for (k,v) in map {append(&mut args,"--tmpfs",format!("{}:{}",k,text(v)).as_str());}}
     if let Some(map)=c["Labels"].as_object() {for (k,v) in map {append(&mut args,"--label",format!("{}={}",k,text(v)).as_str());}}
@@ -198,7 +203,7 @@ fn build_context(fd:i64,opts:&Value,file:&str,work:&str)->Result<(),String> {
         if !text(&opts[key]).is_empty() {append(&mut args,opt,text(&opts[key]));}
     }
     add_list(&mut args,"-t",&opts["tags"]);
-    for (key,opt) in [("nocache","--no-cache"),("pull","--pull")] {if matches!(text(&opts[key]),"1"|"true") {args.push(opt.to_string());}}
+    for (key,opt) in [("nocache","--no-cache"),("pull","--pull")] {if matches!(text(&opts[key]),"1"|"true"|"True") {args.push(opt.to_string());}}
     if !text(&opts["buildargs"]).is_empty() {
         let values:Value=serde_json::from_str(text(&opts["buildargs"])).map_err(|_|"invalid build arguments".to_string())?;
         if let Some(obj)=values.as_object() {for (k,v) in obj {if !v.is_null(){append(&mut args,"--build-arg",format!("{}={}",k,text(v)).as_str());}}}
@@ -381,7 +386,7 @@ fn stats(fd:i64,s:&vm::Session,name:&str,opts:&Value)->Result<(),String> {
         let v:Vec<i64>=data.split_whitespace().map(|n|n.parse::<i64>().unwrap_or(0)).collect();
         if v.len()!=3 {return Err("missing guest stats".to_string());}
         let cpu=json!({"cpu_usage":{"total_usage":v[0]*1000},"online_cpus":state.shape.cpus,"system_cpu_usage":since.elapsed().as_nanos() as i64*state.shape.cpus});
-        if !prev["cpu_usage"].is_null() || matches!(text(&opts["one-shot"]),"1"|"true") {
+        if !prev["cpu_usage"].is_null() || matches!(text(&opts["one-shot"]),"1"|"true"|"True") {
             let obj=json!({"name":name,"id":name,"read":timestamp(util::now() as i64),"cpu_stats":cpu,"precpu_stats":prev,"memory_stats":{"usage":v[1],"limit":state.shape.memory*1048576},"pids_stats":{"current":v[2]}});
             if !sent {write(fd,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n");sent=true;}
             if !write(fd,format!("{}\n",obj).as_str()) || matches!(text(&opts["stream"]),"false"|"0") {break;}
@@ -506,7 +511,7 @@ fn route(fd:i64,store:Store)->Result<(),String> {
         response(fd,200,"application/json",format!("{}\r\n",json!({"status":"Downloaded","id":image.digest})).as_str()); return Ok(());
     }
     if post && path=="containers/create" {
-        let mut name=text(&opts["name"]).to_string();if name.is_empty(){name=format!("c-{}",util::random_id());}
+        let mut name=text(&opts["name"]).to_string();if name.is_empty(){name=util::random_id();}
         let mut args=run_args(name.as_str(),&body)?;
         let arch=oci::platform(text(&opts["platform"]))?;
         args.insert(1,format!("--platform={}",arch));
@@ -519,7 +524,7 @@ fn route(fd:i64,store:Store)->Result<(),String> {
         reply(fd,201,json!({"Id":name,"Warnings":[]}));return Ok(());
     }
     if get && path=="containers/json" {
-        let mut list=Vec::new(); let all=["1","true"].contains(&text(&opts["all"]));
+        let mut list=Vec::new(); let all=["1","true","True"].contains(&text(&opts["all"]));
         let filters=filters_of(&opts)?;
         if all && selected(&filters,"status","created") {
             let db=store.lock().unwrap();
@@ -599,9 +604,9 @@ fn route(fd:i64,store:Store)->Result<(),String> {
         for _ in 0..600 {if !store.lock().unwrap().contains_key(name){break;} std::time::sleep_ms(25);}
         let created=!staged["config"].is_null();
         let cfg=if created {staged["config"].clone()} else {crate::metadata(&session,name)?["Config"].clone()};
-        let tty=yes(&cfg["Tty"]); let input=yes(&cfg["OpenStdin"]) && matches!(text(&opts["stdin"]),"1"|"true");
+        let tty=yes(&cfg["Tty"]); let input=yes(&cfg["OpenStdin"]) && matches!(text(&opts["stdin"]),"1"|"true"|"True");
         let mut r=client::Request::new("logs");r.add("name",name);r.add("follow","1");r.flag("tty",tty);r.flag("input",input);
-        if !created && !matches!(text(&opts["logs"]),"1"|"true") {r.add("tail","0");}
+        if !created && !matches!(text(&opts["logs"]),"1"|"true"|"True") {r.add("tail","0");}
         relay(fd,&r,tty,input);return Ok(());
     } else if action=="wait" && post {
         // Docker waits for the headers here before it sends start.
@@ -611,7 +616,7 @@ fn route(fd:i64,store:Store)->Result<(),String> {
         let code=crate::simple(&session,&r,true).map(|e|e.code).unwrap_or(125);
         write(fd,json!({"StatusCode":code}).to_string().as_str());return Ok(());
     } else if action=="json" && get {
-        let mut v=if !staged["args"].is_null() {json!({"Config":staged["config"],"HostConfig":staged["config"]["HostConfig"],"State":{"Status":"created","Running":false}})} else {
+        let mut v=if !staged["args"].is_null() {json!({"NetworkSettings":{"Networks":staged["config"]["NetworkingConfig"]["EndpointsConfig"],"Ports":{}},"Config":staged["config"],"HostConfig":staged["config"]["HostConfig"],"State":{"Status":"created","Running":false}})} else {
             match inspect(name) { Ok(v) if v["State"].is_object()=>v, _=>{reject(fd,404,"No such container");return Ok(());} }
         };
         v["Id"]=json!(name);v["Name"]=json!(format!("/{}",name));v["Created"]=json!(timestamp(v["Created"].as_i64().unwrap_or(staged["created"].as_i64().unwrap_or(0))));reply(fd,200,v);return Ok(());
@@ -624,9 +629,9 @@ fn route(fd:i64,store:Store)->Result<(),String> {
         reply(fd,201,json!({"Id":id}));return Ok(());
     } else if action=="logs" && get {
         let mut r=client::Request::new("logs");r.add("name",name);
-        r.flag("timestamps",matches!(text(&opts["timestamps"]),"true"|"1"));
+        r.flag("timestamps",matches!(text(&opts["timestamps"]),"true"|"True"|"1"));
         if let Ok(t)=text(&opts["since"]).split('.').next().unwrap_or("").parse::<i64>() {r.add("since",timestamp(t).as_str());}
-        if matches!(text(&opts["follow"]),"true"|"1") {r.add("follow","1");}
+        if matches!(text(&opts["follow"]),"true"|"True"|"1") {r.add("follow","1");}
         if let Ok(n)=text(&opts["tail"]).parse::<u64>() {r.add("tail",format!("{}",n).as_str());}
         let v=crate::metadata(&session,name)?; let tty=yes(&v["Config"]["Tty"]);
         write(fd,"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/vnd.docker.raw-stream\r\n\r\n");relay(fd,&r,tty,false);return Ok(());
@@ -634,11 +639,13 @@ fn route(fd:i64,store:Store)->Result<(),String> {
         let mut config=staged["config"].clone();
         if config.is_object() {store.lock().unwrap().remove(name);} else {
             let Ok(v)=crate::metadata(&session,name) else {reject(fd,404,"no such container");return Ok(());};config=v["Config"].clone();
-            let mut args=crate::row(&["rm"]); if matches!(text(&opts["force"]),"true"|"1"){args.push("-f".to_string());}
+            let mut args=crate::row(&["rm"]); if matches!(text(&opts["force"]),"true"|"True"|"1"){args.push("-f".to_string());}
             args.push(name.to_string());cli(&args)?;
         }
         event(&store,name,"destroy",&config);
         reply(fd,204,Value::Null);return Ok(());
+    } else if post && action=="stop" && (!staged["args"].is_null() || crate::containers(&session)?.iter().any(|c|c[0]==name && c[1].starts_with("exited"))) {
+        reply(fd,304,Value::Null);return Ok(());
     } else if post && ["start","stop","restart","kill","pause","unpause"].contains(&action) {
         if !crate::containers(&session)?.iter().any(|c|c[0]==name) {reject(fd,404,"no such container");return Ok(());}
         let mut args=crate::row(&["_container",action,name]);

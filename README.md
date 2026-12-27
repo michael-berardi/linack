@@ -73,7 +73,7 @@ Detached containers without `--rm` keep their writable changes when stopped. `li
 
 ## Optional Docker CLI adapter
 
-In one terminal, run `linack engine`. In another, run `export DOCKER_HOST="$(linack engine --host)"`, then try `docker run --rm alpine:3.20 echo hello`. Stop the adapter with Ctrl-C. Only trusted local clients should access this socket: they can run commands and request host mounts. It supports interactive containers, network and volume operations, `docker cp`, and local builds with `DOCKER_BUILDKIT=0 docker build`. It does not support BuildKit sessions or socket mounts into containers. Docker Compose v2, Testcontainers and Dev Containers compatibility is unverified. Use `linack build` and `linack compose` directly.
+In one terminal, run `linack engine`. In another, run `export DOCKER_HOST="$(linack engine --host)"`, then try `docker run --rm alpine:3.20 echo hello`. Stop the adapter with Ctrl-C. Only trusted local clients should access this socket: they can run commands and request host mounts. It supports interactive containers, network and volume operations, `docker cp`, and local builds with `DOCKER_BUILDKIT=0 docker build`. For Docker Compose v2 builds use `DOCKER_BUILDKIT=0 COMPOSE_BAKE=false docker compose up -d --build`. This uses the classic builder, not BuildKit or Buildx sessions. Tested with Compose 2.40.3, Python Testcontainers 4.16.0 including Ryuk, and Dev Containers CLI 0.93.0 with an image-based workspace. Mounting the Linack socket or `/var/run/docker.sock` through the adapter grants **full control of the Engine**, even with `:ro`. Only give it to trusted containers.
 
 [All commands and limits](docs/ARCHITECTURE.md), [updates](docs/updates.md), [changes](CHANGELOG.md).
 

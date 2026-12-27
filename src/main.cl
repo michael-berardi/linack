@@ -249,6 +249,9 @@ fn volume(text: &str) -> Result<Volume, String> {
         false
     };
     let mut host = p[0].clone();
+    if host==format!("{}/docker.sock",vm::profile_dir("default")) {
+        return Ok(Volume{path:host,guest:p[1].clone(),ro:ro,..Volume::default()});
+    }
     if host.starts_with("~/") {
         host = format!("{}{}", util::home(), &host[1..]);
     }
@@ -679,6 +682,15 @@ fn run(args: &[String]) -> Result<i32, String> {
 fn connect_mounts(session:&Session, fd:i64, volumes:&Vec<Volume>, ports:&Vec<Port>, name:&str, meta:&mut Value, r:&mut Request) -> String {
     let mut setup_err = String::new();
     for (i, v) in volumes.iter().enumerate() {
+        if v.path==format!("{}/docker.sock",vm::profile_dir("default")) {
+            if session.is_cold() {return "Engine sockets need a warm VM".to_string();}
+            util::send(fd,b'J',&Vec::new());
+            match client::next_frame(fd) {
+                Some((b'J',b))=>r.add("vol",format!("socket|{}|{}|rw",String::from_utf8_lossy(&b).to_string(),v.guest).as_str()),
+                _=>return "cannot forward the Engine socket; restart the default user-network VM".to_string()
+            }
+            continue;
+        }
         match session.attach(fd, i, v) {
             Ok(tag) => {
                 let sub = if v.name.is_empty() {

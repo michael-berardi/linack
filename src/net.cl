@@ -18,6 +18,13 @@ use crate::client;
 use crate::util;
 use crate::vm;
 
+pub type Sockets=Arc<Mutex<std::collections::HashMap<String,String>>>;
+
+pub fn grant(sockets:&Sockets,path:&str)->String {
+    let token=format!("{}{}{}{}",util::random_id(),util::random_id(),util::random_id(),util::random_id());
+    sockets.lock().unwrap().insert(token.clone(),path.to_string());token
+}
+
 pub const PORT: i64 = 5557;
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -320,12 +327,26 @@ fn dns(fd: i64, tcp: bool) {
 }
 
 /// Serves one connection from the guest: protocol, address and port, then the data.
-pub fn carry(fd: i64) {
+pub fn carry(fd: i64, sockets: &Sockets) {
     util::quiet_pipes();
     let mut h: Vec<u8> = Vec::new();
     if util::read_full(fd, &mut h, 7) != 7 {
         util::close_fd(fd);
         return;
+    }
+    if h[0] == 1 {
+        // Only the host grants a target. No pathname received over vsock.
+        let mut token=Vec::new();
+        if util::read_full(fd,&mut token,48)==48 {
+            let id=String::from_utf8_lossy(&token).to_string();
+            let target=sockets.lock().unwrap().get(&id).cloned();
+            if let Some(path)=target {
+                if let Ok(stream)=std::os::unix::net::UnixStream::connect(path.as_str()) {
+                    both_ways(fd,util::keep(stream.as_raw_fd() as i64));return;
+                }
+            }
+        }
+        util::close_fd(fd);return;
     }
     if h[0] & 128 != 0 {
         dns(fd, h[0] == 134);
