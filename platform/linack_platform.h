@@ -59,6 +59,51 @@ int64_t lk_send_dgram(int64_t fd, const ClackVec *data) {
     return k < 0 ? -1 : 0;
 }
 
+// Keep stream half-close semantics without a blocked thread per direction.
+// All descriptors here belong exclusively to the relay.
+int64_t lk_relay(int64_t a, int64_t b, int64_t udp) {
+    struct pollfd p[2] = {{(int)a,0,0},{(int)b,0,0}};
+    uint8_t buf[2][65538]; size_t off[2]={0}, len[2]={0}; int eof[2]={0};
+    if (!udp) for (int i=0;i<2;i++) fcntl(p[i].fd,F_SETFL,fcntl(p[i].fd,F_GETFL)|O_NONBLOCK);
+    while (!eof[0] || !eof[1]) {
+        for (int i=0;i<2;i++) {
+            p[i].events=(!len[i] && !eof[i] ? POLLIN : 0) | (len[1-i] ? POLLOUT : 0);
+            p[i].fd=p[i].events ? (int)(i?b:a) : -1;
+        }
+        int ready=poll(p,2,udp?60000:-1);
+        if (ready<0 && errno==EINTR) continue;
+        if (ready<=0) break;
+        for (int i=0;i<2;i++) {
+            int src=(int)(i?b:a),dst=(int)(i?a:b);
+            if (udp && p[i].revents) {
+                if (i) {
+                    ssize_t n=recv(src,buf[i]+2,65535,0); if (n<0) return -1;
+                    buf[i][0]=(uint8_t)n; buf[i][1]=(uint8_t)(n>>8);
+                    if (lk_put(dst,buf[i],n+2)) return -1;
+                } else {
+                    uint16_t size;
+                    if (recv(src,&size,2,MSG_WAITALL)!=2 || (size && recv(src,buf[i],size,MSG_WAITALL)!=size)) return -1;
+                    if (send(dst,buf[i],size,0)!=size) return -1;
+                }
+                continue;
+            }
+            if (!(p[i].revents&~POLLOUT) || len[i] || eof[i]) continue;
+            ssize_t n=read(src,buf[i],sizeof buf[i]);
+            if (n<0 && (errno==EAGAIN || errno==EINTR)) continue;
+            if (n<0) return -1;
+            if (!n) {eof[i]=1; shutdown(dst,SHUT_WR); continue;}
+            off[i]=0; len[i]=(size_t)n;
+        }
+        for (int i=0;i<2;i++) if (len[i]) {
+            ssize_t n=write((int)(i?a:b),buf[i]+off[i],len[i]);
+            if (n<0 && (errno==EAGAIN || errno==EINTR)) continue;
+            if (n<=0) return -1;
+            off[i]+=n; len[i]-=n;
+        }
+    }
+    return 0;
+}
+
 // Per-FD striped mutexes so a slow client never stalls other connections.
 #define LK_FD_LOCKS 256
 static pthread_mutex_t lk_fd_locks[LK_FD_LOCKS];

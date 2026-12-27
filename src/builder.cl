@@ -454,81 +454,7 @@ impl Build {
         for l in layers {
             r.add("layer", l.as_str());
         }
-        let Some((pipe_r, pipe_w)) = util::pipe_open() else {
-            return Err("cannot open a pipe for layer export".to_string());
-        };
-        let tmp_sqfs = util::partial(format!("{}/build-{}.sqfs", util::store_dir(), std::process::id()).as_str());
-        let target_sqfs = tmp_sqfs.clone();
-        let pack_thread = std::thread::spawn(move || -> Result<(i64, u64), String> {
-            let mut l = match layer::Layer::create(target_sqfs.as_str()) {
-                Ok(l) => l,
-                Err(e) => { util::close_fd(pipe_r); return Err(e); }
-            };
-            let read = l.add_tar(pipe_r);
-            util::close_fd(pipe_r);
-            if let Err(e) = read {
-                l.abandon();
-                return Err(e);
-            }
-            let entries = l.entries;
-            let bytes = l.tar_bytes;
-            if bytes < 1024 || bytes % 512 != 0 {
-                l.abandon();
-                return Err(format!("incomplete build layer ({} bytes)", bytes));
-            }
-            if entries == 0 {
-                l.abandon();
-                return Ok((0, bytes));
-            }
-            l.finish()?;
-            Ok((entries, bytes))
-        });
-        let fd = match s.open() {
-            Ok(fd) => fd,
-            Err(e) => {
-                util::close_fd(pipe_w);
-                let _ = pack_thread.join();
-                let _ = std::fs::remove_file(tmp_sqfs.as_str());
-                return Err(e);
-            }
-        };
-        r.send(fd);
-        let ended = attend(fd, &Streams {
-            input: false, tty: false, tar: pipe_w, keep: self.o.quiet, signals: false
-        });
-        util::close_fd(pipe_w);
-        util::close_fd(fd);
-        let packed = pack_thread.join().unwrap_or(Err("layer export thread stopped".to_string()));
-        let result = match ended {
-            Err(e) => Err(e),
-            Ok(x) => if x.code != 0 {
-                Err(format!("{} failed with exit code {}", what, x.code))
-            } else {
-                match packed {
-                    Err(e) => Err(e),
-                    Ok((entries, _)) => if entries == 0 {
-                        Ok(String::new())
-                    } else {
-                        match std::crypto::sha256::file(tmp_sqfs.as_str()) {
-                            Err(e) => Err(e),
-                            Ok(id) => {
-                                let to = util::layer_path(id.as_str());
-                                if util::exists(to.as_str()) {
-                                    Ok(id)
-                                } else {
-                                    match std::fs::rename(tmp_sqfs.as_str(), to.as_str()) {
-                                        Ok(_) => Ok(id),
-                                        Err(e) => Err(format!("cannot store layer {}: {}", id, e)),
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            },
-        };
-        let _ = std::fs::remove_file(tmp_sqfs.as_str());
-        result
+        export_layer(&s, r, what, self.o.quiet)
     }
 
     /// The files of the context that a COPY names: an id of their content, and a layer that holds them.
@@ -1094,7 +1020,85 @@ fn command(rest: &str, shell: &Vec<String>) -> Vec<String> {
     }
 }
 
-/// The lowest layer of `FROM scratch`: a folder without content.
+/// Convert guest tar frames directly to a content-addressed layer.
+pub fn export_layer(s: &Session, r: &Request, what: &str, quiet: bool) -> Result<String,String> {
+    let Some((pipe_r, pipe_w)) = util::pipe_open() else {
+        return Err("cannot open a pipe for layer export".to_string());
+    };
+    let tmp_sqfs = util::partial(format!("{}/build-{}.sqfs", util::store_dir(), std::process::id()).as_str());
+    let target_sqfs = tmp_sqfs.clone();
+    let pack_thread = std::thread::spawn(move || -> Result<(i64, u64), String> {
+        let mut l = match layer::Layer::create(target_sqfs.as_str()) {
+            Ok(l) => l,
+            Err(e) => { util::close_fd(pipe_r); return Err(e); }
+        };
+        let read = l.add_tar(pipe_r);
+        util::close_fd(pipe_r);
+        if let Err(e) = read {
+            l.abandon();
+            return Err(e);
+        }
+        let entries = l.entries;
+        let bytes = l.tar_bytes;
+        if bytes < 1024 || bytes % 512 != 0 {
+            l.abandon();
+            return Err(format!("incomplete build layer ({} bytes)", bytes));
+        }
+        if entries == 0 {
+            l.abandon();
+            return Ok((0, bytes));
+        }
+        l.finish()?;
+        Ok((entries, bytes))
+    });
+    let fd = match s.open() {
+        Ok(fd) => fd,
+        Err(e) => {
+            util::close_fd(pipe_w);
+            let _ = pack_thread.join();
+            let _ = std::fs::remove_file(tmp_sqfs.as_str());
+            return Err(e);
+        }
+    };
+    r.send(fd);
+    let ended = attend(fd, &Streams {
+        input: false, tty: false, tar: pipe_w, keep: quiet, signals: false
+    });
+    util::close_fd(pipe_w);
+    util::close_fd(fd);
+    let packed = pack_thread.join().unwrap_or(Err("layer export thread stopped".to_string()));
+    let result = match ended {
+        Err(e) => Err(e),
+        Ok(x) => if x.code != 0 {
+            Err(format!("{} failed with exit code {}", what, x.code))
+        } else {
+            match packed {
+                Err(e) => Err(e),
+                Ok((entries, _)) => if entries == 0 {
+                    Ok(String::new())
+                } else {
+                    match std::crypto::sha256::file(tmp_sqfs.as_str()) {
+                        Err(e) => Err(e),
+                        Ok(id) => {
+                            let to = util::layer_path(id.as_str());
+                            if util::exists(to.as_str()) {
+                                Ok(id)
+                            } else {
+                                match std::fs::rename(tmp_sqfs.as_str(), to.as_str()) {
+                                    Ok(_) => Ok(id),
+                                    Err(e) => Err(format!("cannot store layer {}: {}", id, e)),
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+    };
+    let _ = std::fs::remove_file(tmp_sqfs.as_str());
+    result
+}
+
 fn empty_layer() -> Result<String, String> {
     let id = "scratch".to_string();
     if !util::exists(util::layer_path(id.as_str()).as_str()) {

@@ -342,6 +342,8 @@ pub fn tag(src: &str, dst: &str, want_platform: &str) -> Result<Image, String> {
 
 pub fn remove(name: &str) -> Result<i64, String> {
     let full = Reference::parse(name)?.full();
+    let protected=active_protected();
+    if protected.uncertain || protected.images.contains(&full) { return Err(format!("image {} is in use",name)); }
     let mut n: i64 = 0;
     for p in ["linux/arm64", "linux/amd64"] {
         if std::fs::remove_file(record_path(full.as_str(), p).as_str()).is_ok() {
@@ -651,6 +653,7 @@ fn ask_http(method: &str, url: &str, headers: &Vec<String>, upload_file: &str, a
             }
         }
         rest = after.to_string();
+        if status>=200 && (status<300 || status>=400) { break; }
     }
     Ok(Answer {
         status: status, headers: found, body: rest
@@ -989,6 +992,18 @@ fn fetch_layer(base: String, path: String, auth: Vec<String>, allow_http: bool, 
 }
 
 pub fn pull(name: &str, platform: &str, quiet: bool) -> Result<Image, String> {
+    let result=pull_once(name,platform,quiet);
+    if rejected(&result) { return pull_once(name,platform,quiet); }
+    result
+}
+
+// Re-negotiate a short-lived registry token once. Completed blobs are
+// content addressed, so retries do not re-transfer successful layers.
+fn rejected(result:&Result<Image,String>) -> bool {
+    match result { Err(e)=>e.contains("401") || e.starts_with("unauthorized"), Ok(_)=>false }
+}
+
+fn pull_once(name:&str, platform:&str, quiet:bool) -> Result<Image,String> {
     let r = Reference::parse(name)?;
     util::make_dir(util::blob_dir().as_str())?;
     util::make_dir(util::store_dir().as_str())?;
@@ -1052,7 +1067,7 @@ pub fn pull(name: &str, platform: &str, quiet: bool) -> Result<Image, String> {
         if !started.contains(&id) {
             started.push(id);
             let (b, p, a, ah, ca) = (reg.base.clone(), reg.path.clone(), reg.auth.clone(), reg.allow_http, reg.cacert.clone());
-            if jobs.len() >= 4 {
+            if jobs.len() >= 3 {
                 let j = jobs.remove(0);
                 if let Err(e) = j.join().unwrap_or(Err("a download stopped".to_string())) {
                     failed = e;
@@ -1106,7 +1121,12 @@ pub fn push(name: &str, want_platform: &str, quiet: bool) -> Result<String, Stri
     let reg = connect_for(&r, "pull,push")?;
     let work = format!("{}/run/push-{}-{}", util::cache_dir(), std::process::id(), util::random_id());
     util::make_dir(work.as_str())?;
-    let res = push_inner(&reg, &r, &img, work.as_str(), quiet);
+    let lease=Lease::acquire(img.name.as_str(),&img.layers);
+    let mut res = push_inner(&reg, &r, &img, work.as_str(), quiet);
+    if res.as_ref().err().map(|e|e.contains("HTTP 401")).unwrap_or(false) {
+        res=connect_for(&r,"pull,push").and_then(|fresh|push_inner(&fresh,&r,&img,work.as_str(),quiet));
+    }
+    lease.release();
     let _ = std::fs::remove_dir_all(std::path::Path::new(work.as_str()));
     res
 }
@@ -1689,7 +1709,7 @@ pub fn collect_in(cache_dir: &str, opts: &GcOptions, base_protected: &Protected)
     // Phase 1: always evict unreferenced layers first.
     let mut total_bytes: u64 = 0;
     for f in util::files_in(str_dir.as_str()) {
-        if f.starts_with("ctx-") || left_over(f.as_str()) {
+        if !f.ends_with(".sqfs") || f.starts_with("ctx-") || left_over(f.as_str()) {
             continue;
         }
         let p = format!("{}/{}", str_dir, f);

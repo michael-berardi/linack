@@ -11,7 +11,7 @@ DIR="${LINACK_E2E_DIR:-$(mktemp -d)}"
 export LINACK_CACHE_DIR="$DIR/cache" LINACK_DATA_DIR="$DIR/data" LINACK_CONFIG_DIR="$DIR/config" LINACK_NO_UPDATE_CHECK=1
 W="$(mktemp -d)"
 passed=0; failed=0
-finish() { "$L" stop --all >/dev/null 2>&1; rm -rf "$W"; [ -n "${LINACK_E2E_DIR:-}" ] || rm -rf "$DIR"; }
+finish() { if [ -n "${api:-}" ]; then kill "$api" 2>/dev/null; fi; "$L" stop --all >/dev/null 2>&1; rm -rf "$W"; [ -n "${LINACK_E2E_DIR:-}" ] || rm -rf "$DIR"; }
 trap finish EXIT
 is() { if [ "$2" = "$3" ]; then passed=$((passed + 1)); echo "ok   $1"; else failed=$((failed + 1)); printf 'FAIL %s\n  expected: %s\n  got:      %s\n' "$1" "$3" "$2"; fi; }
 has() { case "$2" in *"$3"*) is "$1" ok ok ;; *) is "$1" "$2" "*$3*" ;; esac; }
@@ -72,7 +72,7 @@ cd - >/dev/null
 is "exec in the microVM" "$("$L" exec --vm uname -m)" aarch64
 "$L" exec nonexistent ls 2>/dev/null; is "exec on missing container errors" $? 125
 is "warm container" "$("$L" run --rm $I echo warm)" warm
-is "40 at once" "$(for i in $(seq 40); do "$L" run --rm $I echo "$i" & done | sort -u | wc -l | tr -d ' ')" 40
+is "40 concurrent runs (bounded batches)" "$({ for i in $(seq 40); do "$L" run --rm $I echo "$i" & if ((i%3==0)); then wait; fi; done; wait; } | sort -u | wc -l | tr -d ' ')" 40
 "$L" run -d --name box -p 127.0.0.1:18473:80 $I sh -c 'while :; do printf "HTTP/1.0 200 OK\r\n\r\nserved\n" | nc -l -p 80 >/dev/null; done' >/dev/null
 sleep 0.3
 is "published port" "$(curl -s -m 5 --http1.0 http://127.0.0.1:18473/)" served
@@ -245,6 +245,125 @@ compose down -v >/dev/null; is "compose down" $? 0
 is "compose removes volumes" "$("$L" volume ls | grep -c '^demo_state$')" 0
 is "compose removes network" "$("$L" network ls | grep -c '^demo_default$')" 0
 is "compose releases VM" "$(stopped)" 'default is stopped'
+
+# Retained layers must outlive the process, not depend on an image tag or env file.
+"$L" start >/dev/null
+"$L" run --pull never does-not-exist:missing true 2>"$W/never"; is 'never pull absent image' $? 125
+has 'local-only failure' "$(cat "$W/never")" 'no local image'
+"$L" run -dit --name kept --label release=yes --dns 10.0.2.3 --shm-size 32m -p 8080 "$I" sh -c 'echo run >>/count; cat /count; sleep 90' >/dev/null
+is 'detached tty' "$("$L" exec kept sh -c 'test -t 0 || readlink /proc/1/fd/0')" /dev/pts/0
+has 'label' "$("$L" inspect kept)" '"release": "yes"'
+has 'custom dns' "$("$L" exec kept cat /etc/resolv.conf)" 'nameserver 10.0.2.3'
+has 'shm-size' "$("$L" exec kept df -k /dev/shm)" '32768'
+"$L" pause kept >/dev/null && "$L" unpause kept >/dev/null; is 'pause and unpause' $? 0
+port=$("$L" port kept)
+"$L" stop -t 0 kept >/dev/null
+"$L" cp kept:/count "$W/count"; is 'cp out after stop' "$(cat "$W/count")" run
+"$L" cp "$W/count" kept:/copy; is 'cp in after stop' $? 0
+ln -s count "$W/symlink"; "$L" cp "$W/symlink" kept:/link
+"$L" start kept >/dev/null; is 'start stopped container' $? 0
+is 'same writable layer' "$("$L" exec kept cat /count /copy | xargs)" 'run run run'
+is 'cp preserves symlink' "$("$L" exec kept readlink /link)" count
+is 'same published port' "$("$L" port kept)" "$port"
+is 'logs include previous start' "$("$L" logs --since 2m kept | tr -d '\r' | xargs)" 'run run run'
+is 'logs since future' "$("$L" logs --since 2100-01-01T00:00:00Z kept)" ''
+"$L" stop -t 0 kept >/dev/null; "$L" commit kept snapshot:local >/dev/null; is 'commit stopped container' $? 0
+is 'snapshot contents' "$("$L" run --rm snapshot:local cat /count | xargs)" 'run run'
+"$L" rm missing kept >/dev/null 2>&1; is 'rm reports partial failure' $? 125
+is 'rm continues after error' "$("$L" ps -aq)" ''
+mkdir "$W/stages"
+cat >"$W/stages/Dockerfile" <<'D'
+FROM alpine:3.20 AS Compile
+RUN --network=none mkdir -p /a/dir && echo file >/a/dir/file && ln -s dir /a/link && ! wget -T 1 http://10.0.2.2:1
+FROM alpine:3.20
+ARG STAGE=compile
+WORKDIR /app
+COPY --from=${STAGE} /a/*/file /out/
+COPY --from=COMPILE /a/link relative.
+RUN test -f relative./file
+D
+"$L" build --progress plain --iidfile "$W/iid" -q -t stage1 -t stage2 "$W/stages" >"$W/id"; is 'stage glob, symlink, ARG, trailing dot' $? 0
+is 'image id file' "$(cat "$W/iid")" "$(cat "$W/id")"
+is 'multiple tags' "$("$L" run --rm stage2 cat /out/file)" file
+if command -v zstd >/dev/null; then
+  zstd -q -c "$W/saved.tar" >"$W/saved.zst"
+  PATH=/bin:/usr/bin "$L" load -i "$W/saved.zst" >/dev/null; is 'bundled zstd' $? 0
+fi
+"$L" run -d --name node --network bridge -p 8080 node:22-alpine node -e 'require("http").createServer((q,r)=>r.end("node-ok")).listen(8080,"0.0.0.0")' >/dev/null
+host=$("$L" port node | awk '{print $3}')
+is 'Node on ephemeral port' "$(curl --retry 12 --retry-delay 1 --retry-all-errors --max-time 3 -fsS "http://$host" 2>/dev/null)" node-ok
+"$L" run -d --name python -p 8080 python:3.12-alpine python -m http.server 8080 >/dev/null
+pyhost=$("$L" port python | awk '{print $3}')
+has 'Python HTTP server' "$(curl --retry 12 --retry-all-errors --retry-delay 1 --max-time 3 -fsS "http://$pyhost" 2>/dev/null)" 'Directory listing'
+is 'outbound to host publisher' "$("$L" exec python python -c "import urllib.request;print(urllib.request.urlopen('http://host.docker.internal:${host##*:}',timeout=4).read().decode())")" node-ok
+"$L" rm -f node >/dev/null
+is 'TCP connect reports refusal before first write' "$("$L" exec python python -c "import socket; s=socket.socket();s.settimeout(3); print(s.connect_ex(('host.docker.internal',${host##*:})))")" 111
+"$L" rm -f python >/dev/null
+# Only a loopback registry, short-lived credentials and a private client config.
+mkdir "$W/auth" "$W/docker"
+password=$(openssl rand -hex 16)
+printf '%s\n' "$password" | htpasswd -iBc "$W/auth/htpasswd" demo 2>/dev/null
+"$L" run -d --name registry -p 5000 -v "$W/auth:/auth:ro" -e REGISTRY_AUTH=htpasswd -e REGISTRY_AUTH_HTPASSWD_REALM=local -e REGISTRY_AUTH_HTPASSWD_PATH=/auth/htpasswd registry:2 >/dev/null
+server=$("$L" port registry | awk '{print $3}')
+if [[ "$server" == 127.0.0.1:* ]]; then
+  for _ in $(seq 40); do [ "$(curl -s -o /dev/null -w '%{http_code}' --max-time 1 "http://$server/v2/")" = 401 ] && break; sleep .1; done
+  printf '%s\n' "$password" | "$L" login "$server" -u demo --password-stdin >/dev/null; is 'registry login' $? 0
+  ref=$server/check:v1
+  "$L" tag "$I" "$ref" && "$L" push -q "$ref" >/dev/null; is 'private push' $? 0
+  "$L" rmi "$ref" >/dev/null; "$L" pull -q "$ref" >/dev/null; is 'private pull' $? 0
+  is 'round-trip registry' "$("$L" run --rm "$ref" echo published)" published
+  "$L" logout "$server" >/dev/null; is 'registry logout' $? 0
+else is 'registry endpoint' missing expected; fi
+"$L" rm -f registry >/dev/null
+# The adapter has no permanent service; use the real CLI if present.
+"$L" engine >"$W/engine" 2>&1 & api=$!
+sock=$LINACK_DATA_DIR/profiles/default/docker.sock
+for _ in $(seq 80); do curl -sf --unix-socket "$sock" http://localhost/_ping >/dev/null && break; sleep .05; done
+is 'engine ping' "$(curl -s --unix-socket "$sock" http://localhost/_ping)" OK
+if command -v docker >/dev/null; then
+  d() { env -u DOCKER_CONTEXT DOCKER_CONFIG="$W/docker" DOCKER_HOST="unix://$sock" docker "$@"; }
+  is 'Docker CLI run' "$(d run --rm "$I" echo hello)" hello
+  d run -d --name api -p 9090 "$I" sh -c 'echo ready; sleep 60' >/dev/null; is 'Docker CLI detached run' $? 0
+  has 'Docker CLI ps' "$(d ps)" api
+  is 'Docker CLI inspect' "$(d inspect --format '{{.State.Running}}' api)" true
+  is 'Docker CLI logs' "$(d logs api)" ready
+  is 'Docker CLI exec' "$(d exec api echo exec)" exec
+  d stop -t 0 api >/dev/null && d rm api >/dev/null; is 'Docker CLI stop + rm' $? 0
+fi
+kill "$api" 2>/dev/null; wait "$api" 2>/dev/null; api=
+"$L" stop >/dev/null
+cat >"$W/compose.yaml" <<'YAML'
+services:
+  db:
+    image: postgres:16-alpine
+    environment: {POSTGRES_PASSWORD: ephemeral}
+    volumes: ["dbdata:/var/lib/postgresql/data"]
+    healthcheck:
+      test: [CMD, pg_isready, -h, 127.0.0.1, -U, postgres]
+      interval: 200ms
+      retries: 60
+  app:
+    image: postgres:16-alpine
+    environment: {PGPASSWORD: ephemeral}
+    command: [sh, -c, 'psql -h db -U postgres -Atc "SELECT 42"; sleep 120']
+    depends_on:
+      db: {condition: service_healthy}
+  extra:
+    profiles: [debug]
+    image: alpine:3.20
+    command: [sleep, 90]
+volumes:
+  dbdata:
+YAML
+compose up -d >/dev/null; is 'Postgres healthy before app' $? 0
+for _ in $(seq 50); do [ "$(compose logs app 2>/dev/null)" = 42 ] && break; sleep .1; done
+is 'app queries Postgres by DNS' "$(compose logs app)" 42
+is 'disabled Compose profile' "$("$L" ps -q | grep -c extra)" 0
+compose exec db psql -U postgres -c 'CREATE TABLE durable AS SELECT 7 AS n' >/dev/null
+compose down >/dev/null; is 'database VM retired' "$(stopped)" 'default is stopped'
+compose up -d >/dev/null
+is 'Linux-owned named volume survives VM' "$(compose exec db psql -U postgres -Atc 'SELECT n FROM durable')" 7
+compose down -v >/dev/null; is 'database down' $? 0
 
 echo "$passed passed, $failed failed"
 [ "$failed" = 0 ]

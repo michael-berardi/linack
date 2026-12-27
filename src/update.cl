@@ -410,7 +410,7 @@ pub fn run_update_cli(args: &[String]) -> i32 {
         };
     }
     // `--cached` is how the background update reuses the check that started it.
-    if !first.is_empty() && first != "--check" && first != "--skip" && first != "--cached" {
+    if !first.is_empty() && first != "--check" && first != "--skip" && first != "--cached" && first != "--check-bg" {
         eprintln!("usage: linack update [--check | --skip | --auto on|off|status | --rollback]");
         return 2;
     }

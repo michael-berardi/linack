@@ -10,6 +10,7 @@ mod vm;
 mod oci;
 mod builder;
 mod compose;
+mod engine;
 mod update;
 
 use std::io::IsTerminal;
@@ -257,7 +258,7 @@ fn volume(text: &str) -> Result<Volume, String> {
     };
     if util::is_dir(full.as_str()) {
         return Ok(Volume {
-            path: full, name: String::new(), guest: p[1].clone(), ro: ro
+            path: full, name: String::new(), guest: p[1].clone(), ro: ro, disk:false
         });
     }
     let (dir, name) = full.rsplit_once('/').unwrap();
@@ -269,7 +270,7 @@ fn volume(text: &str) -> Result<Volume, String> {
             "/".to_string()
         } else {
             dir.to_string()
-        }, name: name.to_string(), guest: p[1].clone(), ro: ro
+        }, name: name.to_string(), guest: p[1].clone(), ro: ro, disk:false
     })
 }
 
@@ -301,7 +302,7 @@ fn environment(a: &Args) -> Result<Vec<String>, String> {
 fn terminal(r: &mut Request, a: &Args) -> Result<Streams, String> {
     let tty = a.has("--tty", "-t");
     if tty {
-        if !std::io::stdin().is_terminal() {
+        if !a.has("-d","--detach") && !std::io::stdin().is_terminal() {
             return Err("-t needs a terminal as standard input; leave it out in scripts and pipes".to_string());
         }
         let (rows, cols) = util::tty_size();
@@ -356,7 +357,7 @@ fn mount_options(text: &str) -> std::collections::HashMap<String,String> {
 
 fn run(args: &[String]) -> Result<i32, String> {
     let a = Args::parse(args, &["-i", "--interactive", "-t", "--tty", "-d", "--detach", "--rm", "--cold", "--init", "--privileged", "--read-only"],
-    &["-v", "--volume", "-e", "--env", "--env-file", "-w", "--workdir", "-u", "--user", "--name", "--platform", "--network", "--net", "--cpus", "--cpu", "-m", "--memory", "--entrypoint", "-h", "--hostname", "--pull", "--profile", "-p", "--publish", "--network-alias", "--tmpfs", "--add-host", "--restart", "--pids-limit", "--mount"], false)?;
+    &["-v", "--volume", "-e", "--env", "--env-file", "-w", "--workdir", "-u", "--user", "--name", "--platform", "--network", "--net", "--cpus", "--cpu", "-m", "--memory", "--entrypoint", "-h", "--hostname", "--pull", "--profile", "-p", "--publish", "--network-alias", "--tmpfs", "--add-host", "--restart", "--pids-limit", "--mount", "--label", "-l", "--dns", "--shm-size"], false)?;
     if a.rest.is_empty() {
         return Err("run needs an image, for example: linack run alpine:3.20 uname -a".to_string());
     }
@@ -410,14 +411,19 @@ fn run(args: &[String]) -> Result<i32, String> {
         return Err("-p works with --network user only".to_string());
     }
     let detach = a.has("--detach", "-d");
-    if detach && a.has("--tty", "-t") {
-        return Err("-d and -t do not go together".to_string());
-    }
+
     let name = a.get("--name", "--name").unwrap_or(format!("c-{}", util::random_id()));
     if !util::plain_name(name.as_str()) {
         return Err(format!("not a name for a container: {}", name));
     }
-    let image = oci::need(a.rest[0].as_str(), platform.as_str(), a.get("--pull", "--pull") == Some("always".to_string()))?;
+    let image = match a.get("--pull","--pull").unwrap_or("missing".to_string()).as_str() {
+        "never" => oci::find(a.rest[0].as_str(),platform.as_str())?.ok_or(format!("no local image {} (--pull never)",a.rest[0]))?,
+        "missing" | "if-not-present" => oci::need(a.rest[0].as_str(),platform.as_str(),false)?,
+        "always" => oci::pull(a.rest[0].as_str(),platform.as_str(),false)?,
+        _ => return Err("--pull needs always, missing or never".to_string())
+    };
+    if a.has("--privileged","--privileged") { eprintln!("linack: --privileged does not change the privileges of VM root"); }
+    if let Some(size) = a.get("--shm-size","--shm-size") { tmpfs.push(format!("/dev/shm:mode=1777,size={}",util::parse_bytes(size.as_str())?)); }
     // An image VOLUME is writable even on a read-only root. A user mount
     // always takes precedence over an anonymous volume.
     for dest in &image.settings.volumes {
@@ -452,6 +458,7 @@ fn run(args: &[String]) -> Result<i32, String> {
         r.add("arg", x.as_str());
     }
     let mut env = image.settings.env.clone();
+    if streams.tty { builder::set_env(&mut env,"TERM",std::env::var("TERM").unwrap_or("xterm".to_string()).as_str()); }
     for e in environment(&a)? {
         if let Some((k, v)) = e.split_once('=') { builder::set_env(&mut env, k, v); }
     }
@@ -497,14 +504,25 @@ fn run(args: &[String]) -> Result<i32, String> {
         if !util::plain_name(key) || !net::valid_ipv4(ip) { return Err(format!("invalid host: {}", entry)); }
         hosts.push_str(format!("{}\t{}\n", ip, key).as_str());
     }
+    let mut dns=String::new();
+    for ip in a.all("--dns","--dns") {
+        if !net::valid_ipv4(ip.as_str()) { return Err("--dns expects an IPv4 address".to_string()); }
+        dns.push_str(format!("nameserver {}\n",ip).as_str());
+    }
+    if !dns.is_empty() { r.add("dns",dns.as_str()); }
     r.add("hosts", hosts.as_str());
     r.add("networks", networks.join(",").as_str());
     r.add("aliases", aliases.join(" ").as_str());
     let mut mounts = Vec::new();
-    for v in &volumes {
+    for v in &mut volumes {
         let prefix = format!("{}/", std::fs::canonicalize(util::volumes_dir()).map(|x| x.display().to_string()).unwrap_or(util::volumes_dir()));
         let key = v.path.strip_prefix(prefix.as_str()).unwrap_or("");
-        mounts.push(json!({"Type":if key.is_empty() {"bind"} else {"volume"}, "Name":key, "Source":if v.name.is_empty() {v.path.clone()} else {format!("{}/{}", v.path, v.name)}, "Destination":v.guest, "RW":!v.ro}));
+        if !key.is_empty() && v.name.is_empty() {
+            let marker=format!("{}/.linux-volume",v.path);
+            if image.settings.volumes.contains(&v.guest) && util::files_in(v.path.as_str()).is_empty() { util::write_file(marker.as_str(),"1")?; }
+            v.disk=util::exists(marker.as_str());
+        }
+        mounts.push(json!({"LinuxVolume":v.disk,"Type":if key.is_empty() {"bind"} else {"volume"}, "Name":key, "Source":if v.name.is_empty() {v.path.clone()} else {format!("{}/{}", v.path, v.name)}, "Destination":v.guest, "RW":!v.ro}));
     }
     for t in &tmpfs {
         if !t.starts_with("/") { return Err("tmpfs needs an absolute target".to_string()); }
@@ -514,11 +532,14 @@ fn run(args: &[String]) -> Result<i32, String> {
     let mut netmap = json!({});
     for key in &networks { netmap[key.as_str()] = json!({"Aliases":aliases}); }
     let mut restart = Vec::new();
-    if detach {
-        if a.get("--name", "--name").is_none() { restart = row(&["--name", name.as_str()]); }
-        for arg in args { restart.push(arg.clone()); }
-    }
+    if detach { restart.push(name.clone()); }
     let mut cfg = oci::config_json_of(&image, &Vec::new())["config"].clone();
+    for pair in a.all("-l","--label") {
+        let (k,val)=pair.split_once('=').unwrap_or((pair.as_str(),""));
+        if k.is_empty() { return Err("empty label".to_string()); }
+        cfg["Labels"][k]=json!(val);
+    }
+    cfg["Tty"]=json!(streams.tty);
     cfg["Image"] = json!(a.rest[0]); cfg["Hostname"] = json!(host);
     cfg["User"] = json!(a.get("--user", "-u").unwrap_or(image.settings.user.clone()));
     cfg["WorkingDir"] = json!(a.get("--workdir", "-w").unwrap_or(image.settings.cwd.clone()));
@@ -556,7 +577,7 @@ fn run(args: &[String]) -> Result<i32, String> {
         vm::cold(&shape, &volumes)?
     }
     else {
-        match vm::running("default") {
+        match vm::state("default") {
             Some(p) if (p.shape.net == shape.net || shape.net == "none") && (p.shape.rosetta || platform != "linux/amd64") => match vm::hold("default") {
                 Some(fd) => {
                     held = fd;
@@ -579,6 +600,34 @@ fn run(args: &[String]) -> Result<i32, String> {
             }
         }
     };
+    let setup_err=connect_mounts(&session,fd,&volumes,&ports,name.as_str(),&mut meta,&mut r);
+    if !setup_err.is_empty() {
+        util::close_fd(fd);
+        session.end();
+        return Err(setup_err);
+    }
+    r.add("meta", meta.to_string().as_str());
+    let lease = oci::Lease::acquire(image.name.as_str(), &image.layers);
+    r.send(fd);
+    let ended = attend(fd, &if detach {
+        Streams {
+            input: false, tty: false, tar: -1, keep: true, signals: false
+        }
+    } else {
+        streams
+    });
+    util::close_fd(fd);
+    session.end();
+    if detach && ended.as_ref().map(|e|e.code==0).unwrap_or(false) {
+        oci::record_container_use(session.profile.as_str(),name.as_str(),&image);
+        println!("{}", name);
+    }
+    lease.release();
+    let code=ended?.code;
+    Ok(code)
+}
+
+fn connect_mounts(session:&Session, fd:i64, volumes:&Vec<Volume>, ports:&Vec<Port>, name:&str, meta:&mut Value, r:&mut Request) -> String {
     let mut setup_err = String::new();
     for (i, v) in volumes.iter().enumerate() {
         match session.attach(fd, i, v) {
@@ -588,7 +637,7 @@ fn run(args: &[String]) -> Result<i32, String> {
                 } else {
                     format!("{}/{}", tag, v.name)
                 };
-                r.add("vol", format!("vols|{}|{}|{}", sub, v.guest, if v.ro {
+                r.add("vol", format!("vols|{}|{}|{}", sub, v.guest, if v.disk { if v.ro {"diskro"} else {"disk"} } else if v.ro {
                     "ro"
                 } else {
                     "rw"
@@ -601,8 +650,8 @@ fn run(args: &[String]) -> Result<i32, String> {
         }
     }
     if setup_err.is_empty() {
-        for p in &ports {
-            let bound = match session.publish(fd, name.as_str(), p) {
+        for p in ports {
+            let bound = match session.publish(fd, name, p) {
                 Ok(n) => n, Err(e) => { setup_err = e; break; }
             };
             let key = format!("{}/{}", p.inside, if p.udp {"udp"} else {"tcp"});
@@ -611,44 +660,48 @@ fn run(args: &[String]) -> Result<i32, String> {
             map[key.as_str()].as_array_mut().unwrap().push(json!({"HostIp":p.address,"HostPort":format!("{}",bound)}));
         }
     }
-    if !setup_err.is_empty() {
-        util::close_fd(fd);
-        session.end();
-        return Err(setup_err);
+    setup_err
+}
+
+fn resume(s:&Session, name:&str, v:&mut Value) -> Result<(),String> {
+    let mut volumes=Vec::new(); let mut ports=Vec::new();
+    if let Some(ms)=v["Mounts"].as_array() {
+        for m in ms {
+            if m["Type"].as_str()==Some("tmpfs") { continue; }
+            let mut vol=volume(format!("{}:{}:{}",m["Source"].as_str().unwrap_or(""),m["Destination"].as_str().unwrap_or(""),if m["RW"].as_bool()==Some(true) {"rw"} else {"ro"}).as_str())?;
+            vol.disk=m["LinuxVolume"].as_bool()==Some(true); volumes.push(vol);
+        }
     }
-    r.add("meta", meta.to_string().as_str());
-    let lease = oci::Lease::acquire(image.name.as_str(), &image.layers);
-    if detach {
-        oci::record_container_use(session.profile.as_str(), name.as_str(), &image);
+    if let Some(map)=v["NetworkSettings"]["Ports"].as_object() {
+        for (key,bindings) in map {
+            if let Some(list)=bindings.as_array() { for b in list {
+                ports.push(net::port(format!("{}:{}:{}",b["HostIp"].as_str().unwrap_or(""),b["HostPort"].as_str().unwrap_or(""),key).as_str())?);
+            } }
+        }
     }
+    let mut r=Request::new("resume"); r.add("name",name); r.add("detach","1");
+    let fd=s.open()?;
+    let err=connect_mounts(s,fd,&volumes,&ports,name,v,&mut r);
+    if !err.is_empty() { util::close_fd(fd); return Err(err); }
     r.send(fd);
-    let ended = attend(fd, &if detach {
-        Streams {
-            input: false, tty: false, tar: -1, keep: true, signals: false
-        }
-    } else {
-        streams
-    });
-    util::close_fd(fd);
-    session.end();
-    lease.release();
-    let code = match ended {
-        Ok(e) => e.code,
-        Err(e) => {
-            if detach {
-                oci::clear_container_use(session.profile.as_str(), name.as_str());
-            }
-            return Err(e);
-        }
-    };
-    if detach {
-        if code == 0 {
-            println!("{}", name);
-        } else {
-            oci::clear_container_use(session.profile.as_str(), name.as_str());
-        }
-    }
-    Ok(code)
+    let end=attend(fd,&Streams{keep:true,..Streams::default()}); util::close_fd(fd);
+    if end?.code!=0 { return Err(format!("could not start {}",name)); }
+    println!("{}",name); Ok(())
+}
+
+fn commit(args:&[String]) -> Result<i32,String> {
+    let a=Args::parse(args,&[],&["--profile"],true)?;
+    if a.rest.len()!=2 { return Err("commit needs CONTAINER IMAGE".to_string()); }
+    let name=oci::Reference::parse(a.rest[1].as_str())?.full();
+    let s=session_of(profile_of(&a).as_str())?; let n=a.rest[0].as_str();
+    let v=metadata(&s,n)?;
+    let mut layers:Vec<String>=serde_json::from_value(v["Layers"].clone()).map_err(|e| e.to_string())?;
+    let mut r=Request::new("commit"); r.add("name",n);
+    let id=builder::export_layer(&s,&r,"commit",true)?;
+    if !id.is_empty() { layers.push(id); }
+    let digest=format!("sha256:{}",std::crypto::sha256::str(format!("{} {}",layers.join(" "),v["Config"]).as_str()));
+    oci::save(&oci::Image{name:name, platform:oci::platform(v["Architecture"].as_str().unwrap_or(""))?, layers:layers, settings:oci::settings_of(&json!({"config":v["Config"]})), digest:digest.clone(), created:util::now(), built:true})?;
+    println!("{}",digest); Ok(0)
 }
 
 fn exec(args: &[String]) -> Result<i32, String> {
@@ -706,6 +759,7 @@ fn shell(args: &[String]) -> Result<i32, String> {
         }
         return run(&list);
     }
+    if a.get("--platform","--platform").is_some() || !a.all("-v","--volume").is_empty() { list.push("alpine:3.21".to_string()); list.push("/bin/sh".to_string()); return run(&list); }
     if vm::running(profile_of(&a).as_str()).is_some() {
         list.push("--vm".to_string());
         list.push("/bin/sh".to_string());
@@ -823,11 +877,12 @@ fn rm(args: &[String]) -> Result<i32, String> {
         return Err("rm needs the name of a container".to_string());
     }
     let s = session_of(profile_of(&a).as_str())?;
+    let mut errors=Vec::new();
     for n in &a.rest {
         let mut r = Request::new("remove");
         r.add("name", n.as_str());
         r.flag("keep", a.has("--force", "-f"));
-        simple(&s, &r, false)?;
+        if let Err(e)=simple(&s,&r,false) { errors.push(e); continue; }
         oci::clear_container_use(s.profile.as_str(), n.as_str());
         println!("{}", n);
     }
@@ -840,15 +895,25 @@ fn rm(args: &[String]) -> Result<i32, String> {
         }
     }
     oci::collect(false);
+    if !errors.is_empty() { return Err(errors.join("; ")); }
     Ok(0)
 }
 
 fn logs(args: &[String]) -> Result<i32, String> {
-    let a = Args::parse(args, &["-f", "--follow", "-t", "--timestamps"], &["--profile", "--tail", "-n"], true)?;
+    let a = Args::parse(args, &["-f", "--follow", "-t", "--timestamps"], &["--profile", "--tail", "-n", "--since"], true)?;
     if a.rest.len() != 1 {
         return Err("logs needs the name of a container".to_string());
     }
     let mut r = Request::new("logs");
+    if let Some(value)=a.get("--since","--since") {
+        let stamp=if value.contains("T") && value.len()>=19 && value.ends_with("Z") { value } else {
+            let secs=match value.parse::<u64>() { Ok(x)=>x, Err(_)=>util::now().saturating_sub(util::parse_duration(value.as_str())?) };
+            let out=Command::new("date").args(["-u","-r",format!("{}",secs).as_str(),"+%Y-%m-%dT%H:%M:%SZ"]).output().map_err(|e|e.to_string())?;
+            if !out.status.success() { return Err("invalid --since".to_string()); }
+            String::from_utf8_lossy(&out.stdout).to_string()
+        };
+        r.add("since",stamp.trim());
+    }
     r.flag("follow", a.has("-f", "--follow"));
     r.flag("timestamps", a.has("-t", "--timestamps"));
     if let Some(n) = a.get("--tail", "-n") {
@@ -953,6 +1018,25 @@ fn copy_out(s: &Session, r: &Request, from: &str, to: &str, work: &str) -> Resul
     };
     let fd = s.open()?;
     r.send(fd);
+    let received=receive_copy(fd,&file,from);
+    util::close_fd(fd); received?;
+    let inner = format!("{}/x", work);
+    sys("tar", &["-xf", tar.as_str(), "--no-same-owner", "-C", inner.as_str()])?;
+    let names = util::files_in(inner.as_str());
+    if util::is_dir(to) {
+        for n in &names {
+            sys("cp", &["-RPp", format!("{}/{}", inner, n).as_str(), format!("{}/", to.trim_end_matches('/')).as_str()])?;
+        }
+        return Ok(());
+    }
+    if names.len() != 1 {
+        return Err(format!("{} has to be a folder to take all of {}", to, from));
+    }
+    sys("cp", &["-RPp", format!("{}/{}", inner, names[0]).as_str(), to])
+}
+
+fn receive_copy(fd:i64,file:&std::fs::File,from:&str) -> Result<(),String> {
+    let mut complete=false;
     let mut said = String::new();
     while let Some((kind, body)) = client::next_frame(fd) {
         if kind == b'O' {
@@ -973,37 +1057,23 @@ fn copy_out(s: &Session, r: &Request, from: &str, to: &str, work: &str) -> Resul
                 } else {
                     said
                 });
-            } break;
+            } complete=body.len()==4; break;
         }
     }
-    let inner = format!("{}/x", work);
-    sys("tar", &["-xf", tar.as_str(), "--no-same-owner", "-C", inner.as_str()])?;
-    let names = util::files_in(inner.as_str());
-    if util::is_dir(to) {
-        for n in &names {
-            sys("cp", &["-RPp", format!("{}/{}", inner, n).as_str(), format!("{}/", to.trim_end_matches('/')).as_str()])?;
-        }
-        return Ok(());
-    }
-    if names.len() != 1 {
-        return Err(format!("{} has to be a folder to take all of {}", to, from));
-    }
-    sys("cp", &["-RPp", format!("{}/{}", inner, names[0]).as_str(), to])
+    if !complete { return Err("copy interrupted".to_string()); }
+    Ok(())
 }
 
 fn copy_in(s: &Session, r: &Request, from: &str, name: &str, work: &str) -> Result<(), String> {
-    let full = match std::fs::canonicalize(from) {
-        Ok(p) => p.display().to_string(), Err(e) => {
-            return Err(format!("{}: {}", from, e));
-        }
-    };
+    let full=if from.starts_with("/") { from.to_string() } else { format!("{}/{}",std::env::current_dir().map_err(|e|e.to_string())?.display(),from) };
+    let full=full.trim_end_matches('/');
     let (dir, base) = full.rsplit_once('/').unwrap();
     let mut top = dir.to_string();
     let mut item = base.to_string();
     if !name.is_empty() && name != base {
         top = format!("{}/x", work);
         item = name.to_string();
-        sys("cp", &["-RPp", full.as_str(), format!("{}/{}", top, item).as_str()])?;
+        sys("cp", &["-RPp", full, format!("{}/{}", top, item).as_str()])?;
     }
     if top.is_empty() {
         top = "/".to_string();
@@ -1038,7 +1108,7 @@ fn copy_in(s: &Session, r: &Request, from: &str, name: &str, work: &str) -> Resu
 }
 
 fn build(args: &[String]) -> Result<i32, String> {
-    let a = Args::parse(args, &["--no-cache", "--pull", "-q", "--quiet"], &["-t", "--tag", "-f", "--file", "--build-arg", "--target", "--platform", "--network", "--net", "--cpus", "--cpu", "-m", "--memory", "--progress", "--secret"], true)?;
+    let a = Args::parse(args, &["--no-cache", "--pull", "-q", "--quiet"], &["-t", "--tag", "-f", "--file", "--build-arg", "--target", "--platform", "--network", "--net", "--cpus", "--cpu", "-m", "--memory", "--progress", "--secret", "--iidfile"], true)?;
     if a.rest.len() != 1 {
         return Err("build needs the folder with the files, for example: linack build -t app .".to_string());
     }
@@ -1056,13 +1126,16 @@ fn build(args: &[String]) -> Result<i32, String> {
     if platform == "linux/amd64" && !vm::has_rosetta() {
         return Err("linux/amd64 needs Rosetta; install it with: softwareupdate --install-rosetta --agree-to-license".to_string());
     }
-    let quiet = a.has("--quiet", "-q");
+    let progress=a.get("--progress","--progress").unwrap_or("auto".to_string());
+    if !["auto","plain","quiet"].contains(&progress.as_str()) { return Err("--progress expects auto, plain or quiet".to_string()); }
+    let quiet = a.has("--quiet", "-q") || progress=="quiet";
     let image = builder::build(&builder::Options {
         secrets: a.all("--secret", "--secret"), context: context, file: file, tags: a.all("--tag", "-t"), platform: platform, target: a.get("--target", "--target").unwrap_or(String::new()), args: a.all("--build-arg", "--build-arg"), no_cache: a.has("--no-cache", "--no-cache"), pull: a.has("--pull", "--pull"), quiet: quiet, shape: shape
     })?;
     if !quiet {
         eprintln!("linack: built {} in {:.1} s", oci::short(image.name.as_str()), since.elapsed().as_millis() as f64 / 1000.0);
     }
+    if let Some(path)=a.get("--iidfile","--iidfile") { util::write_file(path.as_str(),image.digest.as_str())?; }
     println!("{}", image.digest);
     Ok(0)
 }
@@ -1114,6 +1187,15 @@ fn start(args: &[String]) -> Result<i32, String> {
         return Ok(0);
     }
     let mut shape = shape_of(&a)?;
+    let config=format!("{}/shape.json",vm::profile_dir(name.as_str()));
+    if let Ok(text)=std::fs::read_to_string(config.as_str()) {
+        if let Ok(old)=serde_json::from_str::<Shape>(text.as_str()) {
+            if a.get("--cpus","--cpu").is_none() { shape.cpus=old.cpus; }
+            if a.get("--memory","-m").is_none() { shape.memory=old.memory; }
+            if a.get("--network","--net").is_none() { shape.net=old.net; }
+            if !a.has("--rosetta","--rosetta") {shape.rosetta=old.rosetta && vm::has_rosetta();}
+        }
+    }
     if a.has("--rosetta", "--rosetta") && !shape.rosetta {
         return Err("Rosetta is not installed; install it with: softwareupdate --install-rosetta --agree-to-license".to_string());
     }
@@ -1122,6 +1204,7 @@ fn start(args: &[String]) -> Result<i32, String> {
     }
     let since = std::time::Instant::now();
     vm::start_warm(name.as_str(), &shape, false)?;
+    util::write_file(config.as_str(),serde_json::to_string(&shape).unwrap().as_str())?;
     println!("{} started in {} ms ({} CPUs, {} MiB)", name, since.elapsed().as_millis(), shape.cpus, shape.memory);
     Ok(0)
 }
@@ -1490,12 +1573,11 @@ fn manage(op: &str, args: &[String]) -> Result<i32, String> {
             }
             continue;
         }
-        if op == "restart" && !running {
-            let original: Vec<String> = serde_json::from_value(v["RunArgs"].clone()).map_err(|_| "missing run options".to_string())?;
-            if original.is_empty() { return Err("only detached containers can restart".to_string()); }
-            let hold = vm::hold(s.profile.as_str()).unwrap_or(-1);
-            let result = rm(&row(&["--profile", s.profile.as_str(), n.as_str()])).and_then(|_| run(&original));
-            util::close_fd(hold); result?; continue;
+        if (op=="restart" || op=="start") && !running { resume(&s,n.as_str(),&mut v)?; continue; }
+        if op=="start" { println!("{}",n); continue; }
+        if op=="pause" || op=="unpause" {
+            let mut r=Request::new(op); r.add("name",n.as_str()); simple(&s,&r,false)?;
+            println!("{}",n); continue;
         }
         if op == "restart" && v["RunArgs"].as_array().map(|a| a.is_empty()).unwrap_or(true) {
             return Err("only detached containers can restart".to_string());
@@ -1552,6 +1634,7 @@ fn stats(a: &Args) -> Result<i32, String> {
 fn command(name: &str, rest: &[String]) -> Result<i32, String> {
     match name {
         "compose" => compose::run(rest),
+        "engine" if rest.is_empty() => engine::serve(),
         "run" => run(rest),
         "exec" => exec(rest),
         "shell" => shell(rest),
@@ -1585,7 +1668,15 @@ fn command(name: &str, rest: &[String]) -> Result<i32, String> {
         "logs" => logs(rest),
         "wait" => wait(rest),
         "cp" => copy(rest),
-        "start" => start(rest),
+        "start" => {
+            let a=Args::parse(rest,&["--rosetta","--no-rosetta"], &["--profile","--cpus","--cpu","-m","--memory","--network","--net"],true)?;
+            if !a.rest.is_empty() { if let Ok(s)=session_of(profile_of(&a).as_str()) {
+                if containers(&s)?.iter().any(|c|c[0]==a.rest[0]) { return manage("start",rest); }
+            } }
+            start(rest)
+        },
+        "commit" => commit(rest),
+        "attach" => { let mut a=row(&["--follow","--tail","0"]); for x in rest {a.push(x.clone());} logs(&a) },
         "stop" => {
             let a = Args::parse(rest, &["--all", "-a", "-f", "--force"], &["--profile", "--time", "-t", "--timeout", "--signal", "-s"], true)?;
             if !a.has("-a", "--all") && !a.rest.is_empty() {
@@ -1596,10 +1687,10 @@ fn command(name: &str, rest: &[String]) -> Result<i32, String> {
             stop(rest)
         }
         "vm" if !rest.is_empty() => match rest[0].as_str() {
-            "stop" => stop(&rest[1..]), "start" | "status" | "list" | "ls" | "delete" => command(rest[0].as_str(), &rest[1..]),
+            "stop" => stop(&rest[1..]), "start" => start(&rest[1..]), "status" | "list" | "ls" | "delete" => command(rest[0].as_str(), &rest[1..]),
             _ => Err("vm start|stop|status|list|delete".to_string())
         },
-        "kill" | "restart" | "port" | "inspect" | "stats" => manage(name, rest),
+        "pause" | "unpause" | "kill" | "restart" | "port" | "inspect" | "stats" => manage(name, rest),
         "system" => system_prune(rest),
         "volume" | "network" => resources(name, rest),
         "tag" | "push" | "save" | "load" | "login" | "logout" => registry(name, rest),
@@ -1651,6 +1742,7 @@ fn main() {
     } else {
         Vec::new()
     };
+    if name == "_unzstd" { std::process::exit(layer::unzstd()); }
     if name == "_vm-host" {
         if let Err(e) = vm::host(if rest.is_empty() {
             ""

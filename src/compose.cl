@@ -186,12 +186,14 @@ impl Project {
             flag(&mut args, "--network",self.resource("network",n.as_str(),true)?.as_str());
             for a in strings(&svc["networks"][n.as_str()]["aliases"]) { flag(&mut args,"--network-alias",a.as_str()); }
         }
-        for (key, opt) in [("hostname","--hostname"),("user","--user"),("working_dir","--workdir"),("restart","--restart")] {
+        for (key, opt) in [("hostname","--hostname"),("user","--user"),("working_dir","--workdir"),("restart","--restart"),("shm_size","--shm-size"),("mem_limit","--memory"),("cpus","--cpus"),("pids_limit","--pids-limit"),("platform","--platform")] {
             if let Some(v) = svc[key].as_str() { flag(&mut args,opt,v); }
         }
         if truth(&svc["read_only"]) { args.push("--read-only".to_string()); }
         if truth(&svc["init"]) { args.push("--init".to_string()); }
         for f in strings(&svc["env_file"]) { flag(&mut args,"--env-file",absolute(self.dir.as_str(),f.as_str()).as_str()); }
+        pairs(&svc["labels"],&mut args,"--label","=");
+        for dns in strings(&svc["dns"]) {flag(&mut args,"--dns",dns.as_str());}
         pairs(&svc["environment"],&mut args,"-e","=");
         pairs(&svc["extra_hosts"],&mut args,"--add-host",":");
         for p in strings(&svc["ports"]) { flag(&mut args,"-p",p.as_str()); }
@@ -262,7 +264,7 @@ impl Project {
 }
 
 pub fn run(args: &[String]) -> Result<i32,String> {
-    let a = Args::parse(args,&[], &["-f","--file","-p","--project-name"],false)?;
+    let a = Args::parse(args,&[], &["-f","--file","-p","--project-name","--profile"],false)?;
     if a.rest.is_empty() { return Err("compose up|down|ps|logs|exec|stop|restart|build".to_string()); }
     let file = a.get("-f","--file").unwrap_or(["compose.yaml","compose.yml","docker-compose.yml","docker-compose.yaml"].iter().find(|x| util::exists(x)).unwrap_or(&"compose.yaml").to_string());
     let path = std::fs::canonicalize(file.as_str()).map_err(|e| format!("{}: {}",file,e))?.display().to_string();
@@ -288,7 +290,15 @@ pub fn run(args: &[String]) -> Result<i32,String> {
         project.resource("network", "default", true)?;
     }
     let mut order = Vec::new();
-    let selected = if sub.rest.is_empty() { strings(services) } else { sub.rest.clone() };
+    let mut selected = if sub.rest.is_empty() { strings(services) } else { sub.rest.clone() };
+    if sub.rest.is_empty() && (op=="up" || op=="build") {
+        let mut profiles=a.all("--profile","--profile");
+        for p in std::env::var("COMPOSE_PROFILES").unwrap_or(String::new()).split(',') { profiles.push(p.trim().to_string()); }
+        selected.retain(|n| {
+            let enabled=strings(&services[n.as_str()]["profiles"]);
+            enabled.is_empty() || profiles.contains(&"*".to_string()) || enabled.iter().any(|p|profiles.contains(p))
+        });
+    }
     for name in &selected { visit(services, name.as_str(), &mut order, &mut Vec::new())?; }
     if op != "up" { order.retain(|n| selected.contains(n)); }
     if op == "logs" { return project.logs(&order,sub.has("-f","--follow")); }
@@ -314,7 +324,7 @@ pub fn run(args: &[String]) -> Result<i32,String> {
                     }
                 }
                 if let Some(c) = existing {
-                    if !rebuild && c[1] == "running" { continue; }
+                    if !rebuild { if c[1]!="running" {crate::manage("start",&vec![name.clone()])?;} continue; }
                     crate::rm(&crate::row(&["-f",name.as_str()]))?;
                 }
                 project.launch(key)?;

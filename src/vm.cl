@@ -54,7 +54,7 @@ pub struct Shape {
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct Volume {
-    pub path: String, pub name: String, pub guest: String, pub ro: bool
+    pub path: String, pub name: String, pub guest: String, pub ro: bool, pub disk:bool
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -103,10 +103,12 @@ fn start(shape: &Shape, volumes: &Vec<Volume>, warm_vols: bool) -> Result<(), St
         let _ = std::fs::remove_file(swap.as_str());
         return Err(format!("cannot create {}: {}", swap, e));
     }
+    let mut locks=Vec::new();
+    for v in volumes { if v.disk { locks.push(lock_disk(v.path.as_str())?); } }
     let mut shares: Vec<Value> = Vec::new();
     for (i, v) in volumes.iter().enumerate() {
         shares.push(json!( {
-            "tag": format!("vol{}", i), "path": v.path.clone(), "ro": v.ro
+            "tag": format!("vol{}", i), "path": v.path.clone(), "ro": v.ro && !v.disk, "disk":v.disk
         }));
     }
     let config = json!( {
@@ -184,6 +186,10 @@ fn start(shape: &Shape, volumes: &Vec<Volume>, warm_vols: bool) -> Result<(), St
             std::time::sleep_ms(3);
         }
     }
+    if result.is_ok() {
+        // Cold VM ends with this process. Keep exclusive access until exit.
+        for file in locks { let _ = file.into_raw_fd(); }
+    }
     let _ = std::fs::remove_file(console.as_str());
     result
 }
@@ -224,7 +230,7 @@ impl Session {
             return Ok(format!("vol{}", index));
         }
         util::send(fd, b'V', &json!( {
-            "path": v.path.clone(), "ro": v.ro
+            "path": v.path.clone(), "ro": v.ro && !v.disk, "disk":v.disk
         }).to_string().into_bytes());
         match client::next_frame(fd) {
             Some((b'V', b)) => Ok(String::from_utf8_lossy(&b).to_string()),
@@ -281,12 +287,17 @@ fn log_path(name: &str) -> String {
 }
 
 /// The profile when its microVM runs.
-pub fn running(name: &str) -> Option<Profile> {
+pub fn state(name: &str) -> Option<Profile> {
     let text = std::fs::read_to_string(state_path(name)).unwrap_or(String::new());
     let p: Profile = serde_json::from_str(text.as_str()).unwrap_or(Profile::default());
     if p.pid <= 1 || !util::alive(p.pid) {
         return None;
     }
+    Some(p)
+}
+
+pub fn running(name:&str) -> Option<Profile> {
+    let p=state(name)?;
     match UnixStream::connect(socket_path(name).as_str()) {
         Ok(_) => Some(p), Err(_) => None
     }
@@ -298,7 +309,7 @@ pub fn profiles() -> Vec<String> {
 
 /// A connection that keeps the microVM of a profile up until it is closed. None when the microVM does not run or is just ending.
 pub fn hold(name: &str) -> Option<i64> {
-    let p = running(name)?;
+    let p = state(name)?;
     let fd = match UnixStream::connect(socket_path(name).as_str()) {
         Ok(s) => s.into_raw_fd() as i64, Err(_) => {
             return None;
@@ -596,6 +607,11 @@ fn end_if_unused(gate: &Arc<Mutex<Gate>>, own: i64, socket: &str) -> Left {
     }
 }
 
+fn lock_disk(path:&str) -> Result<std::fs::File,String> {
+    let f=std::fs::File::open(format!("{}/.linux-volume",path)).map_err(|e|e.to_string())?;
+    f.try_lock().map_err(|_| "Linux volume already mounted".to_string())?; Ok(f)
+}
+
 struct Share {
     tag: String, key: String, users: i64
 }
@@ -685,6 +701,7 @@ fn serve(client_fd: i64, shares: Arc<Mutex<Shares>>, gate: Arc<Mutex<Gate>>, soc
 }
 
 fn carry(client_fd: i64, shares: Arc<Mutex<Shares>>, gate: &Arc<Mutex<Gate>>, socket: &str) {
+    let mut disk_locks=Vec::new();
     let mut held: Vec<String> = Vec::new();
     let mut open: Vec<net::Listener> = Vec::new();
     let mut name = String::new();
@@ -692,6 +709,8 @@ fn carry(client_fd: i64, shares: Arc<Mutex<Shares>>, gate: &Arc<Mutex<Gate>>, so
     while let Some((kind, body)) = client::next_frame(client_fd) {
         if kind == b'Q' {
             let _ = std::fs::remove_file(socket);
+            let guest=dial();
+            if guest>=0 { client::Request::new("sync").send(guest); let _=client::next_frame(guest); util::close_fd(guest); }
             unsafe {
                 lk_vm_stop();
             }
@@ -733,6 +752,12 @@ fn carry(client_fd: i64, shares: Arc<Mutex<Shares>>, gate: &Arc<Mutex<Gate>>, so
         }
         if kind == b'V' {
             let v: Value = serde_json::from_str(String::from_utf8_lossy(&body).to_string().as_str()).unwrap_or(json!( {}));
+            if v["disk"].as_bool()==Some(true) {
+                match lock_disk(v["path"].as_str().unwrap_or("")) {
+                    Ok(f)=>disk_locks.push(f),
+                    Err(e)=>{ util::send(client_fd,b'M',&e.into_bytes()); continue; }
+                }
+            }
             let got = {
                 let mut s = shares.lock().unwrap();
                 take_share(&mut s, v["path"].as_str().unwrap_or(""), v["ro"].as_bool().unwrap_or(true))
@@ -813,6 +838,7 @@ fn carry(client_fd: i64, shares: Arc<Mutex<Shares>>, gate: &Arc<Mutex<Gate>>, so
     for l in &open {
         l.close();
     }
+    drop(disk_locks);
     let mut s = shares.lock().unwrap();
     release_shares(&mut s, &held);
 }

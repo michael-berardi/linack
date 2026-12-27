@@ -1,0 +1,287 @@
+// SPDX-License-Identifier: Apache-2.0
+// Opt-in local Docker HTTP adapter. No TCP listener, service installation
+// or separate state store. Staged creates and exec handles live only here.
+use crate::{client,oci,util,vm};
+use std::collections::HashMap;
+use std::os::fd::AsRawFd;
+use std::os::unix::net::UnixListener;
+use std::os::unix::fs::PermissionsExt;
+use std::process::Command;
+use std::sync::{Arc,Mutex};
+use serde_json::{json,Value};
+
+type Store=Arc<Mutex<HashMap<String,Value>>>;
+
+fn decode(s:&str) -> Result<String,String> {
+    let b=s.as_bytes(); let mut i=0; let mut out=Vec::new();
+    while i<b.len() {
+        if b[i]==37 {
+            if i+2>=b.len() {return Err("invalid URL".to_string());}
+            let mut x=0;
+            for v in &b[i+1..i+3] {
+                let digit=match *v {48..=57=>*v-48,65..=70=>*v-55,97..=102=>*v-87,_=>return Err("invalid URL".to_string())};
+                x=x*16+digit;
+            }
+            out.push(x); i+=3;
+        } else {out.push(if b[i]==43 {32} else {b[i]}); i+=1;}
+    }
+    String::from_utf8(out).map_err(|_|"invalid URL".to_string())
+}
+
+fn write(fd:i64,text:&str) -> bool { util::write_fd(fd,&text.to_string().into_bytes()) }
+fn response(fd:i64,status:i64,kind:&str,body:&str) {
+    let reason=match status {200=>"OK",201=>"Created",204=>"No Content",400=>"Bad Request",404=>"Not Found",409=>"Conflict",_=>"Not Implemented"};
+    write(fd,format!("HTTP/1.1 {} {}\r\nApi-Version: 1.45\r\nOstype: linux\r\nDocker-Experimental: false\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",status,reason,kind,body.len(),body).as_str());
+}
+fn reply(fd:i64,status:i64,obj:Value) {response(fd,status,"application/json",if status==204 {String::new()} else {obj.to_string()}.as_str());}
+fn reject(fd:i64,status:i64,text:&str) {reply(fd,status,json!({"message":text}));}
+fn line(fd:i64) -> Result<String,String> {
+    let mut bytes=Vec::new(); let mut buf=Vec::new();
+    while bytes.len()<16384 && util::read_some(fd,&mut buf,1)==1 {
+        if buf[0]==10 {return Ok(String::from_utf8_lossy(&bytes).to_string().trim_end().to_string());}
+        bytes.push(buf[0]);
+    }
+    Err("incomplete HTTP header".to_string())
+}
+fn cli(args:&Vec<String>) -> Result<Vec<u8>,String> {
+    let exe=std::env::current_exe().map_err(|e|e.to_string())?;
+    let out=Command::new(exe).env("LINACK_NO_UPDATE_CHECK","1").args(args).output().map_err(|e|e.to_string())?;
+    if !out.status.success() {return Err(String::from_utf8_lossy(&out.stderr).to_string().trim().to_string());}
+    Ok(out.stdout)
+}
+fn text(v:&Value)->&str { v.as_str().unwrap_or("") }
+fn yes(v:&Value)->bool {v.as_bool()==Some(true)}
+fn append(args:&mut Vec<String>,flag:&str,value:&str) {args.push(flag.to_string());args.push(value.to_string());}
+fn add_list(args:&mut Vec<String>,flag:&str,values:&Value) {
+    if let Some(items)=values.as_array() { for item in items { if !flag.is_empty() {args.push(flag.to_string());} args.push(text(item).to_string()); } }
+}
+fn run_args(name:&str,c:&Value)->Result<Vec<String>,String> {
+    let h=&c["HostConfig"]; let image=text(&c["Image"]);
+    if !util::plain_name(name) || image.is_empty() || image.starts_with("-") || c.to_string().contains("\\u0000") {return Err("invalid name, image or NUL in configuration".to_string());}
+    if yes(&h["Privileged"]) || !h["Devices"].as_array().map(|a|a.is_empty()).unwrap_or(true) || !h["CapDrop"].as_array().map(|a|a.is_empty()).unwrap_or(true) {return Err("unsupported isolation options".to_string());}
+    let mut args=crate::row(&["run","-d","--name",name,"--pull","never"]);
+    for (key,flag) in [("WorkingDir","-w"),("User","-u"),("Hostname","--hostname")] {
+        if !text(&c[key]).is_empty() {append(&mut args,flag,text(&c[key]));}
+    }
+    if yes(&c["Tty"]) {args.push("-t".to_string());}
+    if yes(&h["ReadonlyRootfs"]) {args.push("--read-only".to_string());}
+    if yes(&h["Init"]) {args.push("--init".to_string());}
+    for (key,flag) in [("Binds","-v"),("ExtraHosts","--add-host"),("Dns","--dns")] {add_list(&mut args,flag,&h[key]);}
+    if let Some(items)=h["Mounts"].as_array() {for m in items {
+        append(&mut args,"--mount",format!("type={},source={},target={}{}",text(&m["Type"]),text(&m["Source"]),text(&m["Target"]),if yes(&m["ReadOnly"]) {",ro"} else {""}).as_str());
+    }}
+    if let Some(map)=h["Tmpfs"].as_object() {for (k,v) in map {append(&mut args,"--tmpfs",format!("{}:{}",k,text(v)).as_str());}}
+    if let Some(map)=c["Labels"].as_object() {for (k,v) in map {append(&mut args,"--label",format!("{}={}",k,text(v)).as_str());}}
+    let mode=text(&h["NetworkMode"]);
+    if !mode.is_empty() {append(&mut args,"--network",mode);}
+    let limit=h["Memory"].as_i64().unwrap_or(0);
+    if limit>0 {append(&mut args,"--memory",format!("{}m",(limit-1)/1048576+1).as_str());}
+    let cpus=h["NanoCpus"].as_i64().unwrap_or(0);
+    if cpus>0 {append(&mut args,"--cpus",format!("{}",cpus as f64/1000000000.0).as_str());}
+    let pids=h["PidsLimit"].as_i64().unwrap_or(0);
+    if pids>0 {append(&mut args,"--pids-limit",format!("{}",pids).as_str());}
+    if !text(&h["RestartPolicy"]["Name"]).is_empty() {append(&mut args,"--restart",text(&h["RestartPolicy"]["Name"]));}
+    if let Some(map)=h["PortBindings"].as_object() {for (key,list) in map {if let Some(bindings)=list.as_array() {for b in bindings {
+        let ip=text(&b["HostIp"]); let port=text(&b["HostPort"]);
+        let spec=if port=="" || port=="0" {key.clone()} else {format!("{}:{}:{}",if ip.is_empty(){"127.0.0.1"}else{ip},port,key)};
+        append(&mut args,"-p",spec.as_str());
+    }}}}
+    add_list(&mut args,"-e",&c["Env"]);
+    let entry=c["Entrypoint"].as_array();
+    if let Some(items)=entry {if !items.is_empty() {append(&mut args,"--entrypoint",text(&items[0]));}}
+    args.push(image.to_string());
+    if let Some(items)=entry {for a in items.iter().skip(1) {args.push(text(a).to_string());}}
+    add_list(&mut args,"",&c["Cmd"]); Ok(args)
+}
+fn inspect(name:&str)->Result<Value,String> {
+    let bytes=cli(&crate::row(&["inspect","--",name]))?;
+    let list:Value=serde_json::from_str(String::from_utf8_lossy(&bytes).to_string().as_str()).map_err(|e|e.to_string())?;
+    Ok(list[0].clone())
+}
+fn stream(fd:i64,tty:bool,channel:u8,b:&Vec<u8>)->bool {
+    let len=b.len();
+    if !tty && !util::write_fd(fd,&vec![channel,0,0,0,(len>>24) as u8,(len>>16) as u8,(len>>8) as u8,len as u8]) {return false;}
+    util::write_fd(fd,b)
+}
+fn relay(fd:i64,r:&client::Request,tty:bool)->i64 {
+    let session=vm::Session{profile:"default".to_string()};
+    let Ok(guest)=session.open() else {return 125;};
+    r.send(guest); util::send(guest,b'E',&Vec::new()); let mut code=125;
+    while let Some((k,b))=client::next_frame(guest) {
+        if k==b'X' && b.len()==4 {code=b[0] as i64;break;}
+        if (k==b'O'||k==b'e'||k==b'M') && !stream(fd,tty,if k==b'O'{1}else{2},&b) {break;}
+    }
+    util::close_fd(guest); code
+}
+fn upgrade(fd:i64) {write(fd,"HTTP/1.1 101 UPGRADED\r\nContent-Type: application/vnd.docker.raw-stream\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n");}
+fn route(fd:i64,store:Store)->Result<(),String> {
+    let first=line(fd)?; let mut parts=first.split_whitespace();
+    let method=parts.next().unwrap_or(""); let raw=parts.next().unwrap_or("");
+    let (path,query)=raw.split_once('?').unwrap_or((raw,"")); let mut opts=json!({});
+    for part in query.split('&') {if let Some((k,v))=part.split_once('=') {opts[k]=json!(decode(v)?);}}
+    let path=path.trim_start_matches('/');
+    let path=if path.starts_with("v1.") {path.split_once('/').map(|p|p.1).unwrap_or("")} else {path};
+    let mut size=0; let mut count=0;
+    loop {
+        let h=line(fd)?; if h.is_empty(){break;} count+=1;
+        if count>100 {return Err("too many headers".to_string());}
+        if let Some((k,v))=h.split_once(':') {
+            if k.eq_ignore_ascii_case("content-length") {size=v.trim().parse::<i64>().unwrap_or(-1);}
+            if k.eq_ignore_ascii_case("transfer-encoding") {return Err("chunked requests unsupported".to_string());}
+        }
+    }
+    if size<0 || size>1048576 {return Err("invalid body size".to_string());}
+    let mut bytes=Vec::new();
+    if size>0 && util::read_full(fd,&mut bytes,size)!=size {return Err("incomplete request".to_string());}
+    let body:Value=if size>0 {serde_json::from_str(String::from_utf8_lossy(&bytes).to_string().as_str()).map_err(|_|"invalid JSON".to_string())?} else {json!({})};
+    let get=method=="GET"; let post=method=="POST";
+    let session=vm::Session{profile:"default".to_string()};
+    if path=="_ping" {response(fd,200,"text/plain",if method=="HEAD" {""}else{"OK"});return Ok(());}
+    if path=="version" && get {reply(fd,200,json!({"Version":crate::update::VERSION,"ApiVersion":"1.45","MinAPIVersion":"1.41","Os":"linux","Arch":"arm64","Platform":{"Name":"Linack"}}));return Ok(());}
+    if path=="info" && get {
+        let shape=vm::default_shape(); let p=vm::state("default").map(|p|p.shape).unwrap_or(shape);
+        reply(fd,200,json!({"Name":"linack","OSType":"linux","OperatingSystem":"Linux","Architecture":"aarch64","NCPU":p.cpus,"MemTotal":p.memory*1048576,"Driver":"overlay2","ServerVersion":crate::update::VERSION,"Containers":crate::containers(&session)?.len(),"Images":oci::all().len(),"DockerRootDir":"/run","Warnings":[]}));return Ok(());
+    }
+    if get && path=="images/json" {let list:Vec<Value>=oci::all().iter().map(|i|oci::inspect_json(i)).collect(); reply(fd,200,Value::Array(list));return Ok(());}
+    if get && path.starts_with("images/") && path.ends_with("/json") && path.len()>12 {
+        let name=decode(&path[7..path.len()-5])?;
+        if let Some(image)=oci::find_any(name.as_str(),"")? {
+            let mut obj=oci::inspect_json(&image); obj["Created"]=json!("1970-01-01T00:00:00Z");reply(fd,200,obj);
+        } else {reject(fd,404,"No such image");} return Ok(());
+    }
+    if post && path=="images/create" {
+        let mut name=text(&opts["fromImage"]).to_string(); let tag=text(&opts["tag"]);
+        if !tag.is_empty() {name=format!("{}{}{}",name,if tag.starts_with("sha256:") {"@"} else {":"},tag);}
+        let image=oci::pull(name.as_str(),oci::platform(text(&opts["platform"]))?.as_str(),true)?;
+        response(fd,200,"application/json",format!("{}\r\n",json!({"status":"Downloaded","id":image.digest})).as_str()); return Ok(());
+    }
+    if post && path=="containers/create" {
+        let mut name=text(&opts["name"]).to_string();if name.is_empty(){name=format!("c-{}",util::random_id());}
+        let args=run_args(name.as_str(),&body)?;
+        if oci::find(text(&body["Image"]),"linux/arm64")?.is_none(){reject(fd,404,"No such image");return Ok(());}
+        let mut db=store.lock().unwrap();
+        if db.contains_key(&name) || crate::containers(&session)?.iter().any(|c|c[0]==name) {reject(fd,409,"name in use");return Ok(());}
+        db.insert(name.clone(),json!({"args":args,"config":body,"state":"created"}));
+        reply(fd,201,json!({"Id":name,"Warnings":[]}));return Ok(());
+    }
+    if get && path=="containers/json" {
+        let mut list=Vec::new(); let all=["1","true"].contains(&text(&opts["all"]));
+        let filters:Value=serde_json::from_str(text(&opts["filters"])).unwrap_or(json!({}));
+        for row in crate::containers(&session)? {
+            if !all && row[1]!="running" {continue;}
+            let name=row[0].as_str(); let Ok(v)=crate::metadata(&session,name) else {continue;};
+            let labels=&v["Config"]["Labels"];
+            if let Some(keys)=filters["label"].as_array() {if !keys.iter().all(|k| {
+                if let Some((a,b))=text(k).split_once('=') {labels[a].as_str()==Some(b)} else {!labels[text(k)].is_null()}
+            }) {continue;}}
+            if let Some(names)=filters["name"].as_array() {if !names.iter().any(|k|name.contains(text(k))) {continue;}}
+            let mut ports=Vec::new();
+            if let Some(map)=v["NetworkSettings"]["Ports"].as_object() {
+                for (key,values) in map {if let Some((num,proto))=key.split_once('/') {if let Some(items)=values.as_array() {for b in items {
+                    ports.push(json!({"PrivatePort":num.parse::<i64>().unwrap_or(0),"Type":proto,"PublicPort":text(&b["HostPort"]).parse::<i64>().unwrap_or(0),"IP":b["HostIp"]}));
+                }}}}
+            }
+            let running=row[1]=="running";
+            list.push(json!({"Id":name,"Names":[format!("/{}",name)],"Image":row[3],"ImageID":v["Image"],"Command":row[4],"Created":util::now().saturating_sub(row[2].parse::<u64>().unwrap_or(0)),"State":if running{"running"}else{"exited"},"Status":if running{"Up"}else{"Exited"},"Labels":labels,"Ports":ports,"Mounts":v["Mounts"]}));
+        }
+        reply(fd,200,Value::Array(list));return Ok(());
+    }
+    let list:Vec<String>=path.split('/').map(|s|s.to_string()).collect();
+    if list.len()<2 || !["containers","exec"].contains(&list[0].as_str()) {reject(fd,501,"unsupported Engine API route");return Ok(());}
+    let name=list[1].as_str(); if !util::plain_name(name) {return Err("invalid identifier".to_string());}
+    let action=if list.len()==3 {list[2].as_str()} else {""};
+    let staged=store.lock().unwrap().get(name).cloned().unwrap_or(Value::Null);
+    if list[0]=="exec" {
+        if staged["exec"].is_null() {reject(fd,404,"no such exec");return Ok(());}
+        if action=="json" && get {reply(fd,200,staged);return Ok(());}
+        if action=="start" && post {
+            let c=&staged["exec"]; let mut r=client::Request::new("exec"); r.add("name",text(&staged["ContainerID"]));
+            for (key,field) in [("User","user"),("WorkingDir","cwd")] {if !text(&c[key]).is_empty(){r.add(field,text(&c[key]));}}
+            for (key,field) in [("Cmd","arg"),("Env","env")] {if let Some(items)=c[key].as_array(){for item in items {r.add(field,text(item));}}}
+            upgrade(fd); let code=relay(fd,&r,yes(&c["Tty"]));
+            let mut done=staged.clone(); done["ExitCode"]=json!(code);done["Running"]=json!(false);
+            store.lock().unwrap().insert(name.to_string(),done);return Ok(());
+        }
+    } else if action=="start" && post && !staged["args"].is_null() {
+        let args:Vec<String>=serde_json::from_value(staged["args"].clone()).map_err(|e|e.to_string())?;
+        cli(&args)?;store.lock().unwrap().remove(name);
+        if yes(&staged["config"]["HostConfig"]["AutoRemove"]) {
+            let n=name.to_string();
+            let _clean=std::thread::spawn(move || {
+                let mut r=client::Request::new("wait");r.add("name",n.as_str());
+                if crate::simple(&session,&r,true).is_ok() {
+                    // Allow the simultaneous attach and wait streams to open.
+                    std::time::sleep_ms(300); let _=cli(&crate::row(&["rm",n.as_str()]));
+                }
+            });
+        }
+        reply(fd,204,Value::Null);return Ok(());
+    } else if action=="attach" && post {
+        upgrade(fd);
+        for _ in 0..600 {if !store.lock().unwrap().contains_key(name){break;} std::time::sleep_ms(25);}
+        let mut r=client::Request::new("logs");r.add("name",name);r.add("follow","1");relay(fd,&r,yes(&staged["config"]["Tty"]));return Ok(());
+    } else if action=="wait" && post {
+        // Docker waits for the headers here before it sends start.
+        write(fd,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n");
+        for _ in 0..1200 {if !store.lock().unwrap().contains_key(name){break;} std::time::sleep_ms(25);}
+        let mut r=client::Request::new("wait");r.add("name",name);
+        let code=crate::simple(&session,&r,true).map(|e|e.code).unwrap_or(125);
+        write(fd,json!({"StatusCode":code}).to_string().as_str());return Ok(());
+    } else if action=="json" && get {
+        let mut v=if !staged["args"].is_null() {json!({"Config":staged["config"],"HostConfig":staged["config"]["HostConfig"],"State":{"Status":"created","Running":false}})} else {
+            match inspect(name) { Ok(v) if v["State"].is_object()=>v, _=>{reject(fd,404,"No such container");return Ok(());} }
+        };
+        v["Id"]=json!(name);v["Name"]=json!(format!("/{}",name));v["Created"]=json!("1970-01-01T00:00:00Z");reply(fd,200,v);return Ok(());
+    } else if action=="exec" && post {
+        if body.to_string().contains("\\u0000") {return Err("invalid exec".to_string());}
+        let id=util::random_id(); store.lock().unwrap().insert(id.clone(),json!({"ID":id,"ContainerID":name,"exec":body,"Running":true}));
+        reply(fd,201,json!({"Id":id}));return Ok(());
+    } else if action=="logs" && get {
+        let mut r=client::Request::new("logs");r.add("name",name); if matches!(text(&opts["follow"]),"true"|"1") {r.add("follow","1");}
+        if let Ok(n)=text(&opts["tail"]).parse::<u64>() {r.add("tail",format!("{}",n).as_str());}
+        let v=crate::metadata(&session,name)?; let tty=yes(&v["Config"]["Tty"]);
+        write(fd,"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/vnd.docker.raw-stream\r\n\r\n");relay(fd,&r,tty);return Ok(());
+    } else if method=="DELETE" && list.len()==2 {
+        if store.lock().unwrap().remove(name).is_none() {
+            let mut args=crate::row(&["rm"]); if matches!(text(&opts["force"]),"true"|"1"){args.push("-f".to_string());}
+            args.push(name.to_string());cli(&args)?;
+        }
+        reply(fd,204,Value::Null);return Ok(());
+    } else if post && ["start","stop","restart","kill","pause","unpause"].contains(&action) {
+        if !crate::containers(&session)?.iter().any(|c|c[0]==name) {reject(fd,404,"no such container");return Ok(());}
+        let mut args=crate::row(&[action,name]);
+        if !text(&opts["t"]).is_empty(){append(&mut args,"-t",text(&opts["t"]));}
+        if !text(&opts["signal"]).is_empty(){append(&mut args,"-s",text(&opts["signal"]));}
+        cli(&args)?;reply(fd,204,Value::Null);return Ok(());
+    }
+    reject(fd,501,"unsupported Engine API route"); Ok(())
+}
+
+pub fn serve()->Result<i32,String> {
+    util::quiet_pipes();
+    let root=vm::profile_dir("default"); util::make_dir(root.as_str())?;
+    let lock=std::fs::File::create(format!("{}/engine.lock",root)).map_err(|e|e.to_string())?;
+    lock.try_lock().map_err(|_|"engine adapter already running".to_string())?;
+    let path=format!("{}/docker.sock",root); let _=std::fs::remove_file(path.as_str());
+    let listener=UnixListener::bind(path.as_str()).map_err(|e|e.to_string())?;
+    std::fs::set_permissions(path.as_str(),std::fs::Permissions::from_mode(0o600)).map_err(|e|e.to_string())?;
+    let _held=vm::start_and_hold("default",&vm::default_shape())?;
+    eprintln!("export DOCKER_HOST=unix://{}",path);
+    let state:Store=Arc::new(Mutex::new(HashMap::new()));
+    while let Ok((s,_))=listener.accept() {
+        let db=state.clone();
+        let _worker=std::thread::spawn(move || {
+            let fd=s.as_raw_fd() as i64;
+            if let Err(e)=route(fd,db) {reject(fd,400,e.as_str());}
+        });
+    }
+    Ok(0)
+}
+
+#[test]
+fn engine_args() {
+    assert_eq!(decode("alpine%3A3%2Ftest").unwrap(),"alpine:3/test".to_string());
+    assert!(decode("%gg").is_err());
+    let args=run_args("worker",&json!({"Image":"app","Cmd":["a b"],"HostConfig":{"PortBindings":{"80/tcp":[{"HostPort":""}]}}})).unwrap();
+    assert!(args.contains(&"80/tcp".to_string()) && args.contains(&"a b".to_string()));
+}

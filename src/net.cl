@@ -125,12 +125,40 @@ pub fn name_server(text: &str) -> Option<String> {
     name_servers(text).into_iter().next()
 }
 
-fn host_dns_servers() -> Vec<String> {
+// Prefer the longest matching resolver domain; never leak split-DNS
+// names to an unrelated default resolver on timeout.
+fn scoped_dns(text:&str,name:&str)->Vec<String> {
+    let mut best=0;let mut out=Vec::new();
+    for block in text.split("resolver #") {
+        let mut domain=String::new();
+        for l in block.lines() {
+            if let Some((k,v))=l.split_once(':') { if k.trim()=="domain" {domain=v.trim().trim_end_matches('.').to_lowercase();} }
+        }
+        if domain.len()<best || domain.is_empty() || !(name==domain || name.ends_with(format!(".{}",domain).as_str())) {continue;}
+        let servers=scutil_name_servers(block.as_str()); if servers.is_empty() {continue;}
+        if domain.len()>best {best=domain.len();out.clear();}
+        for s in servers {if !out.contains(&s){out.push(s);}}
+    }
+    out
+}
+fn question(q:&Vec<u8>)->String {
+    let mut at=12; let mut parts=Vec::new();
+    while at<q.len() && q[at]!=0 {
+        let n=q[at] as usize;at+=1;
+        if n>63 || at+n>=q.len(){return String::new();}
+        parts.push(String::from_utf8_lossy(&q[at..at+n]).to_string()); at+=n;
+    }
+    parts.join(".").to_lowercase()
+}
+fn host_dns_servers(name:&str) -> Vec<String> {
     let mut out = name_servers(std::fs::read_to_string("/etc/resolv.conf").unwrap_or(String::new()).as_str());
     if std::env::consts::OS == "macos" {
         if let Ok(o) = Command::new("scutil").arg("--dns").output() {
             if o.status.success() {
-                for s in scutil_name_servers(String::from_utf8_lossy(&o.stdout).to_string().as_str()) {
+                let dump=String::from_utf8_lossy(&o.stdout).to_string();
+                let scoped=scoped_dns(dump.as_str(),name);
+                if !scoped.is_empty(){return scoped;}
+                for s in scutil_name_servers(dump.split("resolver #").nth(1).unwrap_or(String::new()).as_str()) {
                     if !out.contains(&s) {
                         out.push(s);
                     }
@@ -157,29 +185,18 @@ fn target(h: &Vec<u8>) -> String {
 fn targets(h: &Vec<u8>) -> Vec<String> {
     let ip = format!("{}.{}.{}.{}", h[1], h[2], h[3], h[4]);
     if ip == "10.0.2.3" {
-        return host_dns_servers();
+        return host_dns_servers("");
     }
     vec![target(h)]
 }
 
-fn one_way(from: i64, to: i64) {
-    let mut b: Vec<u8> = Vec::new();
-    while util::read_some(from, &mut b, 262144) > 0 {
-        if !util::write_fd(to, &b) {
-            break;
-        }
-    }
-    util::no_more(to);
+extern "C" {
+    #[axiom]
+    fn lk_relay(a:i64,b:i64,udp:i64)->i64;
 }
-
-fn both_ways(a: i64, b: i64) {
-    let up = std::thread::spawn(move || {
-        one_way(a, b); 0
-    });
-    one_way(b, a);
-    let _ = up.join();
-    util::close_fd(a);
-    util::close_fd(b);
+fn both_ways(a:i64,b:i64) {
+    unsafe { lk_relay(a,b,0); }
+    util::close_fd(a);util::close_fd(b);
 }
 
 fn split_host_port(to: &str) -> Option<(String, String)> {
@@ -242,13 +259,13 @@ fn dns(fd: i64, tcp: bool) {
     let Some(rows) = packet(fd, false) else { return; };
     let table = format!("10.0.2.2 host.linack.internal host.docker.internal\n{}", String::from_utf8_lossy(&rows).to_string());
     if tcp && !util::write_fd(fd, &vec![0u8]) { return; }
-    let mut resolvers: Vec<String> = Vec::new();
+
     while let Some(query) = packet(fd, tcp) {
         if let Some(a) = local_answer(&query, table.as_str()) {
             if !send_packet(fd, &a, tcp) { break; }
             continue;
         }
-        if resolvers.is_empty() { resolvers = host_dns_servers(); }
+        let resolvers=host_dns_servers(question(&query).as_str());
         for to in &resolvers {
             let Some((host, port)) = split_host_port(to.as_str()) else { continue; };
             if tcp {
@@ -324,38 +341,7 @@ pub fn carry(fd: i64) {
         util::close_fd(fd);
         return;
     }
-    let _down = std::thread::spawn(move || {
-        let mut b: Vec<u8> = Vec::new();
-        loop {
-            let n = util::read_some(s, &mut b, 65535);
-            // A server that is not there: the program in the container finds out by itself. Nothing for a minute: the end.
-            if n < 0 {
-                break;
-            }
-            let mut m: Vec<u8> = vec![(n & 255) as u8, (n >> 8) as u8];
-            util::append(&mut m, &b);
-            if !util::write_fd(fd, &m) {
-                break;
-            }
-        }
-        util::hang_up(fd);
-        0
-    });
-    let mut size: Vec<u8> = Vec::new();
-    let mut b: Vec<u8> = Vec::new();
-    while util::read_full(fd, &mut size, 2) == 2 {
-        let n = size[0] as i64 + size[1] as i64 * 256;
-        if n > 0 {
-            if util::read_full(fd, &mut b, n) != n {
-                break;
-            }
-        } else {
-            b.clear();
-        }
-        util::send_dgram(s, &b);
-    }
-    util::hang_up(s);
-    let _ = _down.join();
+    unsafe { lk_relay(fd,s,1); }
     util::close_fd(s);
     util::close_fd(fd);
 }
@@ -508,6 +494,7 @@ fn ports() {
 
 #[test]
 fn name_servers_and_scutil() {
+    assert_eq!(scoped_dns("resolver #1\n domain : example.test\n nameserver[0] : 10.0.0.2\nresolver #2\n domain : test\n nameserver[0] : 10.0.0.3","db.example.test"),vec!["10.0.0.2:53".to_string()]);
     assert_eq!(name_server("# c\nnameserver 9.9.9.9\nnameserver 1.1.1.1\n"), Some("9.9.9.9:53".to_string()));
     assert_eq!(name_servers("nameserver 9.9.9.9\nnameserver 1.1.1.1\n").len(), 2);
     assert_eq!(name_server("nameserver ::1\n"), Some("[::1]:53".to_string()));

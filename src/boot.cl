@@ -40,7 +40,11 @@ fn first_modules() -> Vec<&'static str> {
 }
 
 fn second_modules() -> Vec<&'static str> {
-    vec!["net/vmw_vsock/vsock", "net/vmw_vsock/vmw_vsock_virtio_transport_common", "net/vmw_vsock/vmw_vsock_virtio_transport", "fs/binfmt_misc"]
+    vec!["net/vmw_vsock/vsock", "net/vmw_vsock/vmw_vsock_virtio_transport_common", "net/vmw_vsock/vmw_vsock_virtio_transport", "fs/binfmt_misc", "lib/crc16", "fs/mbcache", "fs/jbd2/jbd2", "fs/ext4/ext4",
+         "net/netfilter/x_tables", "net/ipv4/netfilter/ip_tables", "net/ipv4/netfilter/iptable_filter",
+         "net/netfilter/xt_tcpudp", "net/netfilter/xt_NFQUEUE", "net/netfilter/xt_mark",
+         "net/netfilter/nfnetlink", "net/netfilter/nfnetlink_queue",
+         "net/ipv4/netfilter/nf_reject_ipv4", "net/ipv4/netfilter/ipt_REJECT"]
 }
 
 pub fn kernel() -> String {
