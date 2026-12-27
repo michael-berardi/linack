@@ -1,8 +1,10 @@
 # Linack
 
-Linack ran an arm64 Linux container on Apple silicon in 12.6 ms with a warm VM, 16.6× faster than Docker on stock Colima at 210 ms.
+Run Linux containers on Apple silicon without a permanent daemon. Linack has its own CLI, a Compose subset and an optional local Docker API adapter. It is **not** a drop-in replacement for every Docker or Colima workflow.
 
-One small program starts a small Linux VM for your command and shuts it down when the command exits. No background service is required. For a test suite, keep a VM warm with `linack start` and stop it with `linack stop`.
+One program starts a Linux VM for your command and shuts it down when the command exits. No background service is required. For a test suite, keep a VM warm with `linack start` and stop it with `linack stop`.
+
+Historical measurements, not results for the current build:
 
 | Workload (alpine:3, Apple M5 Max) | Linack 0.1.2 | Stock Colima 0.10.3 |
 | --- | ---: | ---: |
@@ -67,6 +69,12 @@ Containers in one warm microVM share a Linux kernel; a cold run shares nothing. 
 
 Use `linack login SERVER -u USER --password-stdin` for a private registry, `linack tag app SERVER/team/app:latest` and `linack push SERVER/team/app:latest` to publish. For offline use, `linack save -o app.tar app` and `linack load -i app.tar`.
 
+Detached containers without `--rm` keep their writable changes when stopped. `linack start NAME` resumes one; `linack cp` works while stopped. **Stopping the VM removes all its containers**, including their writable changes. Use named volumes for data and `linack commit NAME IMAGE` followed by `linack save` for a portable snapshot. The 4 GiB default layer cache can evict unused images, including locally built ones; `LINACK_MAX_CACHE_BYTES=0` disables automatic size eviction.
+
+## Optional Docker CLI adapter
+
+In one terminal, run `linack engine`. In another, use the `export DOCKER_HOST=unix://...` line it prints, then try `docker run --rm alpine:3.20 echo hello`. Stop the adapter with Ctrl-C. Only trusted local clients should access this socket: they can run commands and request host mounts. It supports basic noninteractive containers, not BuildKit, Docker Compose, socket mounts into containers or full Testcontainers/Dev Containers integration. Use `linack build` and `linack compose` directly.
+
 [All commands and limits](docs/ARCHITECTURE.md), [updates](docs/updates.md), [changes](CHANGELOG.md).
 
 ## Privacy
@@ -78,4 +86,4 @@ Details are in [PRIVACY.md](PRIVACY.md).
 
 ## License
 
-Apache-2.0. See [LICENSE](LICENSE).
+Apache-2.0. See [LICENSE](LICENSE). The bundled Zstandard decoder uses the [BSD license](platform/zstd/LICENSE).

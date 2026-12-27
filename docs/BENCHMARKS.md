@@ -15,7 +15,7 @@ The signed Linack binary is 942,480 bytes. It needs Alpine boot files (about 70 
 
 ## Reproduce
 
-Start the Colima VM, pull `alpine:3` for both `linux/arm64` and `linux/amd64` with both runtimes, then run `bench/bench.sh "$(command -v linack)" colima` with Clack 0.10.0. Omit the context to time just Linack. `--cold` forces one VM per command; warm trials share a VM. The test stops its own VM at exit.
+These numbers describe only the versions above. To compare a current signed build against a running stock Colima profile on an idle machine, run `bash bench/bench.sh "$PWD/.clack-out/linack" colima`. For Docker Desktop substitute its context (usually `desktop-linux`). The script prepares both architectures outside the samples, disables implicit pulls equally and rejects loaded runs. Use a Docker image store that keeps both architectures. It does not change VM sizing or manage Docker/Colima. Omit the context to time just Linack. `--cold` forces one VM per command; warm trials share a VM. The test stops its own VM at exit.
 
 Raw observations in microseconds, in order:
 

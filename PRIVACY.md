@@ -13,8 +13,10 @@ A container sees only the folders that you share with `-v`, `--mount` or Compose
 
 Files on your Mac, in folders that only you can open:
 
-- `~/.cache/linack`: boot files, images and the build cache (marked with `CACHEDIR.TAG` and bounded by `LINACK_MAX_CACHE_BYTES`, 4 GiB by default, `0` disables). `linack gc [--all] [--older-than AGE] [--max-size SIZE]` reclaims unused layers, build cache, and old unused images.
-- `~/.local/share/linack`: warm microVMs, networks and named volumes. `linack delete NAME` removes a microVM.
+- `~/.cache/linack`: boot files, images and the build cache (marked with `CACHEDIR.TAG` with a rootfs layer eviction target set by `LINACK_MAX_CACHE_BYTES`, 4 GiB by default, `0` disables). `linack gc [--all] [--older-than AGE] [--max-size SIZE]` reclaims unused layers, build cache, and old unused images.
+- `~/.local/share/linack`: warm microVM profiles and socket files, networks and named volumes (including Linux volume disk images). `linack delete NAME` removes a microVM.
 - `~/.config/linack`: update settings, custom registry CAs and `auth.json` (mode 0600). The latter contains base64, not encrypted credentials. `linack logout SERVER` removes a Linack login, not your Docker login.
 
-What containers write is kept in memory and in a scratch file that has no name on the disk; both are gone when the microVM ends. `LINACK_CACHE_DIR`, `LINACK_DATA_DIR` and `LINACK_CONFIG_DIR` choose other folders.
+`linack engine` is opt-in and runs in the foreground. Its local Unix socket is owner-only. A client can request host mounts, use configured registry access and read container configuration, including environment variables. Never expose the socket to untrusted clients. Build caches, images and commits can contain data copied by your commands.
+
+Except for mounted data and saved images, what containers write is kept in memory and in a scratch file that has no name on the disk; both are gone when the microVM ends. `LINACK_CACHE_DIR`, `LINACK_DATA_DIR` and `LINACK_CONFIG_DIR` choose other folders.
