@@ -690,15 +690,13 @@ fn mirror_manifest_for(reg: &RegState, repo: &str, reference: &str) -> Option<(S
     }
     if matches.is_empty() { return None; }
     let need_plats = if want_plats.is_empty() { vec![oci::native_platform()] } else { want_plats };
-    let mut selected: Vec<oci::Image> = Vec::new();
     for wp in &need_plats {
-        if let Some(m) = matches.iter().find(|i| i.platform == *wp) {
-            selected.push(m.clone());
-        } else {
+        if !matches.iter().any(|i| i.platform == *wp) {
             // Missing a requested platform locally: fall back to upstream registry!
             return None;
         }
     }
+    let selected: Vec<oci::Image> = matches;
     let mdir = format!("{}/mirror", work);
     let _ = util::make_dir(mdir.as_str());
     let mut manifest_descs: Vec<Value> = Vec::new();
@@ -1154,7 +1152,7 @@ fn rewrite_solve_request(msg: &[u8], reg: &RegState) -> (Vec<u8>, Option<SolveRe
         }
         fields.push((f, raw_field));
     }
-    {
+    if !platforms.is_empty() || !legacy_exporter.is_empty() || fields.iter().any(|(f, _)| *f == 13) {
         let mut g = reg.lock().unwrap();
         g.want_platforms = platforms;
     }
