@@ -379,7 +379,15 @@ if command -v docker >/dev/null; then
   d stop -t 0 http-test >/dev/null; d cp http-test:/new "$W/new"; is 'Docker CLI stopped copy' "$(cat "$W/new")" real
   d rm http-test >/dev/null
   is 'Docker CLI run' "$(d run --rm "$I" echo hello)" hello
-  d run -d --name api -p 9090 "$I" sh -c 'echo ready; sleep 60' >/dev/null; is 'Docker CLI detached run' $? 0
+  is 'Docker CLI host' "$("$L" engine --host)" "unix://$sock"
+  d network create --label demo=yes http-net >/dev/null
+  is 'Docker CLI network filter' "$(d network ls --filter label=demo=yes --format '{{.Name}}')" http-net
+  is 'Docker CLI volume create' "$(d volume create --label demo=yes http-vol)" http-vol
+  d run -d --name api --network http-net --network-alias api-alias -v http-vol:/mnt -p 9090 "$I" sh -c 'echo ready; sleep 60' >/dev/null; is 'Docker CLI detached run' $? 0
+  has 'Docker CLI network members' "$(d network inspect http-net)" '10.89.'
+  is 'Docker CLI volume inspect' "$(d volume inspect http-vol --format '{{.Name}}')" http-vol
+  is 'Docker CLI stats' "$(d stats --no-stream api --format '{{.PIDs}}')" 1
+  has 'Docker CLI events' "$(d events --since 20s --until "$(($(date +%s)+1))" --filter container=api --format '{{.Action}}')" start
   has 'Docker CLI ps' "$(d ps)" api
   is 'Docker CLI inspect' "$(d inspect --format '{{.State.Running}}' api)" true
   is 'Docker CLI exec stdin' "$(echo piped | d exec -i api cat)" piped
@@ -389,7 +397,20 @@ if command -v docker >/dev/null; then
   d rm -f terminal >/dev/null
   is 'Docker CLI logs' "$(d logs api)" ready
   is 'Docker CLI exec' "$(d exec api echo exec)" exec
-  d stop -t 0 api >/dev/null && d rm api >/dev/null; is 'Docker CLI stop + rm' $? 0
+  d stop -t 0 api >/dev/null; is 'Docker CLI stop' $? 0
+  kill "$api"; wait "$api" 2>/dev/null; "$L" vm stop >/dev/null
+  "$L" engine >"$W/engine" 2>&1 & api=$!
+  for _ in $(seq 100); do curl -sf --unix-socket "$sock" http://localhost/_ping >/dev/null && break; sleep .05; done
+  has 'Docker CLI ps after reboot' "$(d ps -a)" api
+  is 'Docker CLI logs after reboot' "$(d logs api)" ready
+  d start api >/dev/null; is 'Docker CLI start after reboot' $? 0
+  d rm -f api >/dev/null; is 'Docker CLI rm' $? 0
+  d run --name prune-test --label demo=yes "$I" true >/dev/null
+  has 'Docker CLI container prune' "$(d container prune -f --filter label=demo=yes)" prune-test
+  has 'Docker CLI network prune' "$(d network prune -f --filter label=demo=yes)" http-net
+  has 'Docker CLI volume prune' "$(d volume prune -af --filter label=demo=yes)" http-vol
+  d tag "$I" tag-demo:v1; is 'Docker CLI image filter' "$(d images tag-demo --format '{{.Repository}}')" tag-demo
+  d rmi tag-demo:v1 >/dev/null; is 'Docker CLI image removal' $? 0
 fi
 kill "$api" 2>/dev/null; wait "$api" 2>/dev/null; api=
 "$L" stop >/dev/null

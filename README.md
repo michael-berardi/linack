@@ -73,7 +73,7 @@ Detached containers without `--rm` keep their writable changes when stopped. `li
 
 ## Optional Docker CLI adapter
 
-In one terminal, run `linack engine`. In another, use the `export DOCKER_HOST=unix://...` line it prints, then try `docker run --rm alpine:3.20 echo hello`. Stop the adapter with Ctrl-C. Only trusted local clients should access this socket: they can run commands and request host mounts. It supports basic noninteractive containers, not BuildKit, Docker Compose, socket mounts into containers or full Testcontainers/Dev Containers integration. Use `linack build` and `linack compose` directly.
+In one terminal, run `linack engine`. In another, run `export DOCKER_HOST="$(linack engine --host)"`, then try `docker run --rm alpine:3.20 echo hello`. Stop the adapter with Ctrl-C. Only trusted local clients should access this socket: they can run commands and request host mounts. It supports interactive containers, network and volume operations, `docker cp`, and local builds with `DOCKER_BUILDKIT=0 docker build`. It does not support BuildKit sessions or socket mounts into containers. Docker Compose v2, Testcontainers and Dev Containers compatibility is unverified. Use `linack build` and `linack compose` directly.
 
 [All commands and limits](docs/ARCHITECTURE.md), [updates](docs/updates.md), [changes](CHANGELOG.md).
 

@@ -1611,6 +1611,7 @@ fn resources(kind: &str, args: &[String]) -> Result<i32, String> {
                     return Err(format!("{} {} is in use", kind, n));
                 }
                 std::fs::remove_dir_all(std::path::Path::new(path.as_str())).map_err(|e| format!("cannot remove {}: {}", n, e))?;
+                let _=std::fs::remove_file(engine::resource_labels(kind,n.as_str()));
                 println!("{}", n);
             }
             _ => return Err(format!("unknown {} command {}", kind, op))
@@ -1749,6 +1750,7 @@ fn stats(a: &Args) -> Result<i32, String> {
 fn command(name: &str, rest: &[String]) -> Result<i32, String> {
     match name {
         "compose" => compose::run(rest),
+        "engine" if rest.len()==1 && rest[0]=="--host" => {println!("unix://{}/docker.sock",vm::profile_dir("default"));Ok(0)},
         "engine" if rest.is_empty() => engine::serve(),
         "_container" if rest.len()>=2 && ["start","stop","restart","pause","unpause","kill"].contains(&rest[0].as_str()) => manage(rest[0].as_str(),&rest[1..]),
         "run" => run(rest),

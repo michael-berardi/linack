@@ -58,7 +58,7 @@ fn add_list(args:&mut Vec<String>,flag:&str,values:&Value) {
 fn run_args(name:&str,c:&Value)->Result<Vec<String>,String> {
     let h=&c["HostConfig"]; let image=text(&c["Image"]);
     if !util::plain_name(name) || image.is_empty() || image.starts_with("-") || c.to_string().contains("\\u0000") {return Err("invalid name, image or NUL in configuration".to_string());}
-    if yes(&h["Privileged"]) || !h["Devices"].as_array().map(|a|a.is_empty()).unwrap_or(true) || !h["CapDrop"].as_array().map(|a|a.is_empty()).unwrap_or(true) {return Err("unsupported isolation options".to_string());}
+    if !h["CapAdd"].as_array().map(|a|a.is_empty()).unwrap_or(true) || !h["SecurityOpt"].as_array().map(|a|a.is_empty()).unwrap_or(true) || !h["Ulimits"].as_array().map(|a|a.is_empty()).unwrap_or(true) || yes(&h["Privileged"]) || !h["Devices"].as_array().map(|a|a.is_empty()).unwrap_or(true) || !h["CapDrop"].as_array().map(|a|a.is_empty()).unwrap_or(true) {return Err("unsupported isolation options".to_string());}
     let mut args=crate::row(&["run","-d","--name",name,"--pull","never"]);
     for (key,flag) in [("WorkingDir","-w"),("User","-u"),("Hostname","--hostname")] {
         if !text(&c[key]).is_empty() {append(&mut args,flag,text(&c[key]));}
@@ -73,6 +73,10 @@ fn run_args(name:&str,c:&Value)->Result<Vec<String>,String> {
     if yes(&c["Tty"]) {args.push("-t".to_string());}
     if yes(&h["ReadonlyRootfs"]) {args.push("--read-only".to_string());}
     if yes(&h["Init"]) {args.push("--init".to_string());}
+    if let Some(list)=h["Binds"].as_array() {for b in list {
+        let source=text(b).split(':').next().unwrap_or("");
+        if source.ends_with(".sock") {return Err("socket mounts are not supported".to_string());}
+    }}
     for (key,flag) in [("Binds","-v"),("ExtraHosts","--add-host"),("Dns","--dns")] {add_list(&mut args,flag,&h[key]);}
     if let Some(items)=h["Mounts"].as_array() {for m in items {
         append(&mut args,"--mount",format!("type={},source={},target={}{}",text(&m["Type"]),text(&m["Source"]),text(&m["Target"]),if yes(&m["ReadOnly"]) {",ro"} else {""}).as_str());
@@ -81,6 +85,12 @@ fn run_args(name:&str,c:&Value)->Result<Vec<String>,String> {
     if let Some(map)=c["Labels"].as_object() {for (k,v) in map {append(&mut args,"--label",format!("{}={}",k,text(v)).as_str());}}
     let mode=text(&h["NetworkMode"]);
     if !mode.is_empty() {append(&mut args,"--network",mode);}
+    if let Some(nets)=c["NetworkingConfig"]["EndpointsConfig"].as_object() {
+        for (key,net) in nets {
+            if key!=mode && !["default","bridge","none"].contains(&key.as_str()) {append(&mut args,"--network",key.as_str());}
+            add_list(&mut args,"--network-alias",&net["Aliases"]);
+        }
+    }
     let limit=h["Memory"].as_i64().unwrap_or(0);
     if limit>0 {append(&mut args,"--memory",format!("{}m",(limit-1)/1048576+1).as_str());}
     let cpus=h["NanoCpus"].as_i64().unwrap_or(0);
@@ -91,6 +101,9 @@ fn run_args(name:&str,c:&Value)->Result<Vec<String>,String> {
     let max=h["RestartPolicy"]["MaximumRetryCount"].as_i64().unwrap_or(0);
     if max>0 {append(&mut args,"--restart",format!("{}:{}",policy,max).as_str());}
     else if !policy.is_empty() {append(&mut args,"--restart",policy);}
+    if yes(&h["PublishAllPorts"]) {
+        if let Some(ports)=c["ExposedPorts"].as_object() {for (p,_) in ports {if h["PortBindings"][p.as_str()].is_null() {append(&mut args,"-p",p.as_str());}}}
+    }
     if let Some(map)=h["PortBindings"].as_object() {for (key,list) in map {if let Some(bindings)=list.as_array() {for b in bindings {
         let ip=text(&b["HostIp"]); let port=text(&b["HostPort"]);
         let spec=if port=="" || port=="0" {key.clone()} else {format!("{}:{}:{}",if ip.is_empty(){"127.0.0.1"}else{ip},port,key)};
@@ -250,6 +263,168 @@ fn timestamp(seconds:i64)->String {
     match out {Ok(v)=>String::from_utf8_lossy(&v.stdout).to_string().trim().to_string(),Err(_)=>String::new()}
 }
 
+fn filter_values(v:&Value)->Vec<String> {
+    let mut values=Vec::new();
+    if let Some(map)=v.as_object() {for (key,on) in map {if yes(on){values.push(key.clone());}}}
+    if let Some(list)=v.as_array() {for item in list {values.push(text(item).to_string());}}
+    values
+}
+fn matches_labels(filters:&Value,labels:&Value)->bool {
+    for k in filter_values(&filters["label"]) {
+        if let Some((key,value))=k.split_once('=') {if labels[key].as_str()!=Some(value){return false;}}
+        else if labels[k.as_str()].is_null() {return false;}
+    }
+    true
+}
+fn selected(filters:&Value,key:&str,value:&str)->bool {
+    let list=filter_values(&filters[key]);list.is_empty() || list.iter().any(|x|x==value)
+}
+fn filters_of(opts:&Value)->Result<Value,String> {
+    if text(&opts["filters"]).is_empty() {return Ok(json!({}));}
+    let v:Value=serde_json::from_str(text(&opts["filters"])).map_err(|_|"invalid filters".to_string())?;
+    if !v.is_object() {return Err("invalid filters".to_string());} Ok(v)
+}
+pub fn resource_labels(kind:&str,name:&str)->String {format!("{}/engine-labels/{}-{}.json",util::data_dir(),kind,name)}
+fn resource_info(kind:&str,name:&str)->Result<Value,String> {
+    let path=crate::resource(kind,name,false)?;
+    let raw=std::fs::read_to_string(resource_labels(kind,name)).unwrap_or("{}".to_string());
+    let labels:Value=serde_json::from_str(raw.as_str()).map_err(|_|"invalid resource labels".to_string())?;
+    if kind=="volume" {return Ok(json!({"Name":name,"Driver":"local","Labels":labels,"Mountpoint":path,"Scope":"local"}));}
+    let mut members=json!({});
+    for c in crate::uses(kind,name)? {let ip=text(&c["IPv4Address"]);if !ip.is_empty() {members[text(&c["Name"])]=json!({"Name":c["Name"],"IPv4Address":format!("{}/32",ip)});}}
+    Ok(json!({"Name":name,"Id":std::crypto::sha256::str(path.as_str()),"Driver":"bridge","Labels":labels,"Scope":"local","Containers":members}))
+}
+fn resources(fd:i64,method:&str,path:&str,body:&Value,opts:&Value)->Result<(),String> {
+    let (base,item)=path.split_once('/').unwrap_or((path,""));
+    let kind=if base=="volumes" {"volume"} else {"network"};
+    let network=kind=="network";
+    let names=util::files_in(crate::resource_dir(kind).as_str());
+    if method=="POST" && item=="create" {
+        let mut name=text(&body["Name"]).to_string();
+        if name.is_empty() && !network {name=util::random_id();}
+        let driver=text(&body["Driver"]);
+        if !driver.is_empty() && driver!=if network {"bridge"} else {"local"} {return Err("unsupported driver".to_string());}
+        if yes(&body["Internal"]) || yes(&body["EnableIPv6"]) || body["IPAM"]["Config"].as_array().map(|a|!a.is_empty()).unwrap_or(false) || body["DriverOpts"].as_object().map(|a|!a.is_empty()).unwrap_or(false) {return Err("custom IPAM, internal networks and driver options unsupported".to_string());}
+        if network && names.contains(&name) {reject(fd,409,"network already exists");return Ok(());}
+        crate::resource(kind,name.as_str(),true)?;
+        if !names.contains(&name) {
+            util::make_dir(format!("{}/engine-labels",util::data_dir()).as_str())?;
+            util::write_file(resource_labels(kind,name.as_str()).as_str(),body["Labels"].to_string().as_str())?;
+        }
+        let obj=resource_info(kind,name.as_str())?;reply(fd,201,obj);return Ok(());
+    }
+    let filters=filters_of(opts)?;
+    let prune=method=="POST" && item=="prune";
+    if prune && filters.as_object().unwrap().iter().any(|(key,_)|key!="label" && key!="all") {return Err("unsupported prune filters".to_string());}
+    let mut found=Vec::new();let mut deleted=Vec::new();
+    for n in names {
+        if !util::plain_name(n.as_str()) {continue;}
+        let obj=resource_info(kind,n.as_str())?;
+        if !matches_labels(&filters,&obj["Labels"]) || !selected(&filters,"name",n.as_str()) || !selected(&filters,"driver",text(&obj["Driver"])) {continue;}
+        if item.is_empty() && method=="GET" {found.push(obj);continue;}
+        if prune {
+            // Named volumes require the client's explicit all=true opt-in.
+            if !network && !filter_values(&filters["all"]).iter().any(|s|s=="true" || s=="1") {continue;}
+            if !crate::uses(kind,n.as_str())?.is_empty() {continue;}
+        } else if item!=n.as_str() && (!network || item!=text(&obj["Id"])) {continue;}
+        if method=="GET" {reply(fd,200,obj);return Ok(());}
+        if method=="DELETE" || prune {
+            cli(&crate::row(&[kind,"rm",n.as_str()]))?;
+            if prune {deleted.push(n);} else {reply(fd,204,Value::Null);return Ok(());}
+        }
+    }
+    if prune {reply(fd,200,if network {json!({"NetworksDeleted":deleted})} else {json!({"VolumesDeleted":deleted})});}
+    else if item.is_empty() && method=="GET" {reply(fd,200,if network {Value::Array(found)} else {json!({"Volumes":found})});}
+    else if method=="POST" {reject(fd,501,"unsupported resource operation");}
+    else {reject(fd,404,"no such resource");}
+    Ok(())
+}
+
+fn prune(fd:i64,path:&str,opts:&Value,s:&vm::Session)->Result<(),String> {
+    let filters=filters_of(opts)?;
+    if filters.as_object().unwrap().iter().any(|(k,_)| k!="label" && !(path=="images/prune" && k=="dangling")) {return Err("unsupported prune filters".to_string());}
+    if path=="containers/prune" {
+        let mut names=Vec::new();
+        for c in crate::containers(s)? {
+            if c[1].starts_with("exited") && matches_labels(&filters,&crate::metadata(s,c[0].as_str())?["Config"]["Labels"]) {
+                cli(&crate::row(&["rm",c[0].as_str()]))?;names.push(c[0].clone());
+            }
+        }
+        reply(fd,200,json!({"ContainersDeleted":names}));
+    } else if path=="images/prune" {
+        let mut removed=Vec::new();
+        if filter_values(&filters["dangling"]).iter().any(|x|x=="false" || x=="0") {
+            if !filters["label"].is_null() {return Err("image prune labels unsupported across platforms".to_string());}
+            for image in oci::all() {
+                if oci::remove(image.name.as_str()).is_ok() {removed.push(json!({"Untagged":oci::short(image.name.as_str())}));}
+            }
+        }
+        reply(fd,200,json!({"ImagesDeleted":removed,"SpaceReclaimed":oci::collect(false)}));
+    } else {
+        if !filters["label"].is_null() {return Err("build cache filters unsupported".to_string());}
+        reply(fd,200,json!({"SpaceReclaimed":oci::collect(true)}));
+    }
+    Ok(())
+}
+
+fn stats(fd:i64,s:&vm::Session,name:&str,opts:&Value)->Result<(),String> {
+    let state=vm::state("default").ok_or("VM stopped".to_string())?;
+    let mut prev=json!({});let mut sent=false;
+    let since=std::time::Instant::now();
+    loop {
+        let mut r=client::Request::new("stats");r.add("name",name);
+        if !crate::containers(s)?.iter().any(|c|c[0]==name && c[1]=="running") {
+            if !sent {reject(fd,404,"container not running");}break;
+        }
+        let data=String::from_utf8_lossy(&crate::simple(s,&r,true)?.output).to_string();
+        let v:Vec<i64>=data.split_whitespace().map(|n|n.parse::<i64>().unwrap_or(0)).collect();
+        if v.len()!=3 {return Err("missing guest stats".to_string());}
+        let cpu=json!({"cpu_usage":{"total_usage":v[0]*1000},"online_cpus":state.shape.cpus,"system_cpu_usage":since.elapsed().as_nanos() as i64*state.shape.cpus});
+        if !prev["cpu_usage"].is_null() || matches!(text(&opts["one-shot"]),"1"|"true") {
+            let obj=json!({"name":name,"id":name,"read":timestamp(util::now() as i64),"cpu_stats":cpu,"precpu_stats":prev,"memory_stats":{"usage":v[1],"limit":state.shape.memory*1048576},"pids_stats":{"current":v[2]}});
+            if !sent {write(fd,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n");sent=true;}
+            if !write(fd,format!("{}\n",obj).as_str()) || matches!(text(&opts["stream"]),"false"|"0") {break;}
+        }
+        prev=cpu;std::time::sleep_ms(if sent {1000} else {200});
+    }
+    Ok(())
+}
+
+// Bounded, adapter-local event history. Publish after successful mutations.
+fn event(store:&Store,name:&str,action:&str,config:&Value) {
+    let mut db=store.lock().unwrap();
+    let mut attrs=if config["Labels"].is_object(){config["Labels"].clone()}else{json!({})};
+    attrs["name"]=json!(name);attrs["image"]=json!(text(&config["Image"]));
+    let mut history=db.remove(".events").unwrap_or(json!({"seq":0,"items":[]}));
+    let seq=history["seq"].as_u64().unwrap_or(0)+1;
+    history["seq"]=json!(seq);
+    let items=history["items"].as_array_mut().unwrap();
+    if items.len()>=256 {items.remove(0);}
+    items.push(json!({"seq":seq,"time":util::now(),"timeNano":util::now()*1000000000,"Type":"container","Action":action,"status":action,"id":name,"scope":"local","Actor":{"ID":name,"Attributes":attrs}}));
+    db.insert(".events".to_string(),history);
+}
+fn events(fd:i64,store:&Store,opts:&Value)->Result<(),String> {
+    let filters=filters_of(opts)?;
+    let since=text(&opts["since"]).split('.').next().unwrap_or("").parse::<u64>().unwrap_or(0);
+    let until=text(&opts["until"]).split('.').next().unwrap_or("").parse::<u64>().unwrap_or(0);
+    let mut cursor=if since>0 {0} else {store.lock().unwrap().get(".events").and_then(|v|v["seq"].as_u64()).unwrap_or(0)};
+    write(fd,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n");
+    loop {
+        let history={let db=store.lock().unwrap();db.get(".events").filter(|v|v["seq"].as_u64().unwrap_or(0)>cursor).cloned()};
+        if let Some(h)=history {
+            if let Some(items)=h["items"].as_array() {for item in items {
+                let seq=item["seq"].as_u64().unwrap_or(0); if seq<=cursor {continue;}
+                cursor=seq;
+                let time=item["time"].as_u64().unwrap_or(0);
+                if time<since || (until>0 && time>until) || !matches_labels(&filters,&item["Actor"]["Attributes"]) || !selected(&filters,"type","container") || !selected(&filters,"container",text(&item["id"])) || !selected(&filters,"event",text(&item["Action"])) {continue;}
+                if !write(fd,format!("{}\n",item).as_str()) {return Ok(());}
+            }}
+        }
+        if (until>0 && util::now()>=until) || util::poll_event(-1,fd,100)!=0 {break;}
+    }
+    Ok(())
+}
+
 fn route(fd:i64,store:Store)->Result<(),String> {
     let first=line(fd)?; let mut parts=first.split_whitespace();
     let method=parts.next().unwrap_or(""); let raw=parts.next().unwrap_or("");
@@ -293,7 +468,30 @@ fn route(fd:i64,store:Store)->Result<(),String> {
         let shape=vm::default_shape(); let p=vm::state("default").map(|p|p.shape).unwrap_or(shape);
         reply(fd,200,json!({"Name":"linack","OSType":"linux","OperatingSystem":"Linux","Architecture":"aarch64","NCPU":p.cpus,"MemTotal":p.memory*1048576,"Driver":"overlay2","ServerVersion":crate::update::VERSION,"Containers":crate::containers(&session)?.len(),"Images":oci::all().len(),"DockerRootDir":"/run","Warnings":[]}));return Ok(());
     }
-    if get && path=="images/json" {let list:Vec<Value>=oci::all().iter().map(|i|oci::inspect_json(i)).collect(); reply(fd,200,Value::Array(list));return Ok(());}
+    if get && path=="events" {return events(fd,&store,&opts);}
+    if matches!(path.split('/').next().unwrap_or(""),"networks"|"volumes") {return resources(fd,method,path,&body,&opts);}
+    if post && matches!(path,"containers/prune"|"images/prune"|"build/prune") {return prune(fd,path,&opts,&session);}
+    if let Some(rest)=path.strip_prefix("images/") {
+        if method=="DELETE" {
+            let image=decode(rest)?;oci::remove(image.as_str())?;oci::collect(false);
+            reply(fd,200,json!([{"Untagged":image}]));return Ok(());
+        }
+        if post && rest.ends_with("/tag") {
+            let src=decode(&rest[..rest.len()-4])?;let repo=text(&opts["repo"]);let tag=text(&opts["tag"]);
+            let target=if tag.is_empty(){repo.to_string()}else{format!("{}:{}",repo,tag)};
+            oci::tag(src.as_str(),target.as_str(),"")?;reply(fd,201,json!({}));return Ok(());
+        }
+    }
+    if get && path=="images/json" {
+        let filters=filters_of(&opts)?;let refs=filter_values(&filters["reference"]);let mut list=Vec::new();
+        for image in oci::all() {
+            let name=oci::short(image.name.as_str());
+            if !refs.is_empty() && !refs.iter().any(|p|crate::builder::matches(p.as_str(),name.as_str()) || name.starts_with(format!("{}:",p).as_str())) {continue;}
+            let obj=oci::inspect_json(&image);
+            if matches_labels(&filters,&obj["Config"]["Labels"]) {list.push(obj);}
+        }
+        reply(fd,200,Value::Array(list));return Ok(());
+    }
     if get && path.starts_with("images/") && path.ends_with("/json") && path.len()>12 {
         let name=decode(&path[7..path.len()-5])?;
         if let Some(image)=oci::find_any(name.as_str(),"")? {
@@ -316,18 +514,26 @@ fn route(fd:i64,store:Store)->Result<(),String> {
         if db.contains_key(&name) || crate::containers(&session)?.iter().any(|c|c[0]==name) {reject(fd,409,"name in use");return Ok(());}
         if db.len()>=512 {return Err("too many staged requests".to_string());}
         db.insert(name.clone(),json!({"args":args,"config":body,"state":"created","created":util::now()}));
+        drop(db);event(&store,name.as_str(),"create",&body);
         reply(fd,201,json!({"Id":name,"Warnings":[]}));return Ok(());
     }
     if get && path=="containers/json" {
         let mut list=Vec::new(); let all=["1","true"].contains(&text(&opts["all"]));
-        let filters:Value=serde_json::from_str(text(&opts["filters"])).unwrap_or(json!({}));
+        let filters=filters_of(&opts)?;
+        if all && selected(&filters,"status","created") {
+            let db=store.lock().unwrap();
+            for (name,v) in db.iter() {
+                let cfg=&v["config"];
+                if cfg.is_object() && matches_labels(&filters,&cfg["Labels"]) && selected(&filters,"name",name.as_str()) {
+                    list.push(json!({"Id":name,"Names":[format!("/{}",name)],"Image":cfg["Image"],"Created":v["created"],"State":"created","Status":"Created","Labels":cfg["Labels"]}));
+                }
+            }
+        }
         for row in crate::containers(&session)? {
             if !all && row[1]!="running" {continue;}
             let name=row[0].as_str(); let Ok(v)=crate::metadata(&session,name) else {continue;};
             let labels=&v["Config"]["Labels"];
-            if let Some(keys)=filters["label"].as_array() {if !keys.iter().all(|k| {
-                if let Some((a,b))=text(k).split_once('=') {labels[a].as_str()==Some(b)} else {!labels[text(k)].is_null()}
-            }) {continue;}}
+            if !matches_labels(&filters,labels) || !selected(&filters,"status",if row[1]=="running" {"running"} else {"exited"}) {continue;}
             if let Some(names)=filters["name"].as_array() {if !names.iter().any(|k|name.contains(text(k))) {continue;}}
             let mut ports=Vec::new();
             if let Some(map)=v["NetworkSettings"]["Ports"].as_object() {
@@ -336,15 +542,16 @@ fn route(fd:i64,store:Store)->Result<(),String> {
                 }}}}
             }
             let running=row[1]=="running";
-            list.push(json!({"Id":name,"Names":[format!("/{}",name)],"Image":row[3],"ImageID":v["Image"],"Command":row[4],"Created":util::now().saturating_sub(row[2].parse::<u64>().unwrap_or(0)),"State":if running{"running"}else{"exited"},"Status":if running{"Up"}else{"Exited"},"Labels":labels,"Ports":ports,"Mounts":v["Mounts"]}));
+            list.push(json!({"Id":name,"Names":[format!("/{}",name)],"Image":row[3],"ImageID":v["Image"],"Command":row[4],"Created":v["Created"],"State":if running{"running"}else{"exited"},"Status":if running{"Up"}else{"Exited"},"Labels":labels,"Ports":ports,"Mounts":v["Mounts"]}));
         }
         reply(fd,200,Value::Array(list));return Ok(());
     }
     let list:Vec<String>=path.split('/').map(|s|s.to_string()).collect();
-    if list.len()<2 || !["containers","exec"].contains(&list[0].as_str()) {reject(fd,501,"unsupported Engine API route");return Ok(());}
+    if list.len()<2 || list.len()>3 || !["containers","exec"].contains(&list[0].as_str()) {reject(fd,501,"unsupported Engine API route");return Ok(());}
     let name=list[1].as_str(); if !util::plain_name(name) {return Err("invalid identifier".to_string());}
     let action=if list.len()==3 {list[2].as_str()} else {""};
     let staged=store.lock().unwrap().get(name).cloned().unwrap_or(Value::Null);
+    if list[0]=="containers" && action=="stats" && get {return stats(fd,&session,name,&opts);}
     if action=="resize" && post {
         let mut r=client::Request::new("resize");r.add(if list[0]=="exec" {"execid"} else {"name"},name);
         for (k,field) in [("h","rows"),("w","cols")] {
@@ -371,11 +578,15 @@ fn route(fd:i64,store:Store)->Result<(),String> {
     } else if action=="start" && post && !staged["args"].is_null() {
         let args:Vec<String>=serde_json::from_value(staged["args"].clone()).map_err(|e|e.to_string())?;
         cli(&args)?;store.lock().unwrap().remove(name);
-        if yes(&staged["config"]["HostConfig"]["AutoRemove"]) {
+        event(&store,name,"start",&staged["config"]);
+        {
+            let db=store.clone();let cfg=staged["config"].clone();
             let n=name.to_string();
             let _clean=std::thread::spawn(move || {
                 let mut r=client::Request::new("wait");r.add("name",n.as_str());
                 if crate::simple(&session,&r,true).is_ok() {
+                    event(&db,n.as_str(),"die",&cfg);
+                    if !yes(&cfg["HostConfig"]["AutoRemove"]) {return;}
                     // Allow the simultaneous attach and wait streams to open.
                     std::time::sleep_ms(300); let _=cli(&crate::row(&["rm",n.as_str()]));
                 }
@@ -411,22 +622,29 @@ fn route(fd:i64,store:Store)->Result<(),String> {
         db.insert(id.clone(),json!({"ID":id,"ContainerID":name,"exec":body,"Running":true}));
         reply(fd,201,json!({"Id":id}));return Ok(());
     } else if action=="logs" && get {
-        let mut r=client::Request::new("logs");r.add("name",name); if matches!(text(&opts["follow"]),"true"|"1") {r.add("follow","1");}
+        let mut r=client::Request::new("logs");r.add("name",name);
+        r.flag("timestamps",matches!(text(&opts["timestamps"]),"true"|"1"));
+        if let Ok(t)=text(&opts["since"]).split('.').next().unwrap_or("").parse::<i64>() {r.add("since",timestamp(t).as_str());}
+        if matches!(text(&opts["follow"]),"true"|"1") {r.add("follow","1");}
         if let Ok(n)=text(&opts["tail"]).parse::<u64>() {r.add("tail",format!("{}",n).as_str());}
         let v=crate::metadata(&session,name)?; let tty=yes(&v["Config"]["Tty"]);
         write(fd,"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/vnd.docker.raw-stream\r\n\r\n");relay(fd,&r,tty,false);return Ok(());
     } else if method=="DELETE" && list.len()==2 {
-        if store.lock().unwrap().remove(name).is_none() {
+        let mut config=staged["config"].clone();
+        if config.is_object() {store.lock().unwrap().remove(name);} else {
+            let Ok(v)=crate::metadata(&session,name) else {reject(fd,404,"no such container");return Ok(());};config=v["Config"].clone();
             let mut args=crate::row(&["rm"]); if matches!(text(&opts["force"]),"true"|"1"){args.push("-f".to_string());}
             args.push(name.to_string());cli(&args)?;
         }
+        event(&store,name,"destroy",&config);
         reply(fd,204,Value::Null);return Ok(());
     } else if post && ["start","stop","restart","kill","pause","unpause"].contains(&action) {
         if !crate::containers(&session)?.iter().any(|c|c[0]==name) {reject(fd,404,"no such container");return Ok(());}
         let mut args=crate::row(&["_container",action,name]);
         if !text(&opts["t"]).is_empty(){append(&mut args,"-t",text(&opts["t"]));}
         if !text(&opts["signal"]).is_empty(){append(&mut args,"-s",text(&opts["signal"]));}
-        cli(&args)?;reply(fd,204,Value::Null);return Ok(());
+        let cfg=crate::metadata(&session,name)?;
+        cli(&args)?;event(&store,name,action,&cfg["Config"]);reply(fd,204,Value::Null);return Ok(());
     }
     reject(fd,501,"unsupported Engine API route"); Ok(())
 }
