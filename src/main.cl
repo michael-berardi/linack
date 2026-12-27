@@ -76,7 +76,7 @@ Warm microVMs (also: linack vm start|stop|status|list|delete)
 Maintenance
   init                                 download what microVMs start from
   info, doctor                         show versions and places; check this Mac
-  gc [--all]                           delete unused layers; with --all the build cache, too
+  gc [--all] [--older-than AGE] [--max-size SIZE]  delete unused layers, build cache, or old images
   update [--check | --skip | --auto on|off|status | --rollback]
   --version, --help
 
@@ -617,6 +617,10 @@ fn run(args: &[String]) -> Result<i32, String> {
         return Err(setup_err);
     }
     r.add("meta", meta.to_string().as_str());
+    let lease = oci::Lease::acquire(image.name.as_str(), &image.layers);
+    if detach {
+        oci::record_container_use(session.profile.as_str(), name.as_str(), &image);
+    }
     r.send(fd);
     let ended = attend(fd, &if detach {
         Streams {
@@ -627,9 +631,22 @@ fn run(args: &[String]) -> Result<i32, String> {
     });
     util::close_fd(fd);
     session.end();
-    let code = ended?.code;
-    if detach && code == 0 {
-        println!("{}", name);
+    lease.release();
+    let code = match ended {
+        Ok(e) => e.code,
+        Err(e) => {
+            if detach {
+                oci::clear_container_use(session.profile.as_str(), name.as_str());
+            }
+            return Err(e);
+        }
+    };
+    if detach {
+        if code == 0 {
+            println!("{}", name);
+        } else {
+            oci::clear_container_use(session.profile.as_str(), name.as_str());
+        }
     }
     Ok(code)
 }
@@ -666,6 +683,7 @@ fn exec(args: &[String]) -> Result<i32, String> {
     if let Some(u) = a.get("--user", "-u") {
         r.add("user", u.as_str());
     }
+    let _ = oci::touch_container_image(s.profile.as_str(), a.rest[0].as_str());
     let fd = s.open()?;
     r.send(fd);
     let e = attend(fd, &streams);
@@ -810,6 +828,7 @@ fn rm(args: &[String]) -> Result<i32, String> {
         r.add("name", n.as_str());
         r.flag("keep", a.has("--force", "-f"));
         simple(&s, &r, false)?;
+        oci::clear_container_use(s.profile.as_str(), n.as_str());
         println!("{}", n);
     }
     // A microVM that only started for a detached container ends with the last one.
@@ -820,6 +839,7 @@ fn rm(args: &[String]) -> Result<i32, String> {
             vm::stop_warm(s.profile.as_str())?;
         }
     }
+    oci::collect(false);
     Ok(0)
 }
 
@@ -880,7 +900,7 @@ fn copy(args: &[String]) -> Result<i32, String> {
         r
     };
     // The copy goes through a private folder, so that it can get its new name there and nothing half done is left.
-    let work = format!("{}/run/cp-{}", util::cache_dir(), util::random_id());
+    let work = format!("{}/run/cp-{}-{}", util::cache_dir(), std::process::id(), util::random_id());
     util::make_dir(format!("{}/x", work).as_str())?;
     let result = if to_box.is_empty() {
         copy_out(&s, &ask("tarout", from_box.as_str(), from.as_str()), from.as_str(), to.as_str(), work.as_str())
@@ -1115,6 +1135,7 @@ fn stop(args: &[String]) -> Result<i32, String> {
     };
     for n in names {
         let was = vm::stop_warm(n.as_str())?;
+        oci::clear_profile_uses(n.as_str());
         if was || !a.has("--all", "-a") {
             println!("{} {}", n, if was {
                 "stopped"
@@ -1136,6 +1157,7 @@ fn delete(args: &[String]) -> Result<i32, String> {
     if let Err(e) = std::fs::remove_dir_all(std::path::Path::new(vm::profile_dir(n.as_str()).as_str())) {
         return Err(format!("cannot delete the profile: {}", e));
     }
+    oci::collect(false);
     println!("{} deleted", n);
     Ok(0)
 }
@@ -1555,9 +1577,7 @@ fn command(name: &str, rest: &[String]) -> Result<i32, String> {
                 oci::remove(n.as_str())?;
                 println!("removed {}", n);
             }
-            if !vm::profiles().iter().any(|p| vm::running(p.as_str()).is_some()) {
-                oci::collect(false);
-            }
+            oci::collect(false);
             Ok(0)
         }
         "ps" => ps(rest),
@@ -1595,11 +1615,24 @@ fn command(name: &str, rest: &[String]) -> Result<i32, String> {
         "info" => info(),
         "doctor" => doctor(),
         "gc" => {
-            let a = Args::parse(rest, &["--all", "-a"], &[], true)?;
-            if vm::profiles().iter().any(|p| vm::running(p.as_str()).is_some()) {
-                return Err("stop the warm microVMs first, they may be using these files: linack stop --all".to_string());
+            let a = Args::parse(rest, &["--all", "-a"], &["--older-than", "--max-size"], true)?;
+            if !a.rest.is_empty() {
+                return Err(format!("gc takes no positional arguments: {}", a.rest[0]));
             }
-            println!("freed {}", util::human(oci::collect(a.has("--all", "-a"))));
+            let older_than = match a.get("--older-than", "--older-than") {
+                Some(v) => Some(util::parse_duration(v.as_str())?),
+                None => None,
+            };
+            let max_size = match a.get("--max-size", "--max-size") {
+                Some(v) => Some(util::parse_bytes(v.as_str())?),
+                None => None,
+            };
+            let freed = oci::collect_with(&oci::GcOptions {
+                all: a.has("--all", "-a"),
+                older_than: older_than,
+                max_size: max_size,
+            })?;
+            println!("freed {}", util::human(freed));
             Ok(0)
         }
         _ => Err(format!("unknown command {}; see linack --help", name)),
@@ -1675,4 +1708,14 @@ fn volumes_need_full_guest_paths() {
 fn places_of_cp() {
     assert_eq!(split_place("web:/a").0, "web".to_string());
     assert_eq!(split_place("./a").0, String::new());
+}
+
+#[test]
+fn gc_options_parse_older_than_and_max_size() {
+    let a = Args::parse(&["--all".to_string(), "--older-than".to_string(), "7d".to_string(), "--max-size=4G".to_string()], &["--all", "-a"], &["--older-than", "--max-size"], true).unwrap();
+    assert!(a.has("--all", "-a"));
+    assert_eq!(a.get("--older-than", "--older-than"), Some("7d".to_string()));
+    assert_eq!(a.get("--max-size", "--max-size"), Some("4G".to_string()));
+    assert_eq!(util::parse_duration("7d").unwrap(), 604800);
+    assert_eq!(util::parse_bytes("4G").unwrap(), 4294967296);
 }

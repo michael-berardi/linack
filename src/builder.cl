@@ -421,10 +421,23 @@ fn healthcheck(step: &Step) -> Result<Option<oci::Healthcheck>, String> {
 }
 
 struct Build {
-    shares: Vec<vm::Volume>, secrets: HashMap<String, String>, temp: Vec<String>, o: Options, session: Option<Session>, rules: Vec<String>, done: Vec<(String, Image)>, step: i64, steps: i64
+    shares: Vec<vm::Volume>, secrets: HashMap<String, String>, temp: Vec<String>, o: Options, session: Option<Session>, rules: Vec<String>, done: Vec<(String, Image)>, step: i64, steps: i64, lease: oci::Lease, leased: Vec<String>
 }
 
 impl Build {
+    fn keep_layers(&mut self, layers: &Vec<String>) {
+        let mut added = false;
+        for l in layers {
+            if !l.is_empty() && !self.leased.contains(l) {
+                self.leased.push(l.clone());
+                added = true;
+            }
+        }
+        if added {
+            self.lease.update("", &self.leased);
+        }
+    }
+
     fn vm(&mut self) -> Result<Session, String> {
         if self.session.is_none() {
             self.session = Some(vm::cold(&self.o.shape, &self.shares)?);
@@ -583,10 +596,13 @@ impl Build {
         if self.o.no_cache {
             return None;
         }
-        let id = std::fs::read_to_string(format!("{}/{}", util::build_dir(), key)).ok()?;
+        let path = format!("{}/{}", util::build_dir(), key);
+        let id = std::fs::read_to_string(path.as_str()).ok()?;
         if id == "empty-v1" {
+            let _ = util::touch(path.as_str());
             Some(String::new())
         } else if !id.is_empty() && util::exists(util::layer_path(id.as_str()).as_str()) {
+            let _ = util::touch(path.as_str());
             Some(id)
         } else {
             None
@@ -722,6 +738,7 @@ impl Build {
                 }
             };
         }
+        self.keep_layers(&image.layers);
         let mut chain = format!("{} {}", image.layers.join(" "), image.platform);
         let mut args: HashMap<String, String> = HashMap::new();
         let mut shell = vec!["/bin/sh".to_string(), "-c".to_string()];
@@ -976,6 +993,7 @@ impl Build {
                                 }
                             }
                         };
+                        self.keep_layers(&source.layers);
                         for l in &source.layers {
                             r.add("from", l.as_str());
                         }
@@ -1030,6 +1048,7 @@ impl Build {
             }
         };
         if !id.is_empty() {
+            self.keep_layers(&vec![id.clone()]);
             image.layers.push(id);
         }
         Ok(hash)
@@ -1161,7 +1180,7 @@ pub fn build(o: &Options) -> Result<Image, String> {
     }
     let mut b = Build {
         shares: shares, secrets: secrets, temp: Vec::new(),
-        o: o.clone(), session: None, rules: ignore_rules(context.as_str(), o.file.as_str()), done: Vec::new(), step: 0, steps: 0
+        o: o.clone(), session: None, rules: ignore_rules(context.as_str(), o.file.as_str()), done: Vec::new(), step: 0, steps: 0, lease: oci::Lease::acquire("", &Vec::new()), leased: Vec::new()
     };
     b.o.context = context;
     let given = b.given();
@@ -1279,7 +1298,14 @@ pub fn build(o: &Options) -> Result<Image, String> {
         s.end();
     }
     for tmp in &b.temp { let _ = std::fs::remove_file(tmp.as_str()); }
-    let mut image = result?;
+    let mut image = match result {
+        Ok(im) => im,
+        Err(e) => {
+            b.lease.release();
+            oci::collect(false);
+            return Err(e);
+        }
+    };
     if image.layers.is_empty() {
         image.layers.push(empty_layer()?);
     }
@@ -1291,6 +1317,9 @@ pub fn build(o: &Options) -> Result<Image, String> {
         oci::save(&image)?;
     }
     image.name = tag_names[0].clone();
+    b.lease.release();
+    oci::collect(false);
+    oci::maybe_auto_prune(Some(image.name.as_str()));
     Ok(image)
 }
 

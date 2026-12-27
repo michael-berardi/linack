@@ -54,6 +54,8 @@ extern "C" {
     #[axiom]
     fn lk_redirect_stderr(path: String) -> i64;
     #[axiom]
+    fn lk_touch(path: String, mtime_secs: i64) -> i64;
+    #[axiom]
     fn lk_tty_raw(on: i64) -> i64;
     #[axiom]
     fn lk_tty_size() -> i64;
@@ -145,6 +147,24 @@ pub fn signal(pid: i64, sig: i64) -> bool {
     unsafe {
         lk_kill(pid, sig) == 0
     }
+}
+
+pub fn touch(path: &str) -> bool {
+    unsafe {
+        lk_touch(path.to_string(), -1) == 0
+    }
+}
+
+pub fn set_mtime(path: &str, secs: u64) -> bool {
+    unsafe {
+        lk_touch(path.to_string(), secs as i64) == 0
+    }
+}
+
+pub fn mtime(path: &str) -> Option<u64> {
+    let m = std::fs::metadata(path).ok()?;
+    let t = m.modified().ok()?;
+    t.duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_secs())
 }
 
 pub fn tty_raw(on: bool) -> bool {
@@ -429,8 +449,9 @@ pub fn is_dir(path: &str) -> bool {
     std::path::Path::new(path).is_dir()
 }
 
-/// Makes a folder that only its owner can enter.
-pub fn make_dir(path: &str) -> Result<(), String> {
+pub const CACHEDIR_TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by Linack.\n";
+
+fn make_dir_only(path: &str) -> Result<(), String> {
     if is_dir(path) {
         return Ok(());
     }
@@ -441,6 +462,38 @@ pub fn make_dir(path: &str) -> Result<(), String> {
         Ok(_) => Ok(()),
         Err(e) => Err(format!("cannot protect {}: {}", path, e)),
     }
+}
+
+/// Ensures a cache root exists with owner-only permissions and a standard CACHEDIR.TAG.
+pub fn ensure_cache_dir_at(dir: &str) -> Result<(), String> {
+    let root = dir.trim_end_matches('/');
+    make_dir_only(root)?;
+    let tag = format!("{}/CACHEDIR.TAG", root);
+    if !exists(tag.as_str()) {
+        write_file(tag.as_str(), CACHEDIR_TAG)?;
+    }
+    Ok(())
+}
+
+pub fn ensure_cache_dir() -> Result<String, String> {
+    let dir = cache_dir();
+    ensure_cache_dir_at(dir.as_str())?;
+    Ok(dir)
+}
+
+fn under_cache_dir(path: &str) -> bool {
+    let root = cache_dir();
+    let p = path.trim_end_matches('/');
+    let r = root.trim_end_matches('/');
+    !r.is_empty() && (p == r || p.starts_with(format!("{}/", r).as_str()))
+}
+
+/// Makes a folder that only its owner can enter.
+pub fn make_dir(path: &str) -> Result<(), String> {
+    if under_cache_dir(path) {
+        ensure_cache_dir()?;
+    }
+    make_dir_only(path)
 }
 
 pub fn now() -> u64 {
@@ -551,6 +604,66 @@ pub fn mebibytes(text: &str) -> Option<i64> {
     }
 }
 
+/// Parses a duration such as `7d`, `24h`, `30m`, or `60s` into seconds.
+pub fn parse_duration(text: &str) -> Result<u64, String> {
+    let t = text.trim().to_lowercase();
+    let digits: String = t.chars().take_while(|c| c.is_ascii_digit()).collect::<String>();
+    if digits.is_empty() {
+        return Err(format!("invalid duration '{}'; use e.g. 7d or 24h", text));
+    }
+    let n = digits.parse::<u64>().map_err(|_| format!("invalid duration '{}'; use e.g. 7d or 24h", text))?;
+    let unit = t[digits.len()..].trim().to_string();
+    let mult: u64 = match unit.as_str() {
+        "s" | "sec" | "secs" | "second" | "seconds" => 1,
+        "m" | "min" | "mins" | "minute" | "minutes" => 60,
+        "h" | "hr" | "hrs" | "hour" | "hours" => 3600,
+        "d" | "day" | "days" => 86400,
+        "w" | "wk" | "wks" | "week" | "weeks" => 604800,
+        _ => return Err(format!("invalid duration '{}'; use e.g. 7d or 24h", text)),
+    };
+    n.checked_mul(mult).ok_or(format!("duration '{}' is too large", text))
+}
+
+/// Parses a byte size such as `4G`, `512M`, `1.5GiB`, or `4294967296` into bytes.
+pub fn parse_bytes(text: &str) -> Result<u64, String> {
+    let t = text.trim().to_lowercase();
+    let mut num_len: usize = 0;
+    let mut saw_dot = false;
+    for c in t.chars() {
+        if c.is_ascii_digit() {
+            num_len += 1;
+        } else if c == '.' && !saw_dot {
+            saw_dot = true;
+            num_len += 1;
+        } else {
+            break;
+        }
+    }
+    let num_str = t[..num_len].to_string();
+    if num_str.is_empty() || num_str == "." {
+        return Err(format!("invalid size '{}'; use e.g. 4G, 512M, or bytes", text));
+    }
+    let unit = t[num_len..].trim().to_string();
+    let mult: u64 = match unit.as_str() {
+        "" | "b" => 1,
+        "k" | "kb" | "kib" => 1024,
+        "m" | "mb" | "mib" => 1048576,
+        "g" | "gb" | "gib" => 1073741824,
+        "t" | "tb" | "tib" => 1099511627776,
+        _ => return Err(format!("invalid size '{}'; use e.g. 4G, 512M, or bytes", text)),
+    };
+    if !saw_dot {
+        let n = num_str.parse::<u64>().map_err(|_| format!("invalid size '{}'; use e.g. 4G, 512M, or bytes", text))?;
+        n.checked_mul(mult).ok_or(format!("size '{}' is too large", text))
+    } else {
+        let f = num_str.parse::<f64>().map_err(|_| format!("invalid size '{}'; use e.g. 4G, 512M, or bytes", text))?;
+        if f < 0.0 || !f.is_finite() {
+            return Err(format!("invalid size '{}'; use e.g. 4G, 512M, or bytes", text));
+        }
+        Ok((f * mult as f64) as u64)
+    }
+}
+
 #[test]
 fn sizes_and_names() {
     assert_eq!(mebibytes("2g"), Some(2048));
@@ -569,4 +682,53 @@ fn the_embedded_agent_is_built_from_this_source() {
     let source = std::crypto::sha256::str(include_str!("../platform/linux/linack_ns.c"));
     assert!(include_str!("../platform/linux/linack_agent.inc").contains(format!("source-sha256: {}", source).as_str()), "run scripts/build_agent.sh");
     assert!(agent().len() > 10000);
+}
+
+#[test]
+fn cachedir_tag_is_written_on_ensure() {
+    let dir = format!("{}/linack-tag-{}", std::env::temp_dir().display(), random_id());
+    ensure_cache_dir_at(dir.as_str()).unwrap();
+    let tag_path = format!("{}/CACHEDIR.TAG", dir);
+    let text = std::fs::read_to_string(tag_path.as_str()).unwrap();
+    assert_eq!(text, CACHEDIR_TAG.to_string());
+    assert_eq!(text[..43].to_string(), "Signature: 8a477f597d28d172789f06886806bc55".to_string());
+    // Calling again is idempotent.
+    ensure_cache_dir_at(dir.as_str()).unwrap();
+    assert_eq!(std::fs::read_to_string(tag_path.as_str()).unwrap(), CACHEDIR_TAG.to_string());
+    let _ = std::fs::remove_dir_all(std::path::Path::new(dir.as_str()));
+}
+
+#[test]
+fn durations_and_byte_sizes() {
+    assert_eq!(parse_duration("7d").unwrap(), 7 * 86400);
+    assert_eq!(parse_duration("24h").unwrap(), 24 * 3600);
+    assert_eq!(parse_duration("30m").unwrap(), 1800);
+    assert_eq!(parse_duration("45s").unwrap(), 45);
+    assert_eq!(parse_duration("2w").unwrap(), 14 * 86400);
+    assert!(parse_duration("7").is_err());
+    assert!(parse_duration("-1d").is_err());
+    assert!(parse_duration("abc").is_err());
+    assert_eq!(parse_bytes("0").unwrap(), 0);
+    assert_eq!(parse_bytes("4G").unwrap(), 4294967296);
+    assert_eq!(parse_bytes("512M").unwrap(), 536870912);
+    assert_eq!(parse_bytes("1.5G").unwrap(), 1610612736);
+    assert_eq!(parse_bytes("4096").unwrap(), 4096);
+    assert_eq!(parse_bytes("4096B").unwrap(), 4096);
+    assert_eq!(parse_bytes("2KiB").unwrap(), 2048);
+    assert!(parse_bytes("-5M").is_err());
+    assert!(parse_bytes("12x").is_err());
+    assert!(parse_bytes("").is_err());
+}
+
+#[test]
+fn touch_and_mtime_work() {
+    let dir = format!("{}/linack-mtime-{}", std::env::temp_dir().display(), random_id());
+    make_dir_only(dir.as_str()).unwrap();
+    let f = format!("{}/x", dir);
+    write_file(f.as_str(), "hi").unwrap();
+    assert!(set_mtime(f.as_str(), 1700000000));
+    assert_eq!(mtime(f.as_str()), Some(1700000000));
+    assert!(touch(f.as_str()));
+    assert!(mtime(f.as_str()).unwrap() > 1700000000);
+    let _ = std::fs::remove_dir_all(std::path::Path::new(dir.as_str()));
 }

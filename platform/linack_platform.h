@@ -187,6 +187,19 @@ int64_t lk_redirect_stderr(ClackString path) {
     close(fd);
     return r < 0 ? -1 : 0;
 }
+int64_t lk_touch(ClackString path, int64_t mtime_secs) {
+    ClackCStr p;
+    if (!clack_cstr_open(&p, path)) return -1;
+    int r;
+    if (mtime_secs < 0) {
+        r = utimes(p.p, NULL);
+    } else {
+        struct timeval tv[2] = {{(time_t)mtime_secs, 0}, {(time_t)mtime_secs, 0}};
+        r = utimes(p.p, tv);
+    }
+    clack_cstr_close(&p);
+    return r == 0 ? 0 : -1;
+}
 
 static struct termios lk_before; static int lk_is_raw;
 static void lk_cooked(void) { if (lk_is_raw) tcsetattr(0, TCSAFLUSH, &lk_before); lk_is_raw = 0; }

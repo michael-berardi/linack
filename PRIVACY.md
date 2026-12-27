@@ -13,7 +13,7 @@ A container sees only the folders that you share with `-v`, `--mount` or Compose
 
 Files on your Mac, in folders that only you can open:
 
-- `~/.cache/linack`: boot files, images and the build cache. `linack gc --all` removes what no image needs.
+- `~/.cache/linack`: boot files, images and the build cache (marked with `CACHEDIR.TAG` and bounded by `LINACK_MAX_CACHE_BYTES`, 4 GiB by default, `0` disables). `linack gc [--all] [--older-than AGE] [--max-size SIZE]` reclaims unused layers, build cache, and old unused images.
 - `~/.local/share/linack`: warm microVMs, networks and named volumes. `linack delete NAME` removes a microVM.
 - `~/.config/linack`: update settings, custom registry CAs and `auth.json` (mode 0600). The latter contains base64, not encrypted credentials. `linack logout SERVER` removes a Linack login, not your Docker login.
 

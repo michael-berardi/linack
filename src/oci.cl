@@ -10,8 +10,13 @@ use serde_json:: {
     json, Value
 };
 use crate::boot;
+use crate::client;
 use crate::layer;
 use crate::util;
+use crate::vm;
+
+pub const DEFAULT_MAX_CACHE_BYTES: u64 = 4294967296;
+const AUTO_PRUNE_INTERVAL_SECS: u64 = 60;
 
 const ACCEPT: &str = "Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json";
 
@@ -146,6 +151,139 @@ fn record_path(full: &str, platform: &str) -> String {
 pub fn save(image: &Image) -> Result<(), String> {
     util::make_dir(util::image_dir().as_str())?;
     util::write_file(record_path(image.name.as_str(), image.platform.as_str()).as_str(), serde_json::to_string_pretty(image).unwrap().as_str())
+}
+
+/// Updates an image manifest's modification time so LRU eviction knows it was recently used.
+pub fn touch(full: &str, platform: &str) {
+    let p = record_path(full, platform);
+    if util::exists(p.as_str()) {
+        let _ = util::touch(p.as_str());
+    }
+}
+
+pub fn touch_by_name(name: &str) {
+    let Ok(r) = Reference::parse(name) else {
+        return;
+    };
+    let full = r.full();
+    for p in ["linux/arm64", "linux/amd64"] {
+        touch(full.as_str(), p);
+    }
+}
+
+/// Configured automatic cache byte cap (`LINACK_MAX_CACHE_BYTES`, default 4 GiB, 0 disables).
+pub fn max_cache_bytes() -> u64 {
+    let raw = std::env::var("LINACK_MAX_CACHE_BYTES").unwrap_or(String::new());
+    let t = raw.trim();
+    if t.is_empty() {
+        return DEFAULT_MAX_CACHE_BYTES;
+    }
+    match util::parse_bytes(t) {
+        Ok(n) => n,
+        Err(_) => DEFAULT_MAX_CACHE_BYTES,
+    }
+}
+
+fn format_use(image: &str, platform: &str, layers: &Vec<String>) -> String {
+    let mut out = String::new();
+    if !image.is_empty() {
+        out.push_str(format!("image={}\n", image).as_str());
+    }
+    if !platform.is_empty() {
+        out.push_str(format!("platform={}\n", platform).as_str());
+    }
+    for l in layers {
+        if !l.is_empty() {
+            out.push_str(format!("layer={}\n", l).as_str());
+        }
+    }
+    out
+}
+
+/// A process-scoped lease protecting in-flight run/build/pull layers from concurrent GC.
+pub struct Lease {
+    path: String,
+}
+
+impl Lease {
+    pub fn acquire(image: &str, layers: &Vec<String>) -> Lease {
+        let run_dir = format!("{}/run", util::cache_dir());
+        let _ = util::make_dir(run_dir.as_str());
+        let path = format!("{}/use-{}-{}.use", run_dir, std::process::id(), util::random_id());
+        let _ = util::write_file(path.as_str(), format_use(image, "", layers).as_str());
+        Lease { path: path }
+    }
+
+    pub fn update(&self, image: &str, layers: &Vec<String>) {
+        if !self.path.is_empty() {
+            let _ = util::write_file(self.path.as_str(), format_use(image, "", layers).as_str());
+        }
+    }
+
+    pub fn release(&self) {
+        if !self.path.is_empty() {
+            let _ = std::fs::remove_file(self.path.as_str());
+        }
+    }
+}
+
+fn container_use_path(profile: &str, container: &str) -> String {
+    format!("{}/container-{}.use", vm::profile_dir(profile), container)
+}
+
+pub fn record_container_use(profile: &str, container: &str, image: &Image) {
+    if !util::plain_name(profile) || !util::plain_name(container) {
+        return;
+    }
+    let dir = vm::profile_dir(profile);
+    let _ = util::make_dir(dir.as_str());
+    let _ = util::write_file(container_use_path(profile, container).as_str(), format_use(image.name.as_str(), image.platform.as_str(), &image.layers).as_str());
+}
+
+pub fn clear_container_use(profile: &str, container: &str) {
+    if !util::plain_name(profile) || !util::plain_name(container) {
+        return;
+    }
+    let _ = std::fs::remove_file(container_use_path(profile, container).as_str());
+}
+
+pub fn clear_profile_uses(profile: &str) {
+    if !util::plain_name(profile) {
+        return;
+    }
+    let dir = vm::profile_dir(profile);
+    for f in util::files_in(dir.as_str()) {
+        if f.starts_with("container-") && f.ends_with(".use") {
+            let _ = std::fs::remove_file(format!("{}/{}", dir, f).as_str());
+        }
+    }
+}
+
+pub fn touch_container_image(profile: &str, container: &str) -> bool {
+    if !util::plain_name(profile) || !util::plain_name(container) {
+        return false;
+    }
+    let Ok(text) = std::fs::read_to_string(container_use_path(profile, container).as_str()) else {
+        return false;
+    };
+    let mut img = String::new();
+    let mut plat = String::new();
+    for l in text.lines() {
+        if let Some(v) = l.strip_prefix("image=") {
+            img = v.to_string();
+        } else if let Some(v) = l.strip_prefix("platform=") {
+            plat = v.to_string();
+        }
+    }
+    if img.is_empty() {
+        return false;
+    }
+    if !plat.is_empty() {
+        touch(img.as_str(), plat.as_str());
+    } else {
+        touch_by_name(img.as_str());
+    }
+    true
 }
 
 fn read_record(path: &str) -> Option<Image> {
@@ -897,24 +1035,31 @@ pub fn pull(name: &str, platform: &str, quiet: bool) -> Result<Image, String> {
     if arch == "arm64" && !variant.is_empty() && variant != "v8" {
         return Err(format!("{} is for {}/{}, not for {}", name, arch, variant, platform));
     }
+    let mut digests: Vec<(String, String)> = Vec::new();
     let mut ids: Vec<String> = Vec::new();
-    let mut jobs: Vec<std::thread::JoinHandle<Result<(), String>>> = Vec::new();
-    let mut failed = String::new();
     if let Some(list) = m["layers"].as_array() {
         for l in list {
             let digest = l["digest"].as_str().unwrap_or("").to_string();
             let id = hex(digest.as_str())?;
-            if !ids.contains(&id) {
-                let (b, p, a, ah, ca) = (reg.base.clone(), reg.path.clone(), reg.auth.clone(), reg.allow_http, reg.cacert.clone());
-                if jobs.len() >= 4 {
-                    let j = jobs.remove(0);
-                    if let Err(e) = j.join().unwrap_or(Err("a download stopped".to_string())) {
-                        failed = e;
-                    }
+            if !ids.contains(&id) { digests.push((digest, id.clone())); ids.push(id); }
+        }
+    }
+    let lease = Lease::acquire(r.full().as_str(), &ids);
+    let mut started: Vec<String> = Vec::new();
+    let mut jobs: Vec<std::thread::JoinHandle<Result<(), String>>> = Vec::new();
+    let mut failed = String::new();
+    for (digest, id) in digests {
+        if !started.contains(&id) {
+            started.push(id);
+            let (b, p, a, ah, ca) = (reg.base.clone(), reg.path.clone(), reg.auth.clone(), reg.allow_http, reg.cacert.clone());
+            if jobs.len() >= 4 {
+                let j = jobs.remove(0);
+                if let Err(e) = j.join().unwrap_or(Err("a download stopped".to_string())) {
+                    failed = e;
                 }
-                jobs.push(std::thread::spawn(move || fetch_layer(b, p, a, ah, ca, digest)));
-                ids.push(id);
             }
+            if !failed.is_empty() { break; }
+            jobs.push(std::thread::spawn(move || fetch_layer(b, p, a, ah, ca, digest)));
         }
     }
     for j in jobs {
@@ -923,13 +1068,18 @@ pub fn pull(name: &str, platform: &str, quiet: bool) -> Result<Image, String> {
         }
     }
     if !failed.is_empty() {
+        lease.release();
         return Err(failed);
     }
     if ids.is_empty() { return Err("image has no filesystem layers".to_string()); }
     let image = Image {
         name: r.full(), platform: platform.to_string(), digest: top, layers: ids, settings: settings_of(&config), created: util::now(), built: false
     };
-    save(&image)?;
+    let saved = save(&image);
+    lease.release();
+    saved?;
+    collect(false);
+    maybe_auto_prune(Some(image.name.as_str()));
     Ok(image)
 }
 
@@ -954,7 +1104,7 @@ pub fn push(name: &str, want_platform: &str, quiet: bool) -> Result<String, Stri
         eprintln!("linack: pushing {} ({})", short(r.full().as_str()), img.platform);
     }
     let reg = connect_for(&r, "pull,push")?;
-    let work = format!("{}/run/push-{}", util::cache_dir(), util::random_id());
+    let work = format!("{}/run/push-{}-{}", util::cache_dir(), std::process::id(), util::random_id());
     util::make_dir(work.as_str())?;
     let res = push_inner(&reg, &r, &img, work.as_str(), quiet);
     let _ = std::fs::remove_dir_all(std::path::Path::new(work.as_str()));
@@ -1023,7 +1173,7 @@ pub fn save_archive(names: &Vec<String>, out_path: &str, want_platform: &str) ->
     if names.is_empty() {
         return Err("save needs at least one image name".to_string());
     }
-    let work = format!("{}/run/save-{}", util::cache_dir(), util::random_id());
+    let work = format!("{}/run/save-{}-{}", util::cache_dir(), std::process::id(), util::random_id());
     util::make_dir(format!("{}/blobs/sha256", work).as_str())?;
     let res = save_archive_inner(names, out_path, want_platform, work.as_str());
     let _ = std::fs::remove_dir_all(std::path::Path::new(work.as_str()));
@@ -1098,7 +1248,7 @@ fn save_archive_inner(names: &Vec<String>, out_path: &str, want_platform: &str, 
 pub fn load_archive(in_path: &str) -> Result<Vec<String>, String> {
     util::make_dir(util::store_dir().as_str())?;
     util::make_dir(util::image_dir().as_str())?;
-    let work = format!("{}/run/load-{}", util::cache_dir(), util::random_id());
+    let work = format!("{}/run/load-{}-{}", util::cache_dir(), std::process::id(), util::random_id());
     util::make_dir(work.as_str())?;
     let res = load_archive_inner(in_path, work.as_str());
     let _ = std::fs::remove_dir_all(std::path::Path::new(work.as_str()));
@@ -1223,6 +1373,7 @@ fn load_archive_inner(in_path: &str, work: &str) -> Result<Vec<String>, String> 
 pub fn need(name: &str, platform: &str, always: bool) -> Result<Image, String> {
     if let Some(i) = find(name, platform)? {
         if !always || i.built {
+            touch(i.name.as_str(), i.platform.as_str());
             return Ok(i);
         }
     }
@@ -1231,9 +1382,21 @@ pub fn need(name: &str, platform: &str, always: bool) -> Result<Image, String> {
 
 /// Removes what stopped or crashed runs left behind. Files that changed in the last ten minutes may belong to a running one.
 pub fn sweep() -> u64 {
+    sweep_in(util::cache_dir().as_str())
+}
+
+fn sweep_in(cache_dir: &str) -> u64 {
     let mut free: u64 = 0;
-    let run = format!("{}/run", util::cache_dir());
-    for d in [util::store_dir(), util::blob_dir(), util::image_dir(), util::build_dir(), util::boot_dir(), run] {
+    let root = cache_dir.trim_end_matches('/');
+    let dirs = [
+        format!("{}/oci/rootfs", root),
+        format!("{}/oci/blobs/sha256", root),
+        format!("{}/images", root),
+        format!("{}/build", root),
+        format!("{}/boot", root),
+        format!("{}/run", root),
+    ];
+    for d in dirs {
         for f in util::files_in(d.as_str()) {
             let path = format!("{}/{}", d, f);
             if !left_over(f.as_str()) || !quiet_for(path.as_str(), 600) {
@@ -1250,15 +1413,23 @@ pub fn sweep() -> u64 {
     free
 }
 
-fn left_over(name: &str) -> bool {
-    if name.starts_with("build-") || name.starts_with("ctx-") {
-        if let Some(part) = name.split('-').nth(1) {
-            if let Ok(pid) = part.parse::<i64>() {
-                if pid > 1 && pid <= 2147483647 && util::alive(pid) { return false; }
+fn live_pid_file(name: &str) -> bool {
+    if let Some(part) = name.split('-').nth(1) {
+        if let Ok(pid) = part.parse::<i64>() {
+            if pid > 1 && pid <= 2147483647 && util::alive(pid) {
+                return true;
             }
         }
     }
-    name.ends_with(".tmp") || name.ends_with(".swap") || name.ends_with(".log") || name.ends_with(".tar") || name.starts_with("ctx-") || name.starts_with("cp-") || name.starts_with("save-") || name.starts_with("load-") || name.starts_with("push-")
+    false
+}
+
+fn left_over(name: &str) -> bool {
+    // The export and active leases stay untouched while their owner process is alive.
+    if name.starts_with("build-") || name.starts_with("ctx-") || name.starts_with("use-") || name.starts_with("cp-") || name.starts_with("save-") || name.starts_with("load-") || name.starts_with("push-") {
+        if live_pid_file(name) { return false; }
+    }
+    name.ends_with(".tmp") || name.ends_with(".swap") || name.ends_with(".log") || name.ends_with(".tar") || name.starts_with("ctx-") || name.starts_with("use-") || name.starts_with("cp-") || name.starts_with("save-") || name.starts_with("load-") || name.starts_with("push-")
 }
 
 fn quiet_for(path: &str, seconds: u64) -> bool {
@@ -1274,47 +1445,382 @@ fn quiet_for(path: &str, seconds: u64) -> bool {
     d.as_secs() >= seconds
 }
 
-/// Deletes layers that no image uses, with `everything` the build cache, too. Returns the space that became free.
-pub fn collect(everything: bool) -> u64 {
-    let mut free = sweep();
-    let mut used: Vec<String> = Vec::new();
-    for i in all() {
-        for l in &i.layers {
-            used.push(l.clone());
+#[derive(Clone, Debug, Default)]
+pub struct Protected {
+    pub images: Vec<String>,
+    pub layers: Vec<String>,
+    pub uncertain: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct GcOptions {
+    pub all: bool,
+    pub older_than: Option<u64>,
+    pub max_size: Option<u64>,
+}
+
+fn parse_use_file(path: &str, out: &mut Protected) {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return;
+    };
+    for line in text.lines() {
+        if let Some(v) = line.strip_prefix("image=") {
+            if !v.is_empty() {
+                out.images.push(v.to_string());
+            }
+        } else if let Some(v) = line.strip_prefix("layer=") {
+            if !v.is_empty() {
+                out.layers.push(v.to_string());
+            }
         }
     }
-    for f in util::files_in(util::build_dir().as_str()) {
-        let path = format!("{}/{}", util::build_dir(), f);
-        if everything {
-            let _ = std::fs::remove_file(path.as_str());
+}
+
+fn read_live_uses(cache_dir: &str, out: &mut Protected) {
+    let run_dir = format!("{}/run", cache_dir.trim_end_matches('/'));
+    for f in util::files_in(run_dir.as_str()) {
+        if !f.starts_with("use-") || !f.ends_with(".use") {
+            continue;
+        }
+        let path = format!("{}/{}", run_dir, f);
+        if live_pid_file(f.as_str()) {
+            parse_use_file(path.as_str(), out);
         } else {
-            used.push(std::fs::read_to_string(path.as_str()).unwrap_or(String::new()));
+            let _ = std::fs::remove_file(path.as_str());
         }
     }
-    if everything {
-        let bc = util::build_cache_dir();
+}
+
+fn list_warm_containers(profile: &str) -> Result<Vec<(String, String)>, String> {
+    let s = vm::Session {
+        profile: profile.to_string()
+    };
+    let fd = s.open()?;
+    let r = client::Request::new("list");
+    r.send(fd);
+    let ended = client::attend(fd, &client::Streams {
+        input: false, tty: false, tar: -1, keep: true, signals: false
+    });
+    util::close_fd(fd);
+    let e = ended?;
+    let mut out: Vec<(String, String)> = Vec::new();
+    for l in String::from_utf8_lossy(&e.output).to_string().lines() {
+        let p: Vec<String> = l.split('\t').map(|x| x.to_string()).collect::<Vec<String>>();
+        if p.len() >= 4 {
+            out.push((p[0].clone(), p[3].clone()));
+        }
+    }
+    Ok(out)
+}
+
+/// Collects every image and layer currently used by live processes or running warm microVMs.
+pub fn active_protected() -> Protected {
+    let mut out = Protected::default();
+    read_live_uses(util::cache_dir().as_str(), &mut out);
+    for p in vm::profiles() {
+        if vm::running(p.as_str()).is_some() {
+            match list_warm_containers(p.as_str()) {
+                Ok(rows) => {
+                    let mut alive_names: Vec<String> = Vec::new();
+                    for (cname, img) in rows {
+                        alive_names.push(cname.clone());
+                        if !img.is_empty() {
+                            out.images.push(img.clone());
+                            if let Ok(r) = Reference::parse(img.as_str()) {
+                                out.images.push(r.full());
+                            }
+                        }
+                        let u = container_use_path(p.as_str(), cname.as_str());
+                        if util::exists(u.as_str()) {
+                            parse_use_file(u.as_str(), &mut out);
+                        }
+                    }
+                    // Remove stale lease files for containers that already exited and disappeared.
+                    let pdir = vm::profile_dir(p.as_str());
+                    for f in util::files_in(pdir.as_str()) {
+                        if let Some(rest) = f.strip_prefix("container-") {
+                            if let Some(cname) = rest.strip_suffix(".use") {
+                                if !alive_names.contains(&cname.to_string()) {
+                                    let _ = std::fs::remove_file(format!("{}/{}", pdir, f).as_str());
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(_) => {
+                    out.uncertain = true;
+                }
+            }
+        } else {
+            clear_profile_uses(p.as_str());
+        }
+    }
+    out
+}
+
+struct ImageEntry {
+    path: String,
+    filename: String,
+    mtime: u64,
+    image: Image,
+    protected: bool,
+    removed: bool,
+}
+
+struct BuildEntry {
+    path: String,
+    filename: String,
+    mtime: u64,
+    layer_id: String,
+    removed: bool,
+}
+
+fn release_layer(id: &str, refcount: &mut HashMap<String, usize>, prot_layers: &HashMap<String, bool>, store_dir: &str, free: &mut u64, total_bytes: &mut u64) {
+    if id.is_empty() || id == "empty-v1" {
+        return;
+    }
+    let left = match refcount.get(id).copied() {
+        Some(n) if n > 1 => {
+            refcount.insert(id.to_string(), n - 1);
+            n - 1
+        }
+        _ => {
+            refcount.remove(id);
+            0
+        }
+    };
+    if left == 0 && !prot_layers.contains_key(id) {
+        let p = format!("{}/{}.sqfs", store_dir, id);
+        if util::exists(p.as_str()) {
+            let sz = util::size_of(p.as_str());
+            let _ = std::fs::remove_file(p.as_str());
+            *free += sz;
+            *total_bytes = (*total_bytes).saturating_sub(sz);
+        }
+    }
+}
+
+/// Evicts unreferenced layers first, then oldest-unused build-cache entries, and finally oldest-unused non-running images.
+pub fn collect_in(cache_dir: &str, opts: &GcOptions, base_protected: &Protected) -> u64 {
+    let root = cache_dir.trim_end_matches('/');
+    if util::is_dir(root) {
+        let _ = util::ensure_cache_dir_at(root);
+    }
+    let mut free = sweep_in(root);
+    let blobs = format!("{}/oci/blobs/sha256", root);
+    for f in util::files_in(blobs.as_str()) {
+        let path = format!("{}/{}", blobs, f);
+        if !left_over(f.as_str()) && quiet_for(path.as_str(), 60) {
+            free += util::size_of(path.as_str());
+            let _ = std::fs::remove_file(path.as_str());
+        }
+    }
+    let mut protected = base_protected.clone();
+    read_live_uses(root, &mut protected);
+    if protected.uncertain {
+        return free;
+    }
+    if opts.all && !util::files_in(format!("{}/run",root).as_str()).iter().any(|f| f.starts_with("use-") && live_pid_file(f.as_str())) {
+        let bc = format!("{}/build-cache", root);
         if util::is_dir(bc.as_str()) {
             free += util::disk_use(bc.as_str());
             let _ = std::fs::remove_dir_all(std::path::Path::new(bc.as_str()));
         }
     }
-    for f in util::files_in(util::store_dir().as_str()) {
-        let path = format!("{}/{}", util::store_dir(), f);
-        if f.starts_with("ctx-") || left_over(f.as_str()) || used.contains(&f.replace(".sqfs", "")) {
+    let img_dir = format!("{}/images", root);
+    let bld_dir = format!("{}/build", root);
+    let str_dir = format!("{}/oci/rootfs", root);
+
+    let mut prot_layers: HashMap<String, bool> = HashMap::new();
+    for l in &protected.layers {
+        prot_layers.insert(l.clone(), true);
+    }
+    let mut refcount: HashMap<String, usize> = HashMap::new();
+
+    let mut images: Vec<ImageEntry> = Vec::new();
+    for f in util::files_in(img_dir.as_str()) {
+        if !f.ends_with(".json") {
             continue;
         }
-        free += util::size_of(path.as_str());
-        let _ = std::fs::remove_file(path.as_str());
+        let p = format!("{}/{}", img_dir, f);
+        let Some(img) = read_record(p.as_str()) else {
+            continue;
+        };
+        let img_short = short(img.name.as_str());
+        let is_prot = protected.images.contains(&img.name) || protected.images.contains(&img_short);
+        for l in &img.layers {
+            let c = refcount.get(l).copied().unwrap_or(0);
+            refcount.insert(l.clone(), c + 1);
+            if is_prot {
+                prot_layers.insert(l.clone(), true);
+            }
+        }
+        images.push(ImageEntry {
+            mtime: util::mtime(p.as_str()).unwrap_or(img.created),
+            path: p,
+            filename: f,
+            image: img,
+            protected: is_prot,
+            removed: false,
+        });
     }
-    for f in util::files_in(util::blob_dir().as_str()) {
-        let path = format!("{}/{}", util::blob_dir(), f);
-        if left_over(f.as_str()) || !quiet_for(path.as_str(), 60) {
+
+    let mut builds: Vec<BuildEntry> = Vec::new();
+    for f in util::files_in(bld_dir.as_str()) {
+        let p = format!("{}/{}", bld_dir, f);
+        if opts.all {
+            let _ = std::fs::remove_file(p.as_str());
+        } else {
+            let id = std::fs::read_to_string(p.as_str()).unwrap_or(String::new()).trim().to_string();
+            if !id.is_empty() && id != "empty-v1" {
+                let c = refcount.get(&id).copied().unwrap_or(0);
+                refcount.insert(id.clone(), c + 1);
+            }
+            builds.push(BuildEntry {
+                mtime: util::mtime(p.as_str()).unwrap_or(0),
+                path: p,
+                filename: f,
+                layer_id: id,
+                removed: false,
+            });
+        }
+    }
+
+    // Phase 1: always evict unreferenced layers first.
+    let mut total_bytes: u64 = 0;
+    for f in util::files_in(str_dir.as_str()) {
+        if f.starts_with("ctx-") || left_over(f.as_str()) {
             continue;
         }
-        free += util::size_of(path.as_str());
-        let _ = std::fs::remove_file(path.as_str());
+        let p = format!("{}/{}", str_dir, f);
+        let id = f.strip_suffix(".sqfs").unwrap_or(f.as_str()).to_string();
+        let sz = util::size_of(p.as_str());
+        if refcount.get(&id).copied().unwrap_or(0) == 0 && !prot_layers.contains_key(&id) {
+            free += sz;
+            let _ = std::fs::remove_file(p.as_str());
+        } else {
+            total_bytes += sz;
+        }
     }
+
+    // Phase 2: --older-than evicts stale build-cache entries first, then stale non-running images.
+    if let Some(max_age) = opts.older_than {
+        let now = util::now();
+        for b in &mut builds {
+            if !b.removed && now.saturating_sub(b.mtime) >= max_age {
+                let _ = std::fs::remove_file(b.path.as_str());
+                release_layer(b.layer_id.as_str(), &mut refcount, &prot_layers, str_dir.as_str(), &mut free, &mut total_bytes);
+                b.removed = true;
+            }
+        }
+        for im in &mut images {
+            if !im.removed && !im.protected && now.saturating_sub(im.mtime) >= max_age {
+                let _ = std::fs::remove_file(im.path.as_str());
+                for l in &im.image.layers {
+                    release_layer(l.as_str(), &mut refcount, &prot_layers, str_dir.as_str(), &mut free, &mut total_bytes);
+                }
+                im.removed = true;
+            }
+        }
+    }
+
+    // Phase 3: --max-size (or auto-prune) evicts oldest-unused build-cache entries first, then oldest-unused non-running images.
+    if let Some(cap) = opts.max_size {
+        if total_bytes > cap {
+            builds.sort_by(|a, b| a.mtime.cmp(&b.mtime));
+            for b in &mut builds {
+                if total_bytes <= cap {
+                    break;
+                }
+                if b.removed {
+                    continue;
+                }
+                let _ = std::fs::remove_file(b.path.as_str());
+                release_layer(b.layer_id.as_str(), &mut refcount, &prot_layers, str_dir.as_str(), &mut free, &mut total_bytes);
+                b.removed = true;
+            }
+        }
+        if total_bytes > cap {
+            images.sort_by(|a, b| a.mtime.cmp(&b.mtime));
+            for im in &mut images {
+                if total_bytes <= cap {
+                    break;
+                }
+                if im.removed || im.protected {
+                    continue;
+                }
+                let _ = std::fs::remove_file(im.path.as_str());
+                for l in &im.image.layers {
+                    release_layer(l.as_str(), &mut refcount, &prot_layers, str_dir.as_str(), &mut free, &mut total_bytes);
+                }
+                im.removed = true;
+            }
+        }
+    }
+
     free
+}
+
+pub fn collect_with(opts: &GcOptions) -> Result<u64, String> {
+    let p = active_protected();
+    if p.uncertain {
+        return Err("a warm microVM is running and did not answer; stop it first: linack stop --all".to_string());
+    }
+    Ok(collect_in(util::cache_dir().as_str(), opts, &p))
+}
+
+/// Deletes layers that no image uses, with `everything` the build cache, too. Returns the space that became free.
+pub fn collect(everything: bool) -> u64 {
+    let p = active_protected();
+    collect_in(util::cache_dir().as_str(), &GcOptions {
+        all: everything, older_than: None, max_size: None
+    }, &p)
+}
+
+pub fn maybe_auto_prune_in(cache_dir: &str, cap: u64, keep_image: Option<&str>, base_protected: &Protected, now: u64) -> u64 {
+    if cap == 0 {
+        return 0;
+    }
+    let root = cache_dir.trim_end_matches('/');
+    let run_dir = format!("{}/run", root);
+    let stamp = format!("{}/last-prune", run_dir);
+    if let Some(ts) = util::mtime(stamp.as_str()) {
+        if now.saturating_sub(ts) < AUTO_PRUNE_INTERVAL_SECS {
+            return 0;
+        }
+    }
+    if util::is_dir(root) {
+        let _ = util::ensure_cache_dir_at(root);
+    }
+    let _ = util::make_dir(run_dir.as_str());
+    let _ = util::write_file(stamp.as_str(), format!("{}\n", now).as_str());
+    let _ = util::set_mtime(stamp.as_str(), now);
+    let mut prot = base_protected.clone();
+    if let Some(img) = keep_image {
+        if !img.is_empty() {
+            prot.images.push(img.to_string());
+        }
+    }
+    collect_in(root, &GcOptions {
+        all: false, older_than: None, max_size: Some(cap)
+    }, &prot)
+}
+
+/// Throttled automatic cache size-cap enforcement (LINACK_MAX_CACHE_BYTES, default 4 GiB, 0 disables).
+pub fn maybe_auto_prune(keep_image: Option<&str>) -> u64 {
+    let cap = max_cache_bytes();
+    if cap == 0 {
+        return 0;
+    }
+    let stamp = format!("{}/run/last-prune", util::cache_dir());
+    let now = util::now();
+    if let Some(ts) = util::mtime(stamp.as_str()) {
+        if now.saturating_sub(ts) < AUTO_PRUNE_INTERVAL_SECS {
+            return 0;
+        }
+    }
+    let p = active_protected();
+    maybe_auto_prune_in(util::cache_dir().as_str(), cap, keep_image, &p, now)
 }
 
 #[test]
@@ -1360,4 +1866,214 @@ fn login_header_and_auth() {
     assert_eq!(decode_basic_auth(b64.as_str()), Some(("user".to_string(), "secret".to_string())));
     assert!(util::is_loopback_host("localhost:5000"));
     assert!(!util::is_loopback_host("localhost:5000@example.org"));
+}
+
+#[test]
+fn gc_evicts_orphans_then_build_cache_then_oldest_images() {
+    let dir = format!("{}/linack-gc-{}", std::env::temp_dir().display(), util::random_id());
+    let root = dir.as_str();
+    let str_dir = format!("{}/oci/rootfs", root);
+    let img_dir = format!("{}/images", root);
+    let bld_dir = format!("{}/build", root);
+    std::fs::create_dir_all(str_dir.as_str()).unwrap();
+    std::fs::create_dir_all(img_dir.as_str()).unwrap();
+    std::fs::create_dir_all(bld_dir.as_str()).unwrap();
+
+    let make_layer = |id: &str, bytes: usize| {
+        let p = format!("{}/{}.sqfs", str_dir, id);
+        let data: Vec<u8> = vec![0u8; bytes];
+        std::fs::write(p.as_str(), &data).unwrap();
+        p
+    };
+    let make_image = |name: &str, layers: Vec<String>, mtime_secs: u64| {
+        let im = Image {
+            name: name.to_string(), platform: "linux/arm64".to_string(), digest: "sha256:0000".to_string(), layers: layers, settings: Settings::default(), created: mtime_secs, built: false
+        };
+        let flat = name.replace("/", "+").replace("@", "+").replace(":", "=");
+        let p = format!("{}/{},arm64.json", img_dir, flat);
+        util::write_file(p.as_str(), serde_json::to_string_pretty(&im).unwrap().as_str()).unwrap();
+        assert!(util::set_mtime(p.as_str(), mtime_secs));
+        p
+    };
+
+    let now = util::now();
+    // Orphan layer (1000 B), build cache layers (1000 B old, 1000 B new), two images sharing base (1000 B) + unique (1000 B each)
+    let orphan = make_layer("orphan1", 1000);
+    let b_old = make_layer("build_old", 1000);
+    let b_new = make_layer("build_new", 1000);
+    let shared = make_layer("shared_base", 1000);
+    let img1_u = make_layer("img1_unique", 1000);
+    let img2_u = make_layer("img2_unique", 1000);
+
+    let b1_path = format!("{}/k_old", bld_dir);
+    let b2_path = format!("{}/k_new", bld_dir);
+    util::write_file(b1_path.as_str(), "build_old").unwrap();
+    util::write_file(b2_path.as_str(), "build_new").unwrap();
+    assert!(util::set_mtime(b1_path.as_str(), now - 7200));
+    assert!(util::set_mtime(b2_path.as_str(), now - 600));
+
+    let im1_path = make_image("docker.io/library/oldimg:1", vec!["shared_base".to_string(), "img1_unique".to_string()], now - 3600);
+    let im2_path = make_image("docker.io/library/newimg:1", vec!["shared_base".to_string(), "img2_unique".to_string()], now - 60);
+
+    // 1. Plain orphan collect frees ONLY orphan1 (1000 B) and emits CACHEDIR.TAG
+    let freed1 = collect_in(root, &GcOptions::default(), &Protected::default());
+    assert_eq!(freed1, 1000);
+    assert!(!util::exists(orphan.as_str()));
+    assert!(util::exists(b_old.as_str()));
+    assert!(util::exists(format!("{}/CACHEDIR.TAG", root).as_str()));
+
+    // 2. --max-size 4000 (currently 5000 B): evicts ONLY oldest build-cache entry (build_old)
+    let freed2 = collect_in(root, &GcOptions { all: false, older_than: None, max_size: Some(4000) }, &Protected::default());
+    assert_eq!(freed2, 1000);
+    assert!(!util::exists(b_old.as_str()));
+    assert!(util::exists(b_new.as_str()));
+    assert!(util::exists(im1_path.as_str()));
+
+    // 3. --max-size 2500 (currently 4000 B): evicts remaining build_new (1000 B) AND oldest image oldimg (1000 B unique), keeping shared_base + newimg (2000 B)
+    let freed3 = collect_in(root, &GcOptions { all: false, older_than: None, max_size: Some(2500) }, &Protected::default());
+    assert_eq!(freed3, 2000);
+    assert!(!util::exists(b_new.as_str()));
+    assert!(!util::exists(im1_path.as_str()));
+    assert!(!util::exists(img1_u.as_str()));
+    assert!(util::exists(shared.as_str()));
+    assert!(util::exists(img2_u.as_str()));
+    assert!(util::exists(im2_path.as_str()));
+
+    let _ = std::fs::remove_dir_all(std::path::Path::new(root));
+}
+
+#[test]
+fn gc_older_than_and_running_container_protection() {
+    let dir = format!("{}/linack-prot-{}", std::env::temp_dir().display(), util::random_id());
+    let root = dir.as_str();
+    let str_dir = format!("{}/oci/rootfs", root);
+    let img_dir = format!("{}/images", root);
+    let bld_dir = format!("{}/build", root);
+    let run_dir = format!("{}/run", root);
+    std::fs::create_dir_all(str_dir.as_str()).unwrap();
+    std::fs::create_dir_all(img_dir.as_str()).unwrap();
+    std::fs::create_dir_all(bld_dir.as_str()).unwrap();
+    std::fs::create_dir_all(run_dir.as_str()).unwrap();
+
+    let make_layer = |id: &str, bytes: usize| {
+        let p = format!("{}/{}.sqfs", str_dir, id);
+        let data: Vec<u8> = vec![0u8; bytes];
+        std::fs::write(p.as_str(), &data).unwrap();
+        p
+    };
+    let make_image = |name: &str, layers: Vec<String>, mtime_secs: u64| {
+        let im = Image {
+            name: name.to_string(), platform: "linux/arm64".to_string(), digest: "sha256:0000".to_string(), layers: layers, settings: Settings::default(), created: mtime_secs, built: false
+        };
+        let flat = name.replace("/", "+").replace("@", "+").replace(":", "=");
+        let p = format!("{}/{},arm64.json", img_dir, flat);
+        util::write_file(p.as_str(), serde_json::to_string_pretty(&im).unwrap().as_str()).unwrap();
+        assert!(util::set_mtime(p.as_str(), mtime_secs));
+        p
+    };
+
+    let now = util::now();
+    let l_run = make_layer("running_l", 2000);
+    let l_lease = make_layer("leased_l", 2000);
+    let l_stale = make_layer("stale_l", 2000);
+    let l_fresh = make_layer("fresh_l", 2000);
+    let l_bc_old = make_layer("bc_old", 1500);
+
+    let im_run = make_image("docker.io/library/running:1", vec!["running_l".to_string()], now - 10 * 86400);
+    let im_stale = make_image("docker.io/library/stale:1", vec!["stale_l".to_string()], now - 10 * 86400);
+    let im_fresh = make_image("docker.io/library/fresh:1", vec!["fresh_l".to_string()], now - 60);
+
+    let bc = format!("{}/oldkey", bld_dir);
+    util::write_file(bc.as_str(), "bc_old").unwrap();
+    assert!(util::set_mtime(bc.as_str(), now - 10 * 86400));
+
+    // Active live-PID lease protecting leased_l even without an image manifest
+    let use_live = format!("{}/use-{}-live.use", run_dir, std::process::id());
+    util::write_file(use_live.as_str(), "layer=leased_l\n").unwrap();
+
+    // Running container uses running:1
+    let prot = Protected {
+        images: vec!["running:1".to_string()],
+        layers: Vec::new(),
+        uncertain: false,
+    };
+
+    // --older-than 7d: evicts stale:1 and bc_old, keeps fresh:1, running:1, and leased_l
+    let freed = collect_in(root, &GcOptions { all: false, older_than: Some(7 * 86400), max_size: None }, &prot);
+    assert_eq!(freed, 3500);
+    assert!(!util::exists(im_stale.as_str()));
+    assert!(!util::exists(l_stale.as_str()));
+    assert!(!util::exists(l_bc_old.as_str()));
+    assert!(util::exists(im_fresh.as_str()));
+    assert!(util::exists(l_fresh.as_str()));
+    assert!(util::exists(im_run.as_str()));
+    assert!(util::exists(l_run.as_str()));
+    assert!(util::exists(l_lease.as_str()));
+
+    // Even --max-size 0 NEVER deletes running:1 or leased_l
+    let freed2 = collect_in(root, &GcOptions { all: false, older_than: None, max_size: Some(0) }, &prot);
+    assert_eq!(freed2, 2000);
+    assert!(!util::exists(im_fresh.as_str()));
+    assert!(util::exists(im_run.as_str()));
+    assert!(util::exists(l_run.as_str()));
+    assert!(util::exists(l_lease.as_str()));
+
+    let _ = std::fs::remove_dir_all(std::path::Path::new(root));
+}
+
+#[test]
+fn auto_prune_enforces_cap_throttles_and_respects_zero_disable() {
+    let dir = format!("{}/linack-auto-{}", std::env::temp_dir().display(), util::random_id());
+    let root = dir.as_str();
+    let str_dir = format!("{}/oci/rootfs", root);
+    let img_dir = format!("{}/images", root);
+    std::fs::create_dir_all(str_dir.as_str()).unwrap();
+    std::fs::create_dir_all(img_dir.as_str()).unwrap();
+
+    let make_layer = |id: &str, bytes: usize| {
+        let p = format!("{}/{}.sqfs", str_dir, id);
+        let data: Vec<u8> = vec![0u8; bytes];
+        std::fs::write(p.as_str(), &data).unwrap();
+        p
+    };
+    let make_image = |name: &str, layers: Vec<String>, mtime_secs: u64| {
+        let im = Image {
+            name: name.to_string(), platform: "linux/arm64".to_string(), digest: "sha256:0000".to_string(), layers: layers, settings: Settings::default(), created: mtime_secs, built: false
+        };
+        let flat = name.replace("/", "+").replace("@", "+").replace(":", "=");
+        let p = format!("{}/{},arm64.json", img_dir, flat);
+        util::write_file(p.as_str(), serde_json::to_string_pretty(&im).unwrap().as_str()).unwrap();
+        assert!(util::set_mtime(p.as_str(), mtime_secs));
+        p
+    };
+
+    let now = util::now();
+    let l1 = make_layer("a1", 3000);
+    let l2 = make_layer("a2", 3000);
+    let _im1 = make_image("docker.io/library/one:1", vec!["a1".to_string()], now - 500);
+    let _im2 = make_image("docker.io/library/two:1", vec!["a2".to_string()], now - 10);
+
+    // cap == 0 disables auto-prune
+    assert_eq!(maybe_auto_prune_in(root, 0, Some("docker.io/library/two:1"), &Protected::default(), now), 0);
+    assert!(util::exists(l1.as_str()) && util::exists(l2.as_str()));
+
+    // cap == 3500 evicts oldest image one:1 while keeping just-created two:1
+    let freed = maybe_auto_prune_in(root, 3500, Some("docker.io/library/two:1"), &Protected::default(), now);
+    assert_eq!(freed, 3000);
+    assert!(!util::exists(l1.as_str()));
+    assert!(util::exists(l2.as_str()));
+
+    // Adding another orphan immediately after is throttled within 60s
+    let l3 = make_layer("a3", 4000);
+    let _im3 = make_image("docker.io/library/three:1", vec!["a3".to_string()], now - 100);
+    assert_eq!(maybe_auto_prune_in(root, 3500, Some("docker.io/library/two:1"), &Protected::default(), now + 10), 0);
+    assert!(util::exists(l3.as_str()));
+
+    // After 60s throttle expires, auto-prune runs again
+    let freed2 = maybe_auto_prune_in(root, 3500, Some("docker.io/library/two:1"), &Protected::default(), now + 65);
+    assert_eq!(freed2, 4000);
+    assert!(!util::exists(l3.as_str()));
+    assert!(util::exists(l2.as_str()));
+
+    let _ = std::fs::remove_dir_all(std::path::Path::new(root));
 }

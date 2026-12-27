@@ -112,6 +112,26 @@ for i in $(seq 6); do "$L" run -d --rm --name "p$i" $I sleep 1 >/dev/null 2>>"$W
 for i in $(seq 6); do "$L" run -d --rm --name "q$i" $I true >/dev/null 2>>"$W/parallel" || echo "q$i" >>"$W/parallel"; sleep 0.3; done; wait $!
 is "starts while it ends" "$(cat "$W/parallel")" ""
 is "and nothing is left" "$(stopped)" "default is stopped"
+
+# Cache hygiene: CACHEDIR.TAG, automatic orphan cleanup, and bounded GC with running-container protection
+has "CACHEDIR.TAG is written" "$(head -c 43 "$LINACK_CACHE_DIR/CACHEDIR.TAG")" "Signature: 8a477f597d28d172789f06886806bc55"
+printf 'orphan' >"$LINACK_CACHE_DIR/oci/rootfs/deadbeef0000.sqfs"
+"$L" run -d --name keepbox $I sleep 100 >/dev/null
+"$L" rm -f keepbox >/dev/null
+is "container removal sweeps orphaned layers" "$(test -e "$LINACK_CACHE_DIR/oci/rootfs/deadbeef0000.sqfs" && echo yes || echo no)" no
+printf 'orphan2' >"$LINACK_CACHE_DIR/oci/rootfs/deadbeef0001.sqfs"
+"$L" build -t e2e --build-arg WHO=me "$W/b" >/dev/null 2>&1
+is "build sweeps orphaned layers" "$(test -e "$LINACK_CACHE_DIR/oci/rootfs/deadbeef0001.sqfs" && echo yes || echo no)" no
+"$L" run -d --name holdimg $I sleep 100 >/dev/null
+"$L" gc --max-size 1K >/dev/null; is "gc --max-size succeeds while container runs" $? 0
+has "gc --max-size never deletes running container image" "$("$L" images -q)" "$I"
+is "gc --max-size evicts unused images" "$( "$L" images -q | grep -c '^many:' || true )" 0
+"$L" rm -f holdimg >/dev/null
+is "gc --older-than validates duration" "$("$L" gc --older-than 7d >/dev/null 2>&1; echo $?)" 0
+is "gc rejects bad duration" "$("$L" gc --older-than nope >/dev/null 2>&1; echo $?)" 125
+is "gc rejects bad size" "$("$L" gc --max-size nope >/dev/null 2>&1; echo $?)" 125
+is "nothing left after gc tests" "$(stopped)" "default is stopped"
+
 is "nothing keeps running" "$(ps -axo command | grep -c "^$L ")" 0
 
 # Local images must round-trip without a registry.

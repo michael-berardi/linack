@@ -27,7 +27,7 @@ A layer is never unpacked on the Mac. Linack reads the archive as a stream and w
 
 The guest mounts these files through a read-only share, puts them on top of each other with overlayfs and adds a writable layer in memory. What does not fit into memory goes to a scratch disk of up to 16 GB. The file of that disk is sparse and has no name, so its space is free again when the microVM ends.
 
-Layers may be plain, gzip or, if a `zstd` program is installed, zstd archives. Each is stored once in `~/.cache/linack/oci/rootfs`, however many images use it. `linack gc` deletes those that nothing needs.
+Layers may be plain, gzip or, if a `zstd` program is installed, zstd archives. Each is stored once in `~/.cache/linack/oci/rootfs`, however many images use it, and `~/.cache/linack/CACHEDIR.TAG` marks the cache root. Unreferenced layers are swept automatically after builds and container removal, and pulls/builds enforce a throttled `LINACK_MAX_CACHE_BYTES` cap (4 GiB by default, `0` disables). `linack gc [--all] [--older-than AGE] [--max-size SIZE]` evicts unreferenced layers first, then oldest-unused build-cache entries, then oldest-unused non-running images without touching any image or layer used by a running container.
 
 ## Containers
 
