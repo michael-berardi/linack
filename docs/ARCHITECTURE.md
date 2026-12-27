@@ -48,7 +48,7 @@ In the default and user-defined networks `host.linack.internal` (also `host.dock
 
 ## Dockerfiles
 
-`FROM` with `AS` and `--platform`, `ARG`, `ENV`, `WORKDIR`, `COPY` with `--from`, `--chown` and `--chmod`, `ADD` of local files, `RUN`, `CMD`, `ENTRYPOINT`, `USER`, `SHELL`, `LABEL` and `EXPOSE`. `.dockerignore` is read. Stages that the result does not need are left out.
+`FROM` with `AS` and `--platform`, `ARG`, `ENV`, `WORKDIR`, `COPY` with `--from`, `--chown` and `--chmod`, `ADD` of local files, `RUN`, `CMD`, `ENTRYPOINT`, `USER`, `SHELL`, `LABEL` and `EXPOSE`. `.dockerignore` is read. Stages that the result does not need are left out. `build --platform linux/arm64,linux/amd64 -t REGISTRY/NAME:TAG --push .` builds sequentially, uploads each manifest by digest, then updates the tag with an OCI index. For already-built variants use `push --platform linux/arm64,linux/amd64 REGISTRY/NAME:TAG`.
 
 A simple single-file COPY into an empty scratch stage can write a layer directly on the host. Other filesystem steps use one cold microVM with tar frames streamed directly into the layer writer. After each step the agent sends back what changed, which becomes a layer. A step runs again only if its text, its variables, the files it copies or a step before it have changed; `--no-cache` runs all.
 

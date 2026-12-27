@@ -1112,7 +1112,9 @@ fn gzip_file(src: &str, dst: &str) -> Result<(), String> {
 
 pub fn push(name: &str, want_platform: &str, quiet: bool) -> Result<String, String> {
     let r = Reference::parse(name)?;
-    let Some(img) = find_any(name, want_platform)? else {
+    if want_platform.contains(",") {return push_index(name,&crate::platforms(want_platform)?,quiet);}
+    let arch=if want_platform.is_empty(){String::new()}else{platform(want_platform)?};
+    let Some(img) = find_any(name, arch.as_str())? else {
         return Err(format!("there is no local image {}", name));
     };
     if !quiet {
@@ -1131,7 +1133,44 @@ pub fn push(name: &str, want_platform: &str, quiet: bool) -> Result<String, Stri
     res
 }
 
-fn push_inner(reg: &Registry, r: &Reference, img: &Image, work: &str, quiet: bool) -> Result<String, String> {
+// Upload by digest first. The tag is changed only after all architectures
+// and the index itself are ready, never to a partial per-arch manifest.
+pub fn push_index(name:&str,platforms:&Vec<String>,quiet:bool)->Result<String,String> {
+    let r=Reference::parse(name)?;
+    if !r.digest.is_empty() {return Err("push needs a tag, not a digest".to_string());}
+    let mut images=Vec::new();let mut leases=Vec::new();
+    for arch in platforms {
+        let img=find(name,arch.as_str())?.ok_or(format!("no {} image for {}",arch,name))?;
+        images.push(img);
+    }
+    let reg=connect_for(&r,"pull,push")?;
+    let work=format!("{}/run/push-{}-{}",util::cache_dir(),std::process::id(),util::random_id());
+    util::make_dir(work.as_str())?;
+    for img in &images {leases.push(Lease::acquire(img.name.as_str(),&img.layers));}
+    let result=upload_index(&reg,&r,&images,work.as_str(),quiet);
+    for lease in leases {lease.release();}
+    let _=std::fs::remove_dir_all(std::path::Path::new(work.as_str())); result
+}
+
+fn upload_index(reg:&Registry,r:&Reference,images:&Vec<Image>,work:&str,quiet:bool)->Result<String,String> {
+    let mut manifests=Vec::new();
+    for img in images {
+        let body=manifest_body(reg,img,work,quiet)?;
+        let digest=format!("sha256:{}",std::crypto::sha256::str(body.as_str()));
+        let media="application/vnd.oci.image.manifest.v1+json";
+        let actual=reg.put_manifest(digest.as_str(),format!("{}/manifest.json",work).as_str(),media)?;
+        if !actual.is_empty() && actual!=digest {return Err("registry returned a different digest".to_string());}
+        manifests.push(json!({"mediaType":media,"digest":digest,"size":body.len(),"platform":{"os":"linux","architecture":img.platform.replace("linux/","")}}));
+    }
+    let media="application/vnd.oci.image.index.v1+json";
+    let body=json!({"schemaVersion":2,"mediaType":media,"manifests":manifests}).to_string();
+    let path=format!("{}/index.json",work);util::write_file(path.as_str(),body.as_str())?;
+    let digest=reg.put_manifest(r.tag.as_str(),path.as_str(),media)?;
+    if digest.is_empty() {return Ok(format!("sha256:{}",std::crypto::sha256::str(body.as_str())));}
+    Ok(digest)
+}
+
+fn manifest_body(reg: &Registry, img: &Image, work: &str, quiet: bool) -> Result<String, String> {
     let mut diff_ids: Vec<String> = Vec::new();
     let mut layer_descs: Vec<Value> = Vec::new();
     for (idx, l) in img.layers.iter().enumerate() {
@@ -1178,6 +1217,12 @@ fn push_inner(reg: &Registry, r: &Reference, img: &Image, work: &str, quiet: boo
     let man_str = serde_json::to_string(&manifest).unwrap();
     let man_path = format!("{}/manifest.json", work);
     util::write_file(man_path.as_str(), man_str.as_str())?;
+    Ok(man_str)
+}
+
+fn push_inner(reg: &Registry, r: &Reference, img: &Image, work: &str, quiet: bool) -> Result<String, String> {
+    let man_str=manifest_body(reg,img,work,quiet)?;
+    let man_path=format!("{}/manifest.json",work);
     let tag_ref = if r.tag.is_empty() { "latest" } else { r.tag.as_str() };
     let server_digest = reg.put_manifest(tag_ref, man_path.as_str(), "application/vnd.oci.image.manifest.v1+json")?;
     let final_digest = if server_digest.is_empty() {

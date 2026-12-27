@@ -1208,10 +1208,42 @@ fn copy_in(s: &Session, r: &Request, from: &str, name: &str, work: &str) -> Resu
     Ok(())
 }
 
+fn platforms(spec:&str)->Result<Vec<String>,String> {
+    let mut result=Vec::new();
+    for p in spec.split(',') {
+        let arch=oci::platform(p)?;
+        if p.is_empty() || result.contains(&arch) {return Err("missing or duplicate platform".to_string());}
+        result.push(arch);
+    }
+    Ok(result)
+}
+
 fn build(args: &[String]) -> Result<i32, String> {
-    let a = Args::parse(args, &["--no-cache", "--pull", "-q", "--quiet"], &["-t", "--tag", "-f", "--file", "--build-arg", "--target", "--platform", "--network", "--net", "--cpus", "--cpu", "-m", "--memory", "--progress", "--secret", "--iidfile"], true)?;
+    let a = Args::parse(args, &["--no-cache", "--pull", "-q", "--quiet", "--push"], &["-t", "--tag", "-f", "--file", "--build-arg", "--target", "--platform", "--network", "--net", "--cpus", "--cpu", "-m", "--memory", "--progress", "--secret", "--iidfile"], true)?;
     if a.rest.len() != 1 {
         return Err("build needs the folder with the files, for example: linack build -t app .".to_string());
+    }
+    let spec=a.get("--platform","--platform").unwrap_or("linux/arm64".to_string());
+    if spec.contains(",") || a.has("--push","--push") {
+        let targets=platforms(spec.as_str())?;
+        let tags=a.all("-t","--tag");
+        if tags.is_empty() || (targets.len()>1 && a.get("--iidfile","--iidfile").is_some()) {return Err("provide -t and omit --iidfile for a multi-platform build".to_string());}
+        // Each child owns and shuts down its own VZ instance.
+        for target in &targets {
+            let mut batch=row(&["build","--platform",target.as_str()]);
+            for (key,val) in &a.values {
+                if key=="--platform" || key=="--push" {continue;}
+                if ["-q","--quiet","--no-cache","--pull"].contains(&key.as_str()) {if val!="false" {batch.push(key.clone());}}
+                else {batch.push(key.clone());batch.push(val.clone());}
+            }
+            batch.push(a.rest[0].clone());
+            let status=Command::new(std::env::current_exe().map_err(|e|e.to_string())?).args(&batch).status().map_err(|e|e.to_string())?;
+            if !status.success() {return Err(format!("build failed for {}",target));}
+        }
+        if a.has("--push","--push") {
+            for tag in tags {println!("{}",oci::push(tag.as_str(),spec.as_str(),a.has("-q","--quiet"))?);}
+        }
+        return Ok(0);
     }
     let context = a.rest[0].clone();
     let mut file = a.get("--file", "-f").unwrap_or(format!("{}/Dockerfile", context));
@@ -1507,7 +1539,7 @@ fn registry(op: &str, args: &[String]) -> Result<i32, String> {
     };
     let name = a.rest.first().cloned().unwrap_or(String::new());
     let platform = match a.get("--platform", "--platform") {
-        Some(p) => oci::platform(p.as_str())?, None => String::new()
+        Some(p) if op=="push" => p, Some(p) => oci::platform(p.as_str())?, None => String::new()
     };
     match op {
         "login" if a.rest.len() <= 1 => {

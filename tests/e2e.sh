@@ -364,6 +364,17 @@ if [[ "$server" == 127.0.0.1:* ]]; then
   "$L" tag "$I" "$ref" && "$L" push -q "$ref" >/dev/null; is 'private push' $? 0
   "$L" rmi "$ref" >/dev/null; "$L" pull -q "$ref" >/dev/null; is 'private pull' $? 0
   is 'round-trip registry' "$("$L" run --rm "$ref" echo published)" published
+  if [ "$("$L" info | awk '/rosetta/ {print $2}')" = installed ]; then
+    mkdir "$W/multi"
+    printf 'FROM alpine:3.20\nARG TARGETARCH\nRUN echo "$TARGETARCH" >/arch\n' >"$W/multi/Dockerfile"
+    ref=$server/check:multi
+    "$L" build -q --push --platform linux/arm64,linux/amd64 -t "$ref" "$W/multi" >/dev/null; is 'build and push OCI index' $? 0
+    "$L" rmi "$ref" >/dev/null
+    for arch in arm64 amd64; do
+      "$L" pull -q --platform "$arch" "$ref" >/dev/null
+      is "registry index selects $arch" "$("$L" run --rm --platform "$arch" "$ref" cat /arch)" "$arch"
+    done
+  fi
   "$L" logout "$server" >/dev/null; is 'registry logout' $? 0
 else is 'registry endpoint' missing expected; fi
 "$L" rm -f registry >/dev/null
