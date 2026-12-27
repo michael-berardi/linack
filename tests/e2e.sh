@@ -261,7 +261,7 @@ is 'durable upper' "$("$L" exec durable cat /count | xargs)" 'run run'
 "$L" vm start recovery >/dev/null
 "$L" run --profile recovery -d --name writes "$I" sh -c 'echo saved >/before; sync; echo writing; while :; do dd if=/dev/zero of=/tmp/blob bs=65536 count=64 2>/dev/null && mv /tmp/blob /tmp/done; done' >/dev/null
 for _ in $(seq 80); do [ "$("$L" logs --profile recovery writes)" = writing ] && break; sleep .05; done
-pid=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["pid"])' "$LINACK_DATA_DIR/profiles/recovery/state.json")
+pid=$(/usr/bin/plutil -extract pid raw -o - "$LINACK_DATA_DIR/profiles/recovery/state.json")
 if ps -p "$pid" -o command= | grep -F '_vm-host' | grep -q '"name":"recovery"'; then
   sleep .2; kill -9 "$pid"; sleep .3
   "$L" vm start recovery >/dev/null
@@ -634,11 +634,12 @@ is 'migrated profile keeps container logs' "$("$L" logs mig-kept)" mig-log
 "$L" rm -f mig-kept >/dev/null
 "$L" volume create mig-vol >/dev/null
 mig_vdir="$LINACK_DATA_DIR/volumes/mig-vol"
-"$L" run --rm --cold -v "$mig_vdir:/v" "$I" sh -ec 'apk add -q e2fsprogs >/dev/null; mkdir /tmp/s; echo vol-ok >/tmp/s/f; ln /tmp/s/f /tmp/s/h; truncate -s 64M /v/data.ext; mke2fs -q -t ext2 -b 4096 -d /tmp/s /v/data.ext'
+"$L" run --rm --cold -v "$mig_vdir:/v" "$I" sh -ec 'apk add -q e2fsprogs >/dev/null; mkdir -p /tmp/s/a /tmp/s/b /tmp/s/lost+found; echo vol-ok >/tmp/s/a/f; ln /tmp/s/a/f /tmp/s/b/h; chown 123:456 /tmp/s/a/f; chmod 6750 /tmp/s/a/f; ln -s a/f /tmp/s/l; echo rescued >/tmp/s/lost+found/keep; truncate -s 16M /tmp/s/hole; truncate -s 64M /v/data.ext; mke2fs -q -t ext2 -b 4096 -d /tmp/s /v/data.ext'
 printf '1' >"$mig_vdir/.linux-volume"
 mkdir -p "$W/mig-vctx"; printf 'FROM %s\nVOLUME /vdata\n' "$I" >"$W/mig-vctx/Dockerfile"
 "$L" build -q -t mig-vol-img:1 "$W/mig-vctx" >/dev/null
-is 'volume disk migrated and preserves hardlink' "$("$L" run --rm -v mig-vol:/vdata mig-vol-img:1 sh -ec 'test "$(stat -c %i /vdata/f)" = "$(stat -c %i /vdata/h)"; cat /vdata/f')" vol-ok
+is 'volume disk migrated and preserves hardlink' "$("$L" run --rm -v mig-vol:/vdata mig-vol-img:1 sh -ec 'test "$(stat -c %i /vdata/a/f)" = "$(stat -c %i /vdata/b/h)"; cat /vdata/l')" vol-ok
+is "migration keeps ownership, modes, sparse files and recovered data" "$("$L" run --rm -v mig-vol:/vdata mig-vol-img:1 sh -ec 'cd /vdata; stat -c %u:%g:%a b/h; stat -c %s:%b hole; cat lost+found/keep')" "$(printf '123:456:6750\n16777216:0\nrescued')"
 is 'volume disk now has journal' "$(clack -e 'let f=std::fs::File::open(std::env::args()[1].as_str()).unwrap(); let mut sb=vec![0u8;1024]; f.read_exact_at(&mut sb,1024).unwrap(); println!("{}", (sb[92]&4)!=0);' -- "$mig_vdir/data.ext")" true
 "$L" volume rm mig-vol >/dev/null; "$L" rmi mig-vol-img:1 >/dev/null
 "$L" vm stop >/dev/null

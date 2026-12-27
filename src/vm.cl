@@ -90,13 +90,13 @@ pub fn default_shape() -> Shape {
     }
 }
 
-pub fn disk_needs_journal(path: &str) -> bool {
-    let Ok(f) = std::fs::File::open(path) else { return false; };
+fn disk_journal(path: &str) -> Option<bool> {
+    let Ok(f) = std::fs::File::open(path) else { return None; };
     let mut sb = vec![0u8; 1024];
-    if f.read_exact_at(&mut sb, 1024).is_err() { return false; }
+    if f.read_exact_at(&mut sb, 1024).is_err() { return None; }
     let magic = (sb[56] as u16) | ((sb[57] as u16) << 8);
     let compat = (sb[92] as u32) | ((sb[93] as u32) << 8) | ((sb[94] as u32) << 16) | ((sb[95] as u32) << 24);
-    magic == 0xef53 && (compat & 4) == 0
+    if magic == 0xef53 { Some((compat & 4) != 0) } else { None }
 }
 
 fn start(shape: &Shape, volumes: &Vec<Volume>, profile: &str, sockets:net::Sockets,lean:bool) -> Result<(), String> {
@@ -119,7 +119,7 @@ fn start(shape: &Shape, volumes: &Vec<Volume>, profile: &str, sockets:net::Socke
     let warm_vols=!profile.is_empty();
     let disk=format!("{}/containers.ext",profile_dir(profile));
     let fresh=warm_vols && !util::exists(disk.as_str());
-    let migrate=warm_vols && !fresh && disk_needs_journal(disk.as_str());
+    let migrate=warm_vols && !fresh && disk_journal(disk.as_str()) == Some(false);
     let attach=if fresh {format!("{}.new",disk)} else if migrate {format!("{}.migrating",disk)} else {disk.clone()};
     if fresh || migrate {
         let _=std::fs::remove_file(attach.as_str());
@@ -196,12 +196,13 @@ fn start(shape: &Shape, volumes: &Vec<Volume>, profile: &str, sockets:net::Socke
             let ended = unsafe {
                 lk_vm_running()
             } == 0;
-            if ended || since.elapsed().as_secs() >= 30 {
+            let timeout = if migrate { 300 } else { 30 };
+            if ended || since.elapsed().as_secs() >= timeout {
                 let said = std::fs::read_to_string(console.as_str()).unwrap_or(String::new());
                 result = Err(format!("the microVM {}. Its console said:\n{}", if ended {
                     "ended while it started"
                 } else {
-                    "did not answer within 30 seconds"
+                    "timed out waiting for the guest"
                 }, said));
                 unsafe {
                     lk_vm_stop();
@@ -217,7 +218,7 @@ fn start(shape: &Shape, volumes: &Vec<Volume>, profile: &str, sockets:net::Socke
     }
     let _ = std::fs::remove_file(console.as_str());
     if fresh || migrate {
-        if result.is_ok() && (!migrate || !disk_needs_journal(attach.as_str())) {
+        if result.is_ok() && (!migrate || disk_journal(attach.as_str()) == Some(true)) {
             std::fs::rename(attach.as_str(),disk.as_str()).map_err(|e|format!("cannot save profile disk: {}",e))?;
         } else {
             let _=std::fs::remove_file(attach.as_str());
@@ -459,7 +460,8 @@ pub fn start_warm(name: &str, shape: &Shape, on_demand: bool) -> Result<Session,
         }
     };
     let since = std::time::Instant::now();
-    while since.elapsed().as_secs() < 40 {
+    let timeout = if disk_journal(format!("{}/containers.ext", dir).as_str()) == Some(false) { 310 } else { 40 };
+    while since.elapsed().as_secs() < timeout {
         if up(name, on_demand) {
             return Ok(Session {
                 profile: name.to_string()
@@ -493,7 +495,7 @@ pub fn start_warm(name: &str, shape: &Shape, on_demand: bool) -> Result<Session,
         std::time::sleep_ms(5);
     }
     let _ = child.kill();
-    Err("the microVM did not start within 40 seconds".to_string())
+    Err("the microVM did not start before the start timeout".to_string())
 }
 
 fn up(name: &str, on_demand: bool) -> bool {
@@ -1060,9 +1062,11 @@ fn unjournaled_ext_disk_is_detected() {
     let mut b = vec![0u8; 4096];
     b[1024 + 56] = 0x53; b[1024 + 57] = 0xef; // ext magic, compat=0
     std::fs::File::create(p_old.as_str()).unwrap().write_all(&b).unwrap();
-    assert!(disk_needs_journal(p_old.as_str()));
+    assert_eq!(disk_journal(p_old.as_str()), Some(false));
     b[1024 + 92] = 4; // HAS_JOURNAL
     std::fs::File::create(p_new.as_str()).unwrap().write_all(&b).unwrap();
-    assert!(!disk_needs_journal(p_new.as_str()));
+    assert_eq!(disk_journal(p_new.as_str()), Some(true));
+    std::fs::write(p_new.as_str(), b"truncated").unwrap();
+    assert_eq!(disk_journal(p_new.as_str()), None);
     let _ = std::fs::remove_dir_all(std::path::Path::new(dir.as_str()));
 }

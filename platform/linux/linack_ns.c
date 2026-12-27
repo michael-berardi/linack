@@ -1861,8 +1861,6 @@ static int disk_has_journal(int fd) {
     if (magic != 0xef53) return -1;
     return (compat & 4) ? 1 : 0;
 }
-struct mig_link { u64 dev, ino; char *rel; struct mig_link *next; };
-static struct mig_link *mig_links[1024];
 static int mig_copy_xattrs(int src, int dst) {
     static char names[65536], val[65536];
     i64 n = SC(13, src, names, sizeof names, 0, 0);
@@ -1873,11 +1871,37 @@ static int mig_copy_xattrs(int src, int dst) {
         i64 sz = SC(10, src, key, val, sizeof val, 0);
         if (sz < 0) return -1;
         i64 r = SC(7, dst, key, val, sz, 0);
-        if (r < 0 && r != -95) return -1;
+        if (r < 0) return -1;
     }
     return 0;
 }
-static int mig_copy_dir(int dst_root, int sdir, int ddir, const char *rel, u64 *copied) {
+// Restore ownership before modes and capabilities: chown clears set-id bits
+// and security.capability. A partial metadata copy is not a successful move.
+static int mig_metadata(int src, int dst, const struct st *s) {
+    struct ts times[2] = {{s->atime, (i64)s->atn}, {s->mtime, (i64)s->mtn}};
+    if (SC(55, dst, s->uid, s->gid, 0, 0) || SC(52, dst, s->mode & 07777, 0, 0, 0) ||
+        mig_copy_xattrs(src, dst) || SC(88, dst, NULL, times, 0, 0)) return -1;
+    return 0;
+}
+// Both ends are ext filesystems. Preserve holes rather than filling the new
+// filesystem with zeroes, including a trailing hole or an entirely sparse file.
+static int mig_file(int src, int dst, i64 size) {
+    static u8 buf[FRAME];
+    for (i64 off = 0; off < size;) {
+        i64 data = SC(62, src, off, 3, 0, 0); // SEEK_DATA
+        if (data == -6) break; // ENXIO: no data past this offset
+        if (data < off) return -1;
+        i64 end = SC(62, src, data, 4, 0, 0); // SEEK_HOLE
+        if (end <= data || end > size || SC(62, src, data, 0, 0, 0) != data || SC(62, dst, data, 0, 0, 0) != data) return -1;
+        for (off = data; off < end;) {
+            i64 n = read_(src, buf, end - off < FRAME ? end - off : FRAME);
+            if (n <= 0 || write_all(dst, buf, n)) return -1;
+            off += n;
+        }
+    }
+    return SC(46, dst, size, 0, 0, 0) ? -1 : 0;
+}
+static int mig_copy_dir(int dst_root, int sdir, int ddir, const char *rel) {
     u8 *buf = alloc(8192);
     i64 n;
     while ((n = SC(61, sdir, buf, 8192, 0, 0)) > 0) {
@@ -1885,86 +1909,47 @@ static int mig_copy_dir(int dst_root, int sdir, int ddir, const char *rel, u64 *
             struct dent *e = (struct dent *)(buf + at);
             at += e->len;
             if (eq(e->name, ".") || eq(e->name, "..")) continue;
-            if (!*rel && eq(e->name, "lost+found")) continue;
             u64 mark = used;
             struct st s;
             if (statat(sdir, e->name, &s, NOFOLLOW) < 0) return -1;
             u32 kind = s.mode & S_IFMT;
-            u32 mode = s.mode & 07777;
-            struct ts times[2] = {{s.atime, (i64)s.atn}, {s.mtime, (i64)s.mtn}};
-            char *child_rel = *rel ? cat(rel, "/", e->name, NULL) : cat(e->name, NULL);
-            if (kind == S_IFDIR) {
-                i64 r = SC(34, ddir, e->name, mode & 0777, 0, 0);
-                if (r < 0 && r != -EEXIST) return -1;
-                int sf = (int)openat_(sdir, e->name, O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW, 0);
-                int df = (int)openat_(ddir, e->name, O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW, 0);
-                if (sf < 0 || df < 0) { close_(sf); close_(df); return -1; }
-                if (mig_copy_dir(dst_root, sf, df, child_rel, copied) < 0) { close_(sf); close_(df); return -1; }
-                if (mig_copy_xattrs(sf, df) < 0) { close_(sf); close_(df); return -1; }
-                SC(55, df, s.uid, s.gid, 0, 0);
-                SC(52, df, mode, 0, 0, 0);
-                SC(88, df, NULL, times, 0, 0);
-                close_(sf); close_(df);
-                (*copied)++;
-            } else if (kind == S_IFLNK) {
-                char *lnk = alloc(4097);
-                i64 l = SC(78, sdir, e->name, lnk, 4096, 0);
-                if (l < 0) return -1;
-                lnk[l] = 0;
-                if (SC(36, lnk, ddir, e->name, 0, 0) < 0) return -1;
-                SC(54, ddir, e->name, s.uid, s.gid, NOFOLLOW);
-                SC(88, ddir, e->name, times, NOFOLLOW, 0);
-                (*copied)++;
-            } else if (kind == S_IFREG) {
-                int linked = 0;
-                if (s.nlink > 1) {
-                    struct mig_link **bkt = &mig_links[(s.ino ^ s.dev) & 1023];
-                    for (struct mig_link *x = *bkt; x; x = x->next) {
-                        if (x->ino == s.ino && x->dev == s.dev) {
-                            if (SC(37, dst_root, x->rel, ddir, e->name, 0) < 0) return -1;
-                            linked = 1;
-                            break;
-                        }
-                    }
-                    if (!linked) {
-                        int sf = (int)openat_(sdir, e->name, O_CLOEXEC | O_NOFOLLOW, 0);
-                        int df = (int)openat_(ddir, e->name, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
-                        if (sf < 0 || df < 0) { close_(sf); close_(df); return -1; }
-                        static u8 fb[FRAME]; i64 k;
-                        while ((k = read_(sf, fb, FRAME)) > 0) if (write_all(df, fb, (u64)k)) { close_(sf); close_(df); return -1; }
-                        if (k < 0 || mig_copy_xattrs(sf, df) < 0) { close_(sf); close_(df); return -1; }
-                        SC(55, df, s.uid, s.gid, 0, 0);
-                        SC(52, df, mode, 0, 0, 0);
-                        SC(88, df, NULL, times, 0, 0);
-                        close_(sf); close_(df);
-                        // Persist hardlink target in arena beyond this iteration's mark
-                        u64 rlen = strlen(child_rel) + 1;
-                        struct mig_link *node = (struct mig_link *)(void *)alloc(sizeof(*node) + rlen);
-                        node->dev = s.dev; node->ino = s.ino; node->rel = (char *)(node + 1);
-                        memcpy(node->rel, child_rel, rlen);
-                        node->next = *bkt; *bkt = node;
-                        (*copied)++;
-                        continue; // keep node in arena
-                    }
-                } else {
-                    int sf = (int)openat_(sdir, e->name, O_CLOEXEC | O_NOFOLLOW, 0);
-                    int df = (int)openat_(ddir, e->name, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
-                    if (sf < 0 || df < 0) { close_(sf); close_(df); return -1; }
-                    static u8 fb[FRAME]; i64 k;
-                    while ((k = read_(sf, fb, FRAME)) > 0) if (write_all(df, fb, (u64)k)) { close_(sf); close_(df); return -1; }
-                    if (k < 0 || mig_copy_xattrs(sf, df) < 0) { close_(sf); close_(df); return -1; }
-                    SC(55, df, s.uid, s.gid, 0, 0);
-                    SC(52, df, mode, 0, 0, 0);
-                    SC(88, df, NULL, times, 0, 0);
-                    close_(sf); close_(df);
+            char *child = *rel ? cat(rel, "/", e->name, NULL) : cat(e->name, NULL);
+            if (kind != S_IFDIR && s.nlink > 1) {
+                // Like layer export, keep records above the scratch arena so
+                // rewinding after a recursive directory cannot invalidate them.
+                struct seen **b = &seen_list[(s.ino ^ s.dev) & 1023], *x = *b;
+                while (x && (x->ino != s.ino || x->dev != s.dev)) x = x->next;
+                if (x) {
+                    if (SC(37, dst_root, x->path, ddir, e->name, 0)) return -1;
+                    used = mark; continue;
                 }
-                (*copied)++;
+                x = remember_link(child); x->ino = s.ino; x->dev = s.dev; x->next = *b; *b = x;
+            }
+            if (kind == S_IFDIR || kind == S_IFREG) {
+                int dir = kind == S_IFDIR;
+                if (dir && SC(34, ddir, e->name, 0700, 0, 0)) return -1;
+                int flags = O_CLOEXEC | O_NOFOLLOW;
+                int sf = (int)openat_(sdir, e->name, flags | (dir ? O_DIRECTORY : 0), 0);
+                int df = (int)openat_(ddir, e->name, flags | (dir ? O_DIRECTORY : O_WRONLY | O_CREAT | O_EXCL), 0600);
+                int rc = -1;
+                if (sf >= 0 && df >= 0) {
+                    rc = dir ? mig_copy_dir(dst_root, sf, df, child) : mig_file(sf, df, s.size);
+                    if (!rc) rc = mig_metadata(sf, df, &s);
+                }
+                close_(sf); close_(df);
+                if (rc) return -1;
             } else {
-                if (SC(33, ddir, e->name, s.mode, s.rdev, 0) < 0) return -1;
-                SC(54, ddir, e->name, s.uid, s.gid, NOFOLLOW);
-                SC(53, ddir, e->name, mode, 0, 0);
-                SC(88, ddir, e->name, times, NOFOLLOW, 0);
-                (*copied)++;
+                if (kind == S_IFLNK) {
+                    char *link = alloc(4097);
+                    i64 l = SC(78, sdir, e->name, link, 4096, 0);
+                    if (l < 0 || l >= 4096) return -1;
+                    link[l] = 0;
+                    if (SC(36, link, ddir, e->name, 0, 0)) return -1;
+                } else if (SC(33, ddir, e->name, s.mode, s.rdev, 0)) return -1;
+                struct ts times[2] = {{s.atime, (i64)s.atn}, {s.mtime, (i64)s.mtn}};
+                if (SC(54, ddir, e->name, s.uid, s.gid, NOFOLLOW) ||
+                    (kind != S_IFLNK && SC(53, ddir, e->name, s.mode & 07777, 0, 0)) ||
+                    SC(88, ddir, e->name, times, NOFOLLOW, 0)) return -1;
             }
             used = mark;
         }
@@ -1999,16 +1984,14 @@ static int migrate_ext_mounts(const char *old_dev, const char *new_dev, int new_
     }
     int sfd = (int)open_(old_mnt, O_DIRECTORY | O_CLOEXEC, 0);
     int dfd = (int)open_(new_mnt, O_DIRECTORY | O_CLOEXEC, 0);
-    memset(mig_links, 0, sizeof mig_links);
-    u64 copied = 0;
-    int rc = (sfd >= 0 && dfd >= 0) ? mig_copy_dir(dfd, sfd, dfd, "", &copied) : -1;
-    if (rc == 0) {
+    u64 scratch = used, saved_limit = limit;
+    memset(seen_list, 0, sizeof seen_list);
+    int rc = (sfd >= 0 && dfd >= 0) ? mig_copy_dir(dfd, sfd, dfd, "") : -1;
+    used = scratch; limit = saved_limit;
+    memset(seen_list, 0, sizeof seen_list);
+    if (!rc) {
         struct st rs;
-        if (!statat(sfd, "", &rs, EMPTY_PATH)) {
-            SC(55, dfd, rs.uid, rs.gid, 0, 0);
-            SC(52, dfd, rs.mode & 07777, 0, 0, 0);
-        }
-        if (SC(267, dfd, 0, 0, 0, 0)) rc = -1;
+        if (statat(sfd, "", &rs, EMPTY_PATH) || mig_metadata(sfd, dfd, &rs) || SC(267, dfd, 0, 0, 0, 0)) rc = -1;
     }
     close_(sfd); close_(dfd);
     if (SC(39, new_mnt, 0, 0, 0, 0)) rc = -1;
