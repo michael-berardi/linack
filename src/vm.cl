@@ -725,7 +725,14 @@ fn shutdown() {
     let fd=dial();
     if fd>=0 {
         client::Request::new("shutdown").send(fd);
-        let _=client::next_frame(fd); util::close_fd(fd);
+        let ack=client::next_frame(fd); util::close_fd(fd);
+        if let Some((b'X',_))=ack {
+            for _ in 0..200 {
+                if unsafe {lk_vm_running()}==0 {return;}
+                std::time::sleep_ms(10);
+            }
+        }
+        eprintln!("linack: guest power-off not confirmed; stopping VM");
     }
     unsafe {lk_vm_stop();}
 }

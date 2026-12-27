@@ -249,6 +249,21 @@ has 'durable listing' "$("$L" ps -aq)" durable
 is 'durable log' "$("$L" logs durable)" log
 "$L" start durable >/dev/null
 is 'durable upper' "$("$L" exec durable cat /count | xargs)" 'run run'
+# Only kill the VM we created under a new private profile.
+"$L" vm start recovery >/dev/null
+"$L" run --profile recovery -d --name writes "$I" sh -c 'echo saved >/before; sync; echo writing; while :; do dd if=/dev/zero of=/tmp/blob bs=65536 count=64 2>/dev/null && mv /tmp/blob /tmp/done; done' >/dev/null
+for _ in $(seq 80); do [ "$("$L" logs --profile recovery writes)" = writing ] && break; sleep .05; done
+pid=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["pid"])' "$LINACK_DATA_DIR/profiles/recovery/state.json")
+if ps -p "$pid" -o command= | grep -F '_vm-host' | grep -q '"name":"recovery"'; then
+  sleep .2; kill -9 "$pid"; sleep .3
+  "$L" vm start recovery >/dev/null
+  has 'journal replay after SIGKILL during writes' "$("$L" exec --profile recovery --vm dmesg)" 'EXT4-fs (vdc): recovery complete'
+  has 'recovered process state' "$("$L" ps --profile recovery -a)" 'exited 137'
+  "$L" cp --profile recovery writes:/before "$W/recovered"; is 'synced data survived' "$(cat "$W/recovered")" saved
+else is 'recovery VM PID' missing expected; fi
+"$L" vm stop recovery >/dev/null; "$L" vm start recovery >/dev/null
+is 'guest poweroff unmounts cleanly' "$("$L" exec --profile recovery --vm dmesg | grep -c 'EXT4-fs (vdc): recovery complete')" 0
+"$L" vm delete recovery >/dev/null
 "$L" rm -f durable resume-me stay-down >/dev/null
 "$L" volume rm durable-volume >/dev/null
 "$L" vm stop >/dev/null

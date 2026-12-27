@@ -1651,31 +1651,34 @@ static void wait_net(void) {
 static char mounted_tags[64][65]; static int nmounted_tags;
 // Sparse ext filesystem for Linux ownership, hard links and case-sensitive
 // names on named volumes. Fixed layout: 32 groups, 4 KiB blocks, 8192
-// 256-byte inodes/group. No journal or optional features. Only initialize
+// 256-byte inodes/group. A 16 MiB internal JBD2 journal in group zero. Only initialize
 // a new, exclusive file. Existing images are never reformatted.
 static int block_write(int fd, u32 index, void *page) {
     return SC(68,fd,page,4096,(u64)index*4096,0)!=4096;
 }
 static int format_volume(int fd, int block_device) {
     enum { groups=32, blocks=32768, inodes=8192, first=4+inodes/16 };
+    // 12 direct, 1024 indirect and 3060 doubly indirect data blocks.
+    enum { journal=first+1, count=4096, indirect=journal+count, extra=count+5 };
     static u8 sb[4096], desc[4096], buf[4096];
+    memset(sb,0,sizeof sb); memset(desc,0,sizeof desc);
     if (!block_device && SC(46,fd,(u64)groups*blocks*4096,0,0,0)) return -1;
     u32 *s=(void *)sb;
-    s[0]=groups*inodes; s[1]=groups*blocks; s[3]=groups*(blocks-first)-1; s[4]=groups*inodes-10;
+    s[0]=groups*inodes; s[1]=groups*blocks; s[3]=groups*(blocks-first)-1-extra; s[4]=groups*inodes-10;
     s[6]=s[7]=2; s[8]=s[9]=blocks; s[10]=inodes; s[12]=now_s();
     s[13]=0xffff0000; s[14]=0x1ef53; s[15]=1; s[16]=now_s(); s[19]=1; s[21]=11; s[22]=256;
-    s[24]=2; s[25]=2; SC(278,s+26,16,0,0,0);
+    s[23]=4; s[56]=8; s[24]=2; s[25]=2; SC(278,s+26,16,0,0,0);
     for (int g=0; g<groups; g++) {
         u32 base=g*blocks, *d=(void *)(desc+g*32);
         d[0]=base+2; d[1]=base+3; d[2]=base+4;
-        d[3]=(blocks-first-!g) | ((inodes-(g?0:10))<<16); d[4]=!g;
+        d[3]=(blocks-first-(g?0:1+extra)) | ((inodes-(g?0:10))<<16); d[4]=!g;
     }
     for (int g=0; g<groups; g++) {
         u32 base=g*blocks; s[22]=256 | (g<<16);
         if (g && block_write(fd,base,sb)) return -1;
         if (block_write(fd,base+1,desc)) return -1;
         memset(buf,0,sizeof buf);
-        for (int i=0; i<first+!g; i++) buf[i/8]|=1<<(i%8);
+        for (int i=0; i<first+(g?0:1+extra); i++) buf[i/8]|=1<<(i%8);
         if (block_write(fd,base+2,buf)) return -1;
         memset(buf,0,sizeof buf); memset(buf+inodes/8,255,4096-inodes/8);
         if (!g) { buf[0]=255; buf[1]=3; }
@@ -1683,7 +1686,27 @@ static int format_volume(int fd, int block_device) {
     }
     memset(buf,0,sizeof buf); u32 *inode=(void *)(buf+256);
     inode[0]=0040755; inode[1]=4096; inode[2]=inode[3]=inode[4]=now_s(); inode[6]=2<<16; inode[7]=8; inode[10]=first;
+    u32 *j=(void *)(buf+7*256); // inode 8
+    j[0]=0100600; j[1]=count*4096; j[2]=j[3]=j[4]=now_s(); j[6]=1<<16; j[7]=extra*8;
+    for (int i=0;i<12;i++) j[10+i]=journal+i;
+    j[22]=indirect; j[23]=indirect+1;
     if (block_write(fd,4,buf)) return -1;
+    u32 *p=(void *)buf;
+    for (int i=0;i<1024;i++) p[i]=journal+12+i;
+    if (block_write(fd,indirect,buf)) return -1;
+    memset(buf,0,sizeof buf);
+    for (int i=0;i<3;i++) p[i]=indirect+2+i;
+    if (block_write(fd,indirect+1,buf)) return -1;
+    for (int i=0;i<3;i++) {
+        for (int k=0;k<1024;k++) {int n=1036+1024*i+k;p[k]=n<count?journal+n:0;}
+        if (block_write(fd,indirect+2+i,buf)) return -1;
+    }
+    // A clean journal superblock, all fields in network byte order.
+    memset(buf,0,sizeof buf);
+    p[0]=__builtin_bswap32(0xc03b3998);p[1]=__builtin_bswap32(4);
+    p[3]=p[4]=__builtin_bswap32(count);p[5]=p[6]=p[16]=__builtin_bswap32(1);
+    memcpy(p+12,s+26,16);
+    if (block_write(fd,journal,buf)) return -1;
     memset(buf,0,sizeof buf); u32 *dir=(void *)buf;
     dir[0]=2; dir[1]=0x0201000c; dir[2]='.'; dir[3]=2; dir[4]=0x02020ff4; dir[5]=0x2e2e;
     if (block_write(fd,first,buf)) return -1;
@@ -2334,7 +2357,12 @@ static void serve(void) {
     if (eq(q.op,"shutdown")) {
         spill_text("/run/shutdown","");
         for (int i=0; i<400 && sweep(0,i==0 ? 15 : i>=100 ? SIGKILL : 0); i++) sleep_ms(10);
-        SC(81,0,0,0,0,0); SC(39,"/run/c",0,0,0,0); frame_exit(0); leave();
+        SC(81,0,0,0,0,0);
+        i64 rc=SC(39,"/run/c",0,0,0,0);
+        if (rc && rc!=-22 && rc!=-ENOENT) fatal("profile disk still busy at shutdown");
+        frame_exit(0);
+        // Linux selects the firmware mechanism (PSCI on VZ arm64).
+        SC(142,0xfee1dead,672274793,0x4321fedc,0,0); leave();
     }
     if (eq(q.op,"sync")) { SC(81,0,0,0,0,0); frame_exit(0); leave(); }
     if (eq(q.op, "ping")) { char *up = slurp("/run/boot-ms", 32, NULL), *ip = slurp("/run/net-ready", 64, NULL); frame_text('O', cat(up ? up : "", "\t", ip ? ip : "", NULL)); frame_exit(0); leave(); }
