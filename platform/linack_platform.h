@@ -411,4 +411,24 @@ static const char lk_agent_sha256[] =
 ;
 void lk_agent_bytes(ClackVec *out) { clack_vec_clear(out); clack_vec_reserve(out, sizeof lk_agent); memcpy(out->data, lk_agent, sizeof lk_agent); out->len = sizeof lk_agent; }
 ClackString lk_agent_sha(void) { return clack_str_from_cstr(lk_agent_sha256); }
+int64_t lk_lz4_compress_raw(const uint8_t *src, int64_t src_len, uint8_t *dst, int64_t dst_cap);
+int64_t lk_lz4_decompress_raw(const uint8_t *src, int64_t src_len, uint8_t *dst, int64_t dst_cap);
+int64_t lk_lz4_compress(const ClackVec *src, ClackVec *dst) {
+    clack_vec_clear(dst);
+    if (src->len < 64) return 0;
+    size_t cap = src->len - (src->len / 16) - 1;
+    if (cap < 1) return 0;
+    clack_vec_reserve(dst, cap);
+    int64_t n = lk_lz4_compress_raw(src->data, (int64_t)src->len, dst->data, (int64_t)cap);
+    if (n > 0) dst->len = (size_t)n;
+    return n;
+}
+int64_t lk_lz4_decompress(const ClackVec *src, ClackVec *dst, int64_t want) {
+    clack_vec_clear(dst);
+    if (want < 0) return -1;
+    clack_vec_reserve(dst, (size_t)want);
+    int64_t n = lk_lz4_decompress_raw(src->data, (int64_t)src->len, dst->data, want);
+    if (n == want) { dst->len = (size_t)n; return n; }
+    return -1;
+}
 #endif

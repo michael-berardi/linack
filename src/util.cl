@@ -69,6 +69,10 @@ extern "C" {
     fn lk_agent_bytes(out: &mut Vec<u8>);
     #[axiom]
     fn lk_agent_sha() -> String;
+    #[axiom]
+    fn lk_lz4_compress(src: &Vec<u8>, dst: &mut Vec<u8>) -> i64;
+    #[axiom]
+    fn lk_lz4_decompress(src: &Vec<u8>, dst: &mut Vec<u8>, want: i64) -> i64;
 }
 
 pub fn read_some(fd: i64, out: &mut Vec<u8>, max: i64) -> i64 {
@@ -240,6 +244,12 @@ pub fn agent() -> Vec<u8> {
     } v
 }
 
+pub fn lz4_compress(src: &Vec<u8>, dst: &mut Vec<u8>) -> i64 {
+    unsafe { lk_lz4_compress(src, dst) }
+}
+pub fn lz4_decompress(src: &Vec<u8>, dst: &mut Vec<u8>, want: i64) -> i64 {
+    unsafe { lk_lz4_decompress(src, dst, want) }
+}
 pub fn agent_sha256() -> String {
     unsafe { lk_agent_sha() }
 }

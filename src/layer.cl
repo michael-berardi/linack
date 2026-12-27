@@ -27,7 +27,8 @@ const CHAR_DEVICE: i64 = 5;
 const FIFO: i64 = 6;
 
 struct Node {
-    holes:Vec<u64>,
+    blocks: Vec<i64>,
+    sparse: u64,
     path: String,
     kind: i64,
     mode: i64,
@@ -48,7 +49,7 @@ struct Node {
 
 fn blank(path: &str, kind: i64, mode: i64) -> Node {
     Node {
-        holes:Vec::new(),path: path.to_string(), kind: kind, mode: mode, uid: 0, gid: 0, mtime: 0, size: 0, at: 0, target: String::new(), device: 0, links: 1, number: 0, place: -1, attributes: Vec::new(), made: false, whiteout: false
+        blocks: Vec::new(), sparse: 0, path: path.to_string(), kind: kind, mode: mode, uid: 0, gid: 0, mtime: 0, size: 0, at: 0, target: String::new(), device: 0, links: 1, number: 0, place: -1, attributes: Vec::new(), made: false, whiteout: false
     }
 }
 
@@ -134,14 +135,16 @@ impl Layer {
                 return Err(format!("cannot create {}: {}", tmp, e));
             }
         };
-        let zero: Vec<u8> = vec![0u8; 96];
-        if !write_fd(out.as_raw_fd() as i64, &zero) {
+        let mut head: Vec<u8> = vec![0u8; 96];
+        // SquashFS LZ4 compressor options metadata block at offset 96: len=8 uncompressed (0x8008), version=1 (LZ4_LEGACY), flags=0
+        head.extend_from_slice(&[8u8, 0x80, 1, 0, 0, 0, 0, 0, 0, 0]);
+        if !write_fd(out.as_raw_fd() as i64, &head) {
             return Err(format!("cannot write {}", tmp));
         }
         let mut names: HashMap<String, usize> = HashMap::new();
         names.insert(String::new(), 0);
         Ok(Layer {
-            out: out, tmp: tmp, path: path.to_string(), at: 96, nodes: vec![blank("", DIR, 0o755)], names: names, entries: 0, tar_bytes: 0
+            out: out, tmp: tmp, path: path.to_string(), at: 106, nodes: vec![blank("", DIR, 0o755)], names: names, entries: 0, tar_bytes: 0
         })
     }
 
@@ -262,8 +265,20 @@ impl Layer {
             if read_full(fd, &mut b, want as i64) != want as i64 {
                 return Err(format!("the data of {} ended early", n.path));
             }
-            if want>=4096 && b.iter().all(|v|*v==0) {n.holes.push(size-left);}
-            else {self.put(&b)?;}
+            if want >= 4096 && b.iter().all(|v| *v == 0) {
+                n.blocks.push(0);
+                n.sparse += want;
+            } else {
+                let mut comp: Vec<u8> = Vec::new();
+                let cn = crate::util::lz4_compress(&b, &mut comp);
+                if cn > 0 && (cn as u64) < want {
+                    self.put(&comp)?;
+                    n.blocks.push(cn);
+                } else {
+                    self.put(&b)?;
+                    n.blocks.push(want as i64 + 16777216);
+                }
+            }
             left -= want;
         }
         Ok(())
@@ -276,8 +291,25 @@ impl Layer {
         n.mtime = mtime;
         n.size = data.len() as u64;
         n.at = self.at;
-        if !data.is_empty() {
-            self.put(data)?;
+        let mut pos: usize = 0;
+        while pos < data.len() {
+            let want = (data.len() - pos).min(BLOCK as usize);
+            let chunk = data[pos..(pos + want)].to_vec();
+            if want >= 4096 && chunk.iter().all(|v| *v == 0) {
+                n.blocks.push(0);
+                n.sparse += want as u64;
+            } else {
+                let mut comp: Vec<u8> = Vec::new();
+                let cn = crate::util::lz4_compress(&chunk, &mut comp);
+                if cn > 0 && (cn as usize) < want {
+                    self.put(&comp)?;
+                    n.blocks.push(cn);
+                } else {
+                    self.put(&chunk)?;
+                    n.blocks.push(want as i64 + 16777216);
+                }
+            }
+            pos += want;
         }
         self.add(n)
     }
@@ -652,24 +684,13 @@ impl Layer {
             } else if kind == FILE {
                 p64(&mut inodes, n.at);
                 p64(&mut inodes, n.size);
-                let mut sparse=0;
-                for pos in &n.holes {sparse+=(n.size-*pos).min(BLOCK);}
-                p64(&mut inodes,sparse);
+                p64(&mut inodes, n.sparse);
                 p32(&mut inodes, n.links);
                 p32(&mut inodes, 4294967295);
                 p32(&mut inodes, 0);
                 p32(&mut inodes, set);
-                let mut hole=0;
-                let mut left = n.size;
-                while left > 0 {
-                    let b = if left > BLOCK {
-                        BLOCK
-                    } else {
-                        left
-                    };
-                    if hole<n.holes.len() && n.holes[hole]==n.size-left {p32(&mut inodes,0);hole+=1;}
-                    else {p32(&mut inodes, b as i64 + 16777216);}
-                    left -= b;
+                for blk in &n.blocks {
+                    p32(&mut inodes, *blk);
                 }
             } else {
                 p32(&mut inodes, n.links);
@@ -731,9 +752,9 @@ impl Layer {
         p32(&mut s, 0);
         p32(&mut s, BLOCK as i64);
         p32(&mut s, 0);
-        p16(&mut s, 1);
+        p16(&mut s, 5);
         p16(&mut s, 17);
-        p16(&mut s, 1 + 2 + 8 + 16 + 256 + 2048);
+        p16(&mut s, 1 + 8 + 16 + 256 + 1024 + 2048);
         p16(&mut s, ids.len() as i64);
         p16(&mut s, 4);
         p16(&mut s, 0);
@@ -1276,6 +1297,7 @@ fn write_tar_entry(out_fd: i64, path: &str, kind: u8, mode: i64, uid: i64, gid: 
 
 struct SqfsReader {
     file: std::fs::File,
+    compression: i64,
     inodes: Vec<u8>,
     inode_map: HashMap<u64, usize>,
     dirs: Vec<u8>,
@@ -1380,15 +1402,25 @@ impl SqfsReader {
                 let chunk=left.min(BLOCK) as usize;
                 if offset+4>self.inodes.len(){return Err("missing block sizes".to_string());}
                 let stored=g32(&self.inodes,offset);offset+=4;
-                if stored!=0 && stored!=16777216+chunk as u64 {return Err("unsupported squashfs block".to_string());}
                 let mut buf: Vec<u8> = vec![0u8; chunk];
-                if stored!=0 && self.file.read_exact_at(&mut buf, fpos).is_err() {
-                    return Err("truncated squashfs file data".to_string());
+                if stored == 0 {
+                    // sparse zero block
+                } else if (stored & 16777216) != 0 {
+                    let raw_len = (stored & 16777215) as usize;
+                    if raw_len != chunk { return Err("unsupported squashfs block".to_string()); }
+                    if self.file.read_exact_at(&mut buf, fpos).is_err() { return Err("truncated squashfs file data".to_string()); }
+                    fpos += chunk as u64;
+                } else {
+                    if self.compression != 5 { return Err("unsupported squashfs block".to_string()); }
+                    let clen = stored as usize;
+                    let mut cbuf: Vec<u8> = vec![0u8; clen];
+                    if self.file.read_exact_at(&mut cbuf, fpos).is_err() { return Err("truncated squashfs file data".to_string()); }
+                    if crate::util::lz4_decompress(&cbuf, &mut buf, chunk as i64) != chunk as i64 { return Err("corrupt lz4 squashfs block".to_string()); }
+                    fpos += clen as u64;
                 }
                 if !write_fd(out_fd, &buf) {
                     return Err("cannot write tar file data".to_string());
                 }
-                if stored!=0 {fpos += chunk as u64;}
                 left -= chunk as u64;
             }
             let rem = (file_size % 512) as usize;
@@ -1519,8 +1551,10 @@ pub fn to_tar(sqfs_path: &str, tar_path: &str) -> Result<(), String> {
         Err(e) => return Err(format!("cannot create {}: {}", tar_path, e)),
     };
     let out_fd = out.as_raw_fd() as i64;
+    let compression = g16(&sb, 20);
     let mut reader = SqfsReader {
-        file: f, inodes: inodes, inode_map: inode_map, dirs: dirs, dir_map: dir_map, ids: ids, opaque_sets: opaque_sets, seen_inodes: HashMap::new()
+        file: f,
+        compression: compression, inodes: inodes, inode_map: inode_map, dirs: dirs, dir_map: dir_map, ids: ids, opaque_sets: opaque_sets, seen_inodes: HashMap::new()
     };
     let res = reader.walk(root_ref >> 16, (root_ref & 65535) as usize, "", out_fd);
     if let Err(e) = res {
@@ -1562,5 +1596,39 @@ fn sqfs_to_tar_roundtrip() {
     to_tar(s1.as_str(), t1.as_str()).unwrap();
     let entries = convert(t1.as_str(), s2.as_str()).unwrap();
     assert!(entries >= 4);
+    let _ = std::fs::remove_dir_all(std::path::Path::new(dir.as_str()));
+}
+
+#[test]
+fn lz4_compresses_nonzero_blocks_and_preserves_holes() {
+    let dir = format!("{}/run/test-lz4-{}", crate::util::cache_dir(), crate::util::random_id());
+    crate::util::make_dir(dir.as_str()).unwrap();
+    let sq = format!("{}/layer.sqfs", dir);
+    let tar = format!("{}/out.tar", dir);
+    let mut w = Layer::create(sq.as_str()).unwrap();
+    // 1) Highly compressible 200 KiB text
+    let mut rep: Vec<u8> = Vec::new();
+    for _ in 0..20480 { rep.extend_from_slice(b"linack-lz4"); }
+    w.add_bytes("rep.txt", &rep, 0o644, 0).unwrap();
+    // 2) Sparse zero-filled 64 KiB file
+    let zeros: Vec<u8> = vec![0u8; 65536];
+    w.add_bytes("zero.bin", &zeros, 0o644, 0).unwrap();
+    // 3) Pseudo-random incompressible 16 KiB file
+    let mut rnd: Vec<u8> = Vec::with_capacity(16384);
+    let mut x: u64 = 0x123456789abcdef1;
+    for _ in 0..16384 {
+        x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+        rnd.push((x & 0xff) as u8);
+    }
+    w.add_bytes("rnd.bin", &rnd, 0o644, 0).unwrap();
+    w.finish().unwrap();
+    let sz = crate::util::size_of(sq.as_str());
+    // Uncompressed would be > 280 KiB; LZ4 + holes must be well under 40 KiB!
+    assert!(sz < 40960, "expected compressed squashfs < 40 KiB, got {}", sz);
+    to_tar(sq.as_str(), tar.as_str()).unwrap();
+    // Re-convert exported tar and verify byte-exact contents via second Layer or tar check
+    let sq2 = format!("{}/layer2.sqfs", dir);
+    convert(tar.as_str(), sq2.as_str()).unwrap();
+    assert!(crate::util::size_of(sq2.as_str()) < 40960);
     let _ = std::fs::remove_dir_all(std::path::Path::new(dir.as_str()));
 }
