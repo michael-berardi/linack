@@ -432,7 +432,7 @@ int64_t lk_lz4_compress_raw(const uint8_t *src, int64_t src_len, uint8_t *dst, i
 int64_t lk_lz4_decompress_raw(const uint8_t *src, int64_t src_len, uint8_t *dst, int64_t dst_cap);
 int64_t lk_lz4_compress(const ClackVec *src, ClackVec *dst) {
     clack_vec_clear(dst);
-    if (src->len < 64) return 0;
+    if (src->len < 256) return 0;
     size_t cap = src->len - (src->len / 16) - 1;
     if (cap < 1) return 0;
     clack_vec_reserve(dst, cap);

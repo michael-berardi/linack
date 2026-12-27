@@ -582,6 +582,7 @@ pub fn login(server: &str, user: &str, pass: &str) -> Result<String, String> {
 
 // ---- HTTP client ----
 
+#[derive(Clone)]
 struct Registry {
     base: String, path: String, auth: Vec<String>, allow_http: bool, cacert: String
 }
@@ -755,9 +756,6 @@ impl Registry {
         })
     }
 
-    fn blob(&self, digest: &str, to: &str) -> Result<(), String> {
-        boot::fetch_with(format!("{}/{}/blobs/{}", self.base, self.path, digest).as_str(), &self.auth, hex(digest)?.as_str(), to, self.allow_http, self.cacert.as_str())
-    }
 
     fn has_blob(&self, digest: &str) -> Result<bool, String> {
         let a = ask_http("HEAD", format!("{}/{}/blobs/{}", self.base, self.path, digest).as_str(), &self.auth, "", self.allow_http, self.cacert.as_str())?;
@@ -1032,6 +1030,30 @@ fn rejected(result:&Result<Image,String>) -> bool {
     match result { Err(e)=>e.contains("401") || e.starts_with("unauthorized"), Ok(_)=>false }
 }
 
+// Fetch the (usually very small) config concurrently with data layers. A
+// separate validation result is required before publishing an image record.
+fn fetch_config(reg: &Registry, digest: &str, name: &str, platform: &str, cancel: &AtomicBool) -> Result<Value, String> {
+    let id = hex(digest)?;
+    let config_path = util::partial(format!("{}/{}", util::blob_dir(), id).as_str());
+    boot::download(format!("{}/{}/blobs/{}",reg.base,reg.path,digest).as_str(),&reg.auth,id.as_str(),config_path.as_str(),reg.allow_http,reg.cacert.as_str(),cancel)?;
+    let config_text = std::fs::read_to_string(config_path.as_str());
+    let _ = std::fs::remove_file(config_path.as_str());
+    let config: Value = serde_json::from_str(config_text.map_err(|e|e.to_string())?.as_str()).map_err(|_| "invalid image configuration".to_string())?;
+    let os = config["os"].as_str().unwrap_or("").to_string();
+    if !os.is_empty() && os != "linux" {
+        return Err(format!("{} is for {}, not for linux", name, os));
+    }
+    let arch = config["architecture"].as_str().unwrap_or("").to_string();
+    if !arch.is_empty() && format!("linux/{}", arch) != platform {
+        return Err(format!("{} is for {}, not for {}", name, arch, platform));
+    }
+    let variant = config["variant"].as_str().unwrap_or("").to_string();
+    if arch == "arm64" && !variant.is_empty() && variant != "v8" {
+        return Err(format!("{} is for {}/{}, not for {}", name, arch, variant, platform));
+    }
+    Ok(config)
+}
+
 fn pull_once(name:&str, platform:&str, quiet:bool) -> Result<Image,String> {
     let r = Reference::parse(name)?;
     util::make_dir(util::blob_dir().as_str())?;
@@ -1062,23 +1084,6 @@ fn pull_once(name:&str, platform:&str, quiet:bool) -> Result<Image,String> {
     let Some(config_digest) = m["config"]["digest"].as_str().map(|s| s.to_string()) else {
         return Err("the registry sent a manifest of an old kind that is not supported".to_string());
     };
-    let config_path = util::partial(format!("{}/{}", util::blob_dir(), hex(config_digest.as_str())?).as_str());
-    reg.blob(config_digest.as_str(), config_path.as_str())?;
-    let config_text = std::fs::read_to_string(config_path.as_str());
-    let _ = std::fs::remove_file(config_path.as_str());
-    let config: Value = serde_json::from_str(config_text.map_err(|e|e.to_string())?.as_str()).map_err(|_| "invalid image configuration".to_string())?;
-    let os = config["os"].as_str().unwrap_or("").to_string();
-    if !os.is_empty() && os != "linux" {
-        return Err(format!("{} is for {}, not for linux", name, os));
-    }
-    let arch = config["architecture"].as_str().unwrap_or("").to_string();
-    if !arch.is_empty() && format!("linux/{}", arch) != platform {
-        return Err(format!("{} is for {}, not for {}", name, arch, platform));
-    }
-    let variant = config["variant"].as_str().unwrap_or("").to_string();
-    if arch == "arm64" && !variant.is_empty() && variant != "v8" {
-        return Err(format!("{} is for {}/{}, not for {}", name, arch, variant, platform));
-    }
     let mut digests: Vec<(String, String)> = Vec::new();
     let mut ids: Vec<String> = Vec::new();
     if let Some(list) = m["layers"].as_array() {
@@ -1088,9 +1093,19 @@ fn pull_once(name:&str, platform:&str, quiet:bool) -> Result<Image,String> {
             if !ids.contains(&id) { digests.push((digest, id.clone())); ids.push(id); }
         }
     }
+    if ids.is_empty() { return Err("image has no filesystem layers".to_string()); }
+    hex(config_digest.as_str())?;
+    let cancel=Arc::new(AtomicBool::new(false));
+    let registry=reg.clone();
+    let (image_name,plat,stop)=(name.to_string(),platform.to_string(),cancel.clone());
+    let config_job=std::thread::spawn(move || {
+        let result=fetch_config(&registry,config_digest.as_str(),image_name.as_str(),plat.as_str(),&stop);
+        if result.is_err() { stop.store(true,Ordering::SeqCst); }
+        result
+    });
     let lease = Lease::acquire(r.full().as_str(), &ids);
     let count=digests.len().min(3);digests.reverse();
-    let queue=Arc::new(Mutex::new(digests));let cancel=Arc::new(AtomicBool::new(false));
+    let queue=Arc::new(Mutex::new(digests));
     let mut jobs=Vec::new();
     for _ in 0..count {
         let queue=queue.clone();let cancel=cancel.clone();
@@ -1111,11 +1126,12 @@ fn pull_once(name:&str, platform:&str, quiet:bool) -> Result<Image,String> {
         let e=j.join().unwrap_or("a download stopped".to_string());
         if !e.is_empty() {failed=e;}
     }
+    let result=config_job.join().unwrap_or(Err("config download stopped".to_string()));
     if !failed.is_empty() {
         lease.release();
         return Err(failed);
     }
-    if ids.is_empty() { return Err("image has no filesystem layers".to_string()); }
+    let config=match result { Ok(c)=>c, Err(e)=>{ lease.release(); return Err(e); } };
     let image = Image {
         name: r.full(), platform: platform.to_string(), digest: top, layers: ids, settings: settings_of(&config), created: util::now(), built: false
     };

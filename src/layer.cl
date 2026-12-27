@@ -256,6 +256,7 @@ impl Layer {
         n.at = self.at;
         let mut left = size;
         let mut b: Vec<u8> = Vec::new();
+        let mut comp = Vec::new();
         while left > 0 {
             let want = if left > BLOCK {
                 BLOCK
@@ -269,7 +270,6 @@ impl Layer {
                 n.blocks.push(0);
                 n.sparse += want;
             } else {
-                let mut comp: Vec<u8> = Vec::new();
                 let cn = crate::util::lz4_compress(&b, &mut comp);
                 if cn > 0 && (cn as u64) < want {
                     self.put(&comp)?;
@@ -291,6 +291,7 @@ impl Layer {
         n.mtime = mtime;
         n.size = data.len() as u64;
         n.at = self.at;
+        let mut comp = Vec::new();
         let mut pos: usize = 0;
         while pos < data.len() {
             let want = (data.len() - pos).min(BLOCK as usize);
@@ -299,7 +300,6 @@ impl Layer {
                 n.blocks.push(0);
                 n.sparse += want as u64;
             } else {
-                let mut comp: Vec<u8> = Vec::new();
                 let cn = crate::util::lz4_compress(&chunk, &mut comp);
                 if cn > 0 && (cn as usize) < want {
                     self.put(&comp)?;

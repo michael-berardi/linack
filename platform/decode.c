@@ -42,8 +42,7 @@ static inline uint64_t lz4_rd64(const uint8_t *p) { uint64_t v; memcpy(&v, p, 8)
 // Returns compressed byte count (>0) if strictly <= dst_cap, else 0.
 int64_t lk_lz4_compress_raw(const uint8_t *src, int64_t src_len, uint8_t *dst, int64_t dst_cap) {
     if (src_len < 256 || dst_cap <= 0 || src_len > 1048576) return 0;
-    // 2048-entry 16-bit hash table (4 KiB): fits in L1 cache and is cheap to clear.
-    // Valid for blocks <= 128 KiB using 32-bit positions? Store (pos+1) in uint32_t[1024] (4 KiB).
+    // Store position + 1 in a 4 KiB table, reserving zero for unused slots.
     uint32_t table[1024];
     memset(table, 0, sizeof table);
     const uint8_t *ip = src + 1;
