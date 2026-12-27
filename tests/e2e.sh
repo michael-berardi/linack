@@ -78,6 +78,7 @@ is "warm container" "$("$L" run --rm $I echo warm)" warm
 is "40 concurrent runs (bounded batches)" "$({ for i in $(seq 40); do "$L" run --rm $I echo "$i" & if ((i%3==0)); then wait; fi; done; wait; } | sort -u | wc -l | tr -d ' ')" 40
 "$L" run -d --name box -p 127.0.0.1:18473:80 $I sh -c 'while :; do printf "HTTP/1.0 200 OK\r\n\r\nserved\n" | nc -l -p 80 >/dev/null; done' >/dev/null
 sleep 0.3
+is 'shared loopback namespace' "$("$L" run --rm --network container:box "$I" wget -qO- http://127.0.0.1)" served
 is "published port" "$(curl -s -m 5 --http1.0 http://127.0.0.1:18473/)" served
 is "exec in a container" "$("$L" exec box sh -c 'echo x >/made; cat /made')" x
 is "exec sets HOSTNAME" "$("$L" exec box sh -c 'echo $HOSTNAME')" box
@@ -489,7 +490,8 @@ if command -v docker >/dev/null; then
   is 'Docker CLI network filter' "$(d network ls --filter label=demo=yes --format '{{.Name}}')" http-net
   is 'Docker CLI volume create' "$(d volume create --label demo=yes http-vol)" http-vol
   d run -d --name api --network http-net --network-alias api-alias -v http-vol:/mnt -p 9090 "$I" sh -c 'echo ready; sleep 60' >/dev/null; is 'Docker CLI detached run' $? 0
-  has 'Docker CLI network members' "$(d network inspect http-net)" '10.89.'
+  is 'Docker network container mode' "$(d run --rm --network container:api "$I" readlink /proc/self/ns/net)" "$(d exec api readlink /proc/self/ns/net)"
+  has 'Docker CLI network members'  "$(d network inspect http-net)" '10.89.'
   is 'Docker CLI volume inspect' "$(d volume inspect http-vol --format '{{.Name}}')" http-vol
   is 'Docker CLI stats' "$(d stats --no-stream api --format '{{.PIDs}}')" 1
   has 'Docker CLI events' "$(d events --since 20s --until "$(($(date +%s)+1))" --filter container=api --format '{{.Action}}')" start

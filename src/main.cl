@@ -93,7 +93,7 @@ Options of run
   -d, --detach         keep running in the background --name NAME      name of the container
   -v HOST:GUEST[:ro]   share a folder or a file       -e NAME=VALUE    set a variable (--env-file FILE)
   -w FOLDER            start in this folder           -u USER[:GROUP]  run as this user
-  -p [IP:]PORT:PORT    open a port of the Mac         --network user | nat | none | NAME
+  -p [IP:]PORT:PORT    open a port of the Mac         --network user | nat | none | NAME | container:NAME
   --platform linux/arm64 | linux/amd64
   --cpus N  --memory SIZE                             --entrypoint PROGRAM
   --hostname NAME  --pull always|missing|never        --rm             remove after exit
@@ -233,7 +233,7 @@ fn shape_of(a: &Args) -> Result<Shape, String> {
             s.net = "none".to_string();
         } "nat" => {
             s.net = "nat".to_string();
-        } "user" | "bridge" | "default" => {} n => {
+        } "user" | "bridge" | "default" => {} n if n.starts_with("container:") && util::plain_name(&n[10..]) => {} n => {
             resource("network", n, false)?;
         }
     }
@@ -457,8 +457,12 @@ fn run(args: &[String]) -> Result<i32, String> {
             volumes.push(volume(format!("{}{}:{}:{}", prefix, src, dst, if ro {"ro"} else {"rw"}).as_str())?);
         }
     }
-    let mut networks = Vec::new();
+    let mut networks = Vec::new();let mut peer=String::new();
     for n in a.all("--network", "--net") {
+        if let Some(name)=n.strip_prefix("container:") {
+            if !util::plain_name(name) || a.all("--network","--net").len()!=1 || a.has("--cold","--cold") || a.get("--publish","-p").is_some() || a.get("--dns","--dns").is_some() {return Err("container:NAME needs one warm network without -p or --dns".to_string());}
+            peer=name.to_string();continue;
+        }
         if !["user", "bridge", "default", "none", "nat"].contains(&n.as_str()) {
             resource("network", n.as_str(), false)?; networks.push(n);
         }
@@ -539,6 +543,7 @@ fn run(args: &[String]) -> Result<i32, String> {
     r.add("host", a.get("--hostname", "-h").unwrap_or(name.clone()).as_str());
     r.add("info", format!("{}\t{}", oci::short(image.name.as_str()), argv.join(" ").replace("\n", " ").replace("\t", " ").chars().take(200).collect::<String>()).as_str());
     r.add("net", shape.net.as_str());
+    if !peer.is_empty() {r.add("peer",peer.as_str());}
     r.flag("detach", detach);
     r.flag("keep", detach && !a.has("--rm", "--rm"));
 
@@ -622,6 +627,7 @@ fn run(args: &[String]) -> Result<i32, String> {
     if let Some(ep) = a.get("--entrypoint", "--entrypoint") { cfg["Entrypoint"] = json!([ep]); }
     let mut meta = json!({"Created":util::now(),"Id":util::random_id(), "Name":name, "Image":image.digest, "Config":cfg, "Mounts":mounts, "Architecture":image.platform.replace("linux/", ""), "Layers": image.layers,
         "NetworkSettings":{"Networks":netmap,"Ports":{}}, "RunArgs":restart, "HostConfig":{"RestartPolicy":{"Name":policy,"MaximumRetryCount":retries},"ReadonlyRootfs":a.has("--read-only", "--read-only")}});
+    if !peer.is_empty(){meta["HostConfig"]["NetworkMode"]=json!(format!("container:{}",peer));}
     for (k,v) in limits.as_object().unwrap() {meta["HostConfig"][k.as_str()]=v.clone();}
     let profile = profile_of(&a);
     let named = a.get("--profile", "--profile").is_some();
@@ -643,7 +649,7 @@ fn run(args: &[String]) -> Result<i32, String> {
         Session {
             profile: profile.clone()
         }
-    } else if named {
+    } else if named || !peer.is_empty() {
         let s = session_of(profile.as_str())?;
         held = match vm::hold(profile.as_str()) {
             Some(fd) => fd, None => s.open()?

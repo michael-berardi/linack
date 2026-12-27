@@ -626,7 +626,7 @@ static int open_in(int root, const char *path, int flags) { u64 how[3] = {(u64)(
 // ---- Requests ----
 #define MAX_ITEMS 4096
 struct req {
-    const char *caps, *rlimits, *parents, *input, *execid, *interval, *timeout, *period, *retries, *maxretry;
+    const char *peer, *caps, *rlimits, *parents, *input, *execid, *interval, *timeout, *period, *retries, *maxretry;
     const char *probe[256]; int nprobe;
     const char *credit, *dns, *since, *networks, *aliases, *hosts, *meta, *policy, *sig, *grace, *tail;
     const char *init, *readonly, *memory, *quota, *pids, *follow, *timestamps, *udp;
@@ -649,7 +649,7 @@ static void parse(char *b, u64 n) {
 #define TEXT(f) else if (eq(k, #f)) q.f = v
 #define LIST(key, f, c, max) else if (eq(k, key)) { if (q.c >= (max)) fatal("the request has too many entries: " key); q.f[q.c++] = v; }
         if (0) {} TEXT(op); TEXT(name); TEXT(cwd); TEXT(user); TEXT(internal); TEXT(net); TEXT(host); TEXT(info); TEXT(own); TEXT(mode); TEXT(dst);
-        TEXT(caps); TEXT(rlimits); TEXT(parents); TEXT(input); TEXT(execid); TEXT(interval); TEXT(timeout); TEXT(period); TEXT(retries); TEXT(maxretry);
+        TEXT(peer); TEXT(caps); TEXT(rlimits); TEXT(parents); TEXT(input); TEXT(execid); TEXT(interval); TEXT(timeout); TEXT(period); TEXT(retries); TEXT(maxretry);
         else if (eq(k,"exclude")) {if (npatterns>=64) fatal("too many COPY exclusions");patterns[npatterns++]=v;}
         LIST("probe",probe,nprobe,256)
         TEXT(credit); TEXT(dns); TEXT(since); TEXT(networks); TEXT(aliases); TEXT(hosts); TEXT(meta); TEXT(policy); TEXT(sig); TEXT(grace); TEXT(tail);
@@ -1975,11 +1975,22 @@ static void op_run(int inside) {
             memcpy(p, k, strlen(k)); p += strlen(k); memcpy(p, v, strlen(v) + 1); p += strlen(v) + 1;
         }
         spill(cat(dir, "/defaults", NULL), d, p - d); spill_text(cat(dir, "/info", NULL), q.info ? q.info : "");
-        u64 flags = NEWNS | NEWUTS | NEWIPC | (q.net && eq(q.net, "nat") ? 0 : NEWNET);
+        int share=q.peer && !stopped_copy;
+        if (share) {
+            if (!plain_name(q.peer)) fatal("invalid network peer");
+            char *other=cat("/run/c/",q.peer,NULL), *path=cat(other,"/pid",NULL);
+            char *pid=slurp(path,32,NULL);
+            int fd=pid?(int)open_(cat("/proc/",pid,"/ns/net",NULL),0,0):-1;
+            char *check=slurp(path,32,NULL);
+            if (fd<0 || !check || !eq(pid,check) || SC(268,fd,NEWNET,0,0,0)<0) fatal("network peer is not running");
+            close_(fd);q.dns=slurp(cat(other,"/resolv",NULL),65536,NULL);
+            char *ip=slurp(cat(other,"/ip",NULL),64,NULL);if (ip) spill_text(cat(dir,"/ip",NULL),ip);
+        }
+        u64 flags = NEWNS | NEWUTS | NEWIPC | (share || (q.net && eq(q.net, "nat")) ? 0 : NEWNET);
         if ((r = SC(97, flags, 0, 0, 0, 0)) < 0) fatal(cat("cannot make namespaces: ", reason(r), NULL));
         if (mount_(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL)) fatal("cannot privatize layer mounts");
         close_(layer_gate);
-        int user = q.net && eq(q.net, "user"); if (user) { register_ip(dir); const char *bad = net_user(); if (bad) fatal(cat("cannot set up the network: ", bad, NULL)); } else if (flags & NEWNET) net_up("lo");
+        int user = q.net && eq(q.net, "user"); if (user && !share) { register_ip(dir); const char *bad = net_user(); if (bad) fatal(cat("cannot set up the network: ", bad, NULL)); } else if (flags & NEWNET) net_up("lo");
         SC(161, host, strlen(host), 0, 0, 0);
         char *rw = cat(dir, "/rw", NULL); root = cat(dir, "/root", NULL); upper = cat(rw, "/up", NULL); char *work = cat(rw, "/work", NULL);
         // Files that a container writes live in memory and may move to the swap disk: up to 90% of both together.
