@@ -1852,26 +1852,207 @@ static void flush_volumes(void) {
         SC(39,at,0,0,0,0);
     }
 }
-static char *linux_volume(char *at) {
+static int disk_has_journal(int fd) {
+    u8 sb[1024];
+    if (SC(67, fd, sb, sizeof sb, 1024, 0) != sizeof sb) return -1;
+    u16 magic; u32 compat;
+    memcpy(&magic, sb + 56, 2);
+    memcpy(&compat, sb + 92, 4);
+    if (magic != 0xef53) return -1;
+    return (compat & 4) ? 1 : 0;
+}
+struct mig_link { u64 dev, ino; char *rel; struct mig_link *next; };
+static struct mig_link *mig_links[1024];
+static int mig_copy_xattrs(int src, int dst) {
+    static char names[65536], val[65536];
+    i64 n = SC(13, src, names, sizeof names, 0, 0);
+    if (n == -95 || n == 0) return 0;
+    if (n < 0) return -1;
+    for (i64 i = 0; i < n; i += strlen(names + i) + 1) {
+        char *key = names + i;
+        i64 sz = SC(10, src, key, val, sizeof val, 0);
+        if (sz < 0) return -1;
+        i64 r = SC(7, dst, key, val, sz, 0);
+        if (r < 0 && r != -95) return -1;
+    }
+    return 0;
+}
+static int mig_copy_dir(int dst_root, int sdir, int ddir, const char *rel, u64 *copied) {
+    u8 *buf = alloc(8192);
+    i64 n;
+    while ((n = SC(61, sdir, buf, 8192, 0, 0)) > 0) {
+        for (i64 at = 0; at < n;) {
+            struct dent *e = (struct dent *)(buf + at);
+            at += e->len;
+            if (eq(e->name, ".") || eq(e->name, "..")) continue;
+            if (!*rel && eq(e->name, "lost+found")) continue;
+            u64 mark = used;
+            struct st s;
+            if (statat(sdir, e->name, &s, NOFOLLOW) < 0) return -1;
+            u32 kind = s.mode & S_IFMT;
+            u32 mode = s.mode & 07777;
+            struct ts times[2] = {{s.atime, (i64)s.atn}, {s.mtime, (i64)s.mtn}};
+            char *child_rel = *rel ? cat(rel, "/", e->name, NULL) : cat(e->name, NULL);
+            if (kind == S_IFDIR) {
+                i64 r = SC(34, ddir, e->name, mode & 0777, 0, 0);
+                if (r < 0 && r != -EEXIST) return -1;
+                int sf = (int)openat_(sdir, e->name, O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW, 0);
+                int df = (int)openat_(ddir, e->name, O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW, 0);
+                if (sf < 0 || df < 0) { close_(sf); close_(df); return -1; }
+                if (mig_copy_dir(dst_root, sf, df, child_rel, copied) < 0) { close_(sf); close_(df); return -1; }
+                if (mig_copy_xattrs(sf, df) < 0) { close_(sf); close_(df); return -1; }
+                SC(55, df, s.uid, s.gid, 0, 0);
+                SC(52, df, mode, 0, 0, 0);
+                SC(88, df, NULL, times, 0, 0);
+                close_(sf); close_(df);
+                (*copied)++;
+            } else if (kind == S_IFLNK) {
+                char *lnk = alloc(4097);
+                i64 l = SC(78, sdir, e->name, lnk, 4096, 0);
+                if (l < 0) return -1;
+                lnk[l] = 0;
+                if (SC(36, lnk, ddir, e->name, 0, 0) < 0) return -1;
+                SC(54, ddir, e->name, s.uid, s.gid, NOFOLLOW);
+                SC(88, ddir, e->name, times, NOFOLLOW, 0);
+                (*copied)++;
+            } else if (kind == S_IFREG) {
+                int linked = 0;
+                if (s.nlink > 1) {
+                    struct mig_link **bkt = &mig_links[(s.ino ^ s.dev) & 1023];
+                    for (struct mig_link *x = *bkt; x; x = x->next) {
+                        if (x->ino == s.ino && x->dev == s.dev) {
+                            if (SC(37, dst_root, x->rel, ddir, e->name, 0) < 0) return -1;
+                            linked = 1;
+                            break;
+                        }
+                    }
+                    if (!linked) {
+                        int sf = (int)openat_(sdir, e->name, O_CLOEXEC | O_NOFOLLOW, 0);
+                        int df = (int)openat_(ddir, e->name, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+                        if (sf < 0 || df < 0) { close_(sf); close_(df); return -1; }
+                        static u8 fb[FRAME]; i64 k;
+                        while ((k = read_(sf, fb, FRAME)) > 0) if (write_all(df, fb, (u64)k)) { close_(sf); close_(df); return -1; }
+                        if (k < 0 || mig_copy_xattrs(sf, df) < 0) { close_(sf); close_(df); return -1; }
+                        SC(55, df, s.uid, s.gid, 0, 0);
+                        SC(52, df, mode, 0, 0, 0);
+                        SC(88, df, NULL, times, 0, 0);
+                        close_(sf); close_(df);
+                        // Persist hardlink target in arena beyond this iteration's mark
+                        u64 rlen = strlen(child_rel) + 1;
+                        struct mig_link *node = (struct mig_link *)(void *)alloc(sizeof(*node) + rlen);
+                        node->dev = s.dev; node->ino = s.ino; node->rel = (char *)(node + 1);
+                        memcpy(node->rel, child_rel, rlen);
+                        node->next = *bkt; *bkt = node;
+                        (*copied)++;
+                        continue; // keep node in arena
+                    }
+                } else {
+                    int sf = (int)openat_(sdir, e->name, O_CLOEXEC | O_NOFOLLOW, 0);
+                    int df = (int)openat_(ddir, e->name, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+                    if (sf < 0 || df < 0) { close_(sf); close_(df); return -1; }
+                    static u8 fb[FRAME]; i64 k;
+                    while ((k = read_(sf, fb, FRAME)) > 0) if (write_all(df, fb, (u64)k)) { close_(sf); close_(df); return -1; }
+                    if (k < 0 || mig_copy_xattrs(sf, df) < 0) { close_(sf); close_(df); return -1; }
+                    SC(55, df, s.uid, s.gid, 0, 0);
+                    SC(52, df, mode, 0, 0, 0);
+                    SC(88, df, NULL, times, 0, 0);
+                    close_(sf); close_(df);
+                }
+                (*copied)++;
+            } else {
+                if (SC(33, ddir, e->name, s.mode, s.rdev, 0) < 0) return -1;
+                SC(54, ddir, e->name, s.uid, s.gid, NOFOLLOW);
+                SC(53, ddir, e->name, mode, 0, 0);
+                SC(88, ddir, e->name, times, NOFOLLOW, 0);
+                (*copied)++;
+            }
+            used = mark;
+        }
+    }
+    return n < 0 ? -1 : 0;
+}
+static int attach_loop(int back_fd, int ro, char **out_dev) {
+    int ctl = open_("/dev/loop-control", O_RDWR, 0);
+    if (ctl < 0) return -1;
+    for (int tries = 0; tries < 64; tries++) {
+        i64 n = SC(29, ctl, 0x4C82, 0, 0, 0);
+        if (n < 0) break;
+        char *dev = cat("/dev/loop", str(n), NULL);
+        int fd = open_(dev, ro ? 0 : O_RDWR, 0);
+        if (fd < 0) { sleep_ms(1); continue; }
+        struct loop_config c = {.fd = (u32)back_fd, .block = 4096, .info.flags = (u32)(4 | (ro ? 1 : 0))};
+        i64 r = SC(29, fd, 0x4C0A, &c, 0, 0);
+        if (r == -16) { close_(fd); continue; }
+        if (!r) { close_(ctl); *out_dev = dev; return fd; }
+        close_(fd);
+        break;
+    }
+    close_(ctl);
+    return -1;
+}
+static int migrate_ext_mounts(const char *old_dev, const char *new_dev, int new_fd, const char *old_mnt, const char *new_mnt) {
+    mkdir_(old_mnt, 0700); mkdir_(new_mnt, 0700);
+    if (mount_(old_dev, old_mnt, "ext4", MS_RDONLY | MS_NODEV | MS_NOSUID, NULL)) return -1;
+    if (mount_(new_dev, new_mnt, "ext4", MS_NODEV | MS_NOSUID, "errors=remount-ro")) {
+        SC(39, old_mnt, 0, 0, 0, 0);
+        return -1;
+    }
+    int sfd = (int)open_(old_mnt, O_DIRECTORY | O_CLOEXEC, 0);
+    int dfd = (int)open_(new_mnt, O_DIRECTORY | O_CLOEXEC, 0);
+    memset(mig_links, 0, sizeof mig_links);
+    u64 copied = 0;
+    int rc = (sfd >= 0 && dfd >= 0) ? mig_copy_dir(dfd, sfd, dfd, "", &copied) : -1;
+    if (rc == 0) {
+        struct st rs;
+        if (!statat(sfd, "", &rs, EMPTY_PATH)) {
+            SC(55, dfd, rs.uid, rs.gid, 0, 0);
+            SC(52, dfd, rs.mode & 07777, 0, 0, 0);
+        }
+        if (SC(267, dfd, 0, 0, 0, 0)) rc = -1;
+    }
+    close_(sfd); close_(dfd);
+    if (SC(39, new_mnt, 0, 0, 0, 0)) rc = -1;
+    SC(39, old_mnt, 0, 0, 0, 0);
+    if (rc == 0 && new_fd >= 0 && (SC(82, new_fd, 0, 0, 0, 0) || disk_has_journal(new_fd) != 1)) rc = -1;
+    if (rc == 0) {
+        // Prove the new journaled ext4 disk mounts cleanly after sync and unmount.
+        if (mount_(new_dev, new_mnt, "ext4", MS_NODEV | MS_NOSUID, "errors=remount-ro")) return -1;
+        int check = (int)open_(new_mnt, O_DIRECTORY | O_CLOEXEC, 0);
+        if (check < 0) { SC(39, new_mnt, 0, 0, 0, 0); return -1; }
+        close_(check);
+        if (SC(39, new_mnt, 0, 0, 0, 0)) return -1;
+    }
+    return rc;
+}
+
+static char *linux_volume(char *at, int ro) {
     char *path=cat(at,"/data.ext",NULL);
     int back=open_(path,O_RDWR|O_NOFOLLOW|O_CREAT|O_EXCL,0600);
     if (back>=0) {
         if (format_volume(back,0)) { unlink_(path); fatal("cannot initialize volume"); }
-    } else if (back==-EEXIST) back=open_(path,O_RDWR|O_NOFOLLOW,0600);
+    } else if (back==-EEXIST) {
+        back=open_(path,(ro ? 0 : O_RDWR)|O_NOFOLLOW,0600);
+        if (back>=0 && !ro && disk_has_journal(back)==0) {
+            char *mig=cat(at,"/data.ext.migrating",NULL);
+            unlink_(mig);
+            int nfd=open_(mig,O_RDWR|O_NOFOLLOW|O_CREAT|O_EXCL,0600);
+            char *odev=NULL, *ndev=NULL;
+            int olfd = -1, nlfd = -1;
+            int ok = nfd>=0 && !format_volume(nfd,0) && (olfd=attach_loop(back,1,&odev))>=0 && (nlfd=attach_loop(nfd,0,&ndev))>=0 &&
+                !migrate_ext_mounts(odev,ndev,nfd,"/run/vol/mig-old","/run/vol/mig-new");
+            close_(olfd); close_(nlfd); close_(nfd);
+            if (!ok) { unlink_(mig); close_(back); fatal("cannot migrate unjournaled volume; kept original disk"); }
+            close_(back);
+            if (SC(38,AT_CWD,mig,AT_CWD,path,0)<0) { unlink_(mig); fatal("cannot swap migrated volume; kept original disk"); }
+            back=open_(path,O_RDWR|O_NOFOLLOW,0600);
+        }
+    }
     if (back<0) fatal(cat("cannot open volume: ",reason(back),NULL));
     char *mnt=cat("/run/vol/d",str(ntrees),NULL); mkdir_(mnt,0700);
-    int ctl=open_("/dev/loop-control",O_RDWR,0); i64 r=ctl;
-    for (int tries=0; tries<64 && ctl>=0; tries++) {
-        i64 n=SC(29,ctl,0x4C82,0,0,0); if (n<0) {r=n;break;}
-        char *dev=cat("/dev/loop",str(n),NULL); int fd=open_(dev,O_RDWR,0);
-        if (fd<0) { r=fd; sleep_ms(1); continue; }
-        struct loop_config c={.fd=back,.block=4096,.info.flags=4};
-        r=SC(29,fd,0x4C0A,&c,0,0);
-        if (r==-16) { close_(fd); continue; }
-        if (!r) r=mount_(dev,mnt,"ext4",MS_NODEV|MS_NOSUID,"errors=remount-ro");
-        close_(fd); break;
-    }
-    close_(ctl); close_(back);
+    char *dev=NULL;
+    int lfd = attach_loop(back, ro, &dev);
+    i64 r = lfd < 0 ? -1 : mount_(dev,mnt,"ext4",(ro ? MS_RDONLY : 0)|MS_NODEV|MS_NOSUID,ro ? NULL : "errors=remount-ro");
+    close_(lfd); close_(back);
     if (r) fatal(cat("cannot mount volume: ",reason(r),NULL));
     disk_mounts[ndisks++]=mnt; return mnt;
 }
@@ -1924,7 +2105,7 @@ static void mount_volume(const char *v) {  // tag|name in the share|guest path|r
     }
     if (*name) at = cat(at, "/", name, NULL);
     if (eq(how, "seed")) { if (nseeds >= 16) fatal("too many archive seeds"); int fd = (int)open_(at, O_CLOEXEC, 0); if (fd < 0) fatal("cannot open archive seed"); seeds[nseeds].fd = fd; seeds[nseeds].to = to; seeds[nseeds++].file = 1; return; }
-    if (eq(how,"disk") || eq(how,"diskro")) at=linux_volume(at);
+    if (eq(how,"disk") || eq(how,"diskro")) at=linux_volume(at, eq(how,"diskro"));
     take_tree(at, to, eq(how, "ro") || eq(how,"diskro"));
 }
 
@@ -2643,12 +2824,15 @@ __attribute__((used)) void agent_main(void) {
     if (r == 0 && rel) mount_(cat("/run/modloop/modules/", rel, NULL), cat("/lib/modules/", rel, NULL), NULL, MS_BIND, NULL);  // for modprobe
     if (disk) {
         mkdir_("/run/c",0700);
-        if (disk==2) {
+        if (disk==2 || disk==3) {
             int fd=open_("/dev/vdc",O_RDWR,0);
-            if (fd<0 || format_volume(fd,1)) fatal("cannot format new profile disk");
+            if (fd<0 || format_volume(fd,1)) { note("cannot format new profile disk"); sleep_ms(20); SC(142,0xfee1dead,672274793,0x4321fedc,0,0); }
+            if (disk==3) {
+                if (migrate_ext_mounts("/dev/vdd","/dev/vdc",fd,"/run/c-old","/run/c-new")) { close_(fd); note("cannot migrate unjournaled profile disk; kept original disk"); sleep_ms(20); SC(142,0xfee1dead,672274793,0x4321fedc,0,0); }
+            }
             close_(fd);
         }
-        if (mount_("/dev/vdc","/run/c","ext4",MS_NODEV|MS_NOSUID,"errors=remount-ro")) fatal("cannot mount profile disk; not reformatting");
+        if (mount_("/dev/vdc","/run/c","ext4",MS_NODEV|MS_NOSUID,"errors=remount-ro")) { note("cannot mount profile disk; not reformatting"); sleep_ms(20); SC(142,0xfee1dead,672274793,0x4321fedc,0,0); }
         sweep(1,0);
     }
     if (!fork_(0)) {swap_disk("/dev/vdb"); exit_(0);}

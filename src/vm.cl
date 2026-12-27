@@ -90,6 +90,15 @@ pub fn default_shape() -> Shape {
     }
 }
 
+pub fn disk_needs_journal(path: &str) -> bool {
+    let Ok(f) = std::fs::File::open(path) else { return false; };
+    let mut sb = vec![0u8; 1024];
+    if f.read_exact_at(&mut sb, 1024).is_err() { return false; }
+    let magic = (sb[56] as u16) | ((sb[57] as u16) << 8);
+    let compat = (sb[92] as u32) | ((sb[93] as u32) << 8) | ((sb[94] as u32) << 16) | ((sb[95] as u32) << 24);
+    magic == 0xef53 && (compat & 4) == 0
+}
+
 fn start(shape: &Shape, volumes: &Vec<Volume>, profile: &str, sockets:net::Sockets,lean:bool) -> Result<(), String> {
     boot::prepare(false)?;
     util::make_dir(util::store_dir().as_str())?;
@@ -110,8 +119,9 @@ fn start(shape: &Shape, volumes: &Vec<Volume>, profile: &str, sockets:net::Socke
     let warm_vols=!profile.is_empty();
     let disk=format!("{}/containers.ext",profile_dir(profile));
     let fresh=warm_vols && !util::exists(disk.as_str());
-    let attach=if fresh {format!("{}.new",disk)} else {disk.clone()};
-    if fresh {
+    let migrate=warm_vols && !fresh && disk_needs_journal(disk.as_str());
+    let attach=if fresh {format!("{}.new",disk)} else if migrate {format!("{}.migrating",disk)} else {disk.clone()};
+    if fresh || migrate {
         let _=std::fs::remove_file(attach.as_str());
         if let Err(e)=std::fs::File::create(attach.as_str()).and_then(|f| f.set_len(4294967296)) {
             let _=std::fs::remove_file(swap.as_str()); return Err(format!("cannot create profile disk: {}",e));
@@ -126,7 +136,8 @@ fn start(shape: &Shape, volumes: &Vec<Volume>, profile: &str, sockets:net::Socke
     let config = json!( {
         "kernel": boot::kernel(), "initrd": if lean {boot::lean()}else{boot::initrd()}, "modules": boot::modules(), "swap": swap.clone(), "console": console.clone(),
         "persistent":attach.clone(),
-        "cmdline": format!("console=hvc0 quiet panic=1 root=/dev/ram0 rdinit=/init linack.disk={} linack.net={} linack.rosetta={}",if fresh {2} else if warm_vols {1} else {0}, if shape.net == "nat" {
+        "migrate_src":if migrate {disk.clone()} else {String::new()},
+        "cmdline": format!("console=hvc0 quiet panic=1 root=/dev/ram0 rdinit=/init linack.disk={} linack.net={} linack.rosetta={}",if migrate {3} else if fresh {2} else if warm_vols {1} else {0}, if shape.net == "nat" {
             1
         } else if shape.net == "user" {
             2
@@ -205,9 +216,13 @@ fn start(shape: &Shape, volumes: &Vec<Volume>, profile: &str, sockets:net::Socke
         for file in locks { let _ = file.into_raw_fd(); }
     }
     let _ = std::fs::remove_file(console.as_str());
-    if fresh {
-        if result.is_ok() {std::fs::rename(attach.as_str(),disk.as_str()).map_err(|e|format!("cannot save profile disk: {}",e))?;}
-        else {let _=std::fs::remove_file(attach.as_str());}
+    if fresh || migrate {
+        if result.is_ok() && (!migrate || !disk_needs_journal(attach.as_str())) {
+            std::fs::rename(attach.as_str(),disk.as_str()).map_err(|e|format!("cannot save profile disk: {}",e))?;
+        } else {
+            let _=std::fs::remove_file(attach.as_str());
+            if result.is_ok() && migrate { return Err("migrated profile disk missing journal; kept original disk".to_string()); }
+        }
     }
     result
 }
@@ -1033,4 +1048,21 @@ fn ended_containers_count_until_they_are_removed() {
     assert_eq!(left_in(""), Left::Nothing);
     assert_eq!(left_in("a\texited 0\t3\timage\tsh\n"), Left::Ended);
     assert_eq!(left_in("a\texited 0\t3\timage\tsh\nb\trunning\t1\timage\tsh\n"), Left::Running);
+}
+
+#[test]
+fn unjournaled_ext_disk_is_detected() {
+    use std::io::Write;
+    let dir = format!("{}/run/test-mig-{}", util::cache_dir(), util::random_id());
+    util::make_dir(dir.as_str()).unwrap();
+    let p_old = format!("{}/old.ext", dir);
+    let p_new = format!("{}/new.ext", dir);
+    let mut b = vec![0u8; 4096];
+    b[1024 + 56] = 0x53; b[1024 + 57] = 0xef; // ext magic, compat=0
+    std::fs::File::create(p_old.as_str()).unwrap().write_all(&b).unwrap();
+    assert!(disk_needs_journal(p_old.as_str()));
+    b[1024 + 92] = 4; // HAS_JOURNAL
+    std::fs::File::create(p_new.as_str()).unwrap().write_all(&b).unwrap();
+    assert!(!disk_needs_journal(p_new.as_str()));
+    let _ = std::fs::remove_dir_all(std::path::Path::new(dir.as_str()));
 }

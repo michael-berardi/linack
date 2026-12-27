@@ -95,6 +95,11 @@ ClackString lk_vm_start(ClackString config) {
             d = [[VZDiskImageStorageDeviceAttachment alloc] initWithURL:file(o[@"persistent"]) readOnly:NO error:&e];
             if (!d) return problem(@"cannot attach the profile disk", e);
             [disks addObject:[[VZVirtioBlockDeviceConfiguration alloc] initWithAttachment:d]];
+            if ([o[@"migrate_src"] isKindOfClass:[NSString class]] && [o[@"migrate_src"] length] > 0) {
+                d = [[VZDiskImageStorageDeviceAttachment alloc] initWithURL:file(o[@"migrate_src"]) readOnly:YES error:&e];
+                if (!d) return problem(@"cannot attach old profile disk for migration", e);
+                [disks addObject:[[VZVirtioBlockDeviceConfiguration alloc] initWithAttachment:d]];
+            }
         }
         c.storageDevices = disks;
 
@@ -143,16 +148,27 @@ int64_t lk_vm_connect(int64_t to) {
     @autoreleasepool {
         if (!queue) return -1;
         dispatch_semaphore_t done = dispatch_semaphore_create(0);
+        NSLock *mu = [NSLock new];
         __block int fd = -1;
+        __block BOOL abandoned = NO;
         dispatch_async(queue, ^{
             VZVirtioSocketDevice *s = (VZVirtioSocketDevice *)vm.socketDevices.firstObject;
             if (!s || vm.state != VZVirtualMachineStateRunning) { dispatch_semaphore_signal(done); return; }
             [s connectToPort:(uint32_t)to completionHandler:^(VZVirtioSocketConnection *x, NSError *e) {
-                (void)e; if (x) { fd = fcntl(x.fileDescriptor, F_DUPFD_CLOEXEC, 3); [x close]; }
+                (void)e;
+                [mu lock];
+                if (x && !abandoned) { fd = fcntl(x.fileDescriptor, F_DUPFD_CLOEXEC, 3); }
+                if (x) [x close];
+                [mu unlock];
                 dispatch_semaphore_signal(done);
             }];
         });
-        dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+        while (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 200 * NSEC_PER_MSEC)) != 0) {
+            if (!lk_vm_running()) {
+                [mu lock]; abandoned = YES; [mu unlock];
+                return -1;
+            }
+        }
         return fd;
     }
 }
