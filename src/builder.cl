@@ -530,6 +530,31 @@ impl Build {
         l.finish()
     }
 
+    // Only an empty root has no destination symlinks, directory metadata
+    // or whiteouts to resolve against lower layers.
+    fn direct_copy(&mut self, entries:&Vec<Entry>, dst:&str, key:&str) -> Result<Option<String>,String> {
+        if entries.len()!=1 {return Ok(None);}
+        let file=&entries[0];
+        if file.kind!=2 || file.mode & 0o7000!=0 {return Ok(None);}
+        let mut path=layer::clean_path(dst)?;
+        if dst.ends_with("/") {
+            if !path.is_empty() {path.push('/');}
+            path.push_str(file.path.rsplit('/').next().unwrap().as_str());
+        }
+        if path.is_empty() {return Ok(None);}
+        let id=std::crypto::sha256::str(format!("direct-v1 {} {}",key,path).as_str());
+        self.keep_layers(&vec![id.clone()]);
+        if !util::exists(util::layer_path(id.as_str()).as_str()) {
+            let src=std::fs::File::open(format!("{}/{}",self.o.context,file.path)).map_err(|e|e.to_string())?;
+            let mut l=layer::Layer::create(util::layer_path(id.as_str()).as_str())?;
+            if let Err(e)=l.add_file(path.as_str(),src.as_raw_fd() as i64,file.size,file.mode,file.mtime) {
+                l.abandon(); return Err(e);
+            }
+            l.finish()?;
+        }
+        Ok(Some(id))
+    }
+
     fn cached(&self, key: &str) -> Option<String> {
         if self.o.no_cache {
             return None;
@@ -939,28 +964,10 @@ impl Build {
                         r.add("src", x.as_str());
                     }
                     key = format!("{} {:?} {}", key, list, dst);
-                    // Only an empty root has no destination symlinks, directory
-                    // metadata or whiteouts to resolve against lower layers.
                     if image.layers.is_empty() && s.flags.is_empty() && list.len()==1 {
                         if let Some((_,entries))=&packed {
-                            if entries.len()==1 && entries[0].kind==2 && entries[0].mode & 0o7000==0 {
-                                let file=&entries[0];
-                                let mut path=layer::clean_path(dst.as_str())?;
-                                if dst.ends_with("/") {
-                                    if !path.is_empty() {path.push('/');}
-                                    path.push_str(file.path.rsplit('/').next().unwrap().as_str());
-                                }
-                                if !path.is_empty() {
-                                    let id=std::crypto::sha256::str(format!("direct-v1 {} {}",key,path).as_str());
-                                    self.keep_layers(&vec![id.clone()]);
-                                    if !util::exists(util::layer_path(id.as_str()).as_str()) {
-                                        let src=std::fs::File::open(format!("{}/{}",self.o.context,file.path)).map_err(|e|e.to_string())?;
-                                        let mut l=layer::Layer::create(util::layer_path(id.as_str()).as_str())?;
-                                        if let Err(e)=l.add_file(path.as_str(),src.as_raw_fd() as i64,file.size,file.mode,file.mtime) {l.abandon(); return Err(e);}
-                                        l.finish()?;
-                                    }
-                                    chain=id.clone(); image.layers.push(id); continue;
-                                }
+                            if let Some(id)=self.direct_copy(entries,dst.as_str(),key.as_str())? {
+                                chain=id.clone(); image.layers.push(id); continue;
                             }
                         }
                     }
