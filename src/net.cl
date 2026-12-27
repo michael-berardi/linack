@@ -78,15 +78,16 @@ pub fn port(text: &str) -> Result<Port, String> {
 }
 
 /// Matching bounded host and guest ranges; a guest-only range requests
-/// one ephemeral port per service. Bracketed IPv6 binds are TCP-only.
+/// one ephemeral port per service. IPv6 host literals must be bracketed.
 pub fn ports_of(spec:&str)->Result<Vec<Port>,String> {
     let (addr,rest)=if spec.starts_with("[") {
         let (ip,rest)=spec.split_once("]:").ok_or("invalid IPv6 bind".to_string())?;
         let addr=format!("{}]",ip);
-        if format!("{}:1",addr).parse::<SocketAddr>().is_err() || rest.ends_with("/udp") {return Err("invalid IPv6 TCP bind".to_string());}
+        if format!("{}:1",addr).parse::<SocketAddr>().is_err() {return Err("invalid IPv6 bind".to_string());}
         (addr,rest.to_string())
     } else {(String::new(),spec.to_string())};
     let (nums,proto)=rest.split_once('/').unwrap_or((rest.as_str(),"tcp"));
+    if !matches!(proto,"tcp"|"udp") {return Err("expected tcp or udp".to_string());}
     let mut parts:Vec<String>=nums.split(':').map(|s|s.to_string()).collect();
     let mut width=None;let mut starts=Vec::new();
     for part in &parts {
@@ -448,7 +449,7 @@ pub fn listen(p: &Port, name: &str) -> Result<Listener, String> {
 
 // Keep a single guest UDP socket per publisher/client tuple until idle.
 fn listen_udp(p: &Port, name: &str) -> Result<Listener, String> {
-    let fd = util::udp_bind(p.address.as_str(), format!("{}", p.outside).as_str());
+    let fd = util::udp_bind(p.address.trim_start_matches('[').trim_end_matches(']'), format!("{}", p.outside).as_str());
     if fd < 0 { return Err(format!("cannot bind UDP {}:{}", p.address, p.outside)); }
     let bound = util::udp_port(fd);
     let stop = Arc::new(AtomicBool::new(false));
@@ -513,6 +514,7 @@ fn ports() {
     assert_eq!(ports_of("127.0.0.1:8001-8003:81-83").unwrap()[2].inside,83);
     assert!(ports_of("80-81:8000").is_err());
     assert_eq!(ports_of("[::1]:8000:80").unwrap()[0].address,"[::1]".to_string());
+    assert!(ports_of("[::1]:8000:80/udp").unwrap()[0].udp);
     let p = port("8080:80").unwrap();
     assert!(p.address == "127.0.0.1" && p.outside == 8080 && p.inside == 80);
     assert_eq!(port("0.0.0.0:1:2/tcp").unwrap().address, "0.0.0.0".to_string());

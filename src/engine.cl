@@ -105,8 +105,9 @@ fn run_args(name:&str,c:&Value)->Result<Vec<String>,String> {
         if let Some(ports)=c["ExposedPorts"].as_object() {for (p,_) in ports {if h["PortBindings"][p.as_str()].is_null() {append(&mut args,"-p",p.as_str());}}}
     }
     if let Some(map)=h["PortBindings"].as_object() {for (key,list) in map {if let Some(bindings)=list.as_array() {for b in bindings {
-        let ip=text(&b["HostIp"]); let port=text(&b["HostPort"]);
-        let spec=if port=="" || port=="0" {key.clone()} else {format!("{}:{}:{}",if ip.is_empty(){"127.0.0.1"}else{ip},port,key)};
+        let host=text(&b["HostIp"]);
+        let ip=if host.contains(":") && !host.starts_with("[") {format!("[{}]",host)} else {host.to_string()}; let port=text(&b["HostPort"]);
+        let spec=if port=="" || port=="0" {key.clone()} else {format!("{}:{}:{}",if ip.is_empty(){"127.0.0.1"}else{ip.as_str()},port,key)};
         append(&mut args,"-p",spec.as_str());
     }}}}
     add_list(&mut args,"-e",&c["Env"]);

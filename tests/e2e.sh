@@ -206,6 +206,10 @@ sleep 0.2
 has "port" "$("$L" port datagram)" '8000/udp -> 127.0.0.1:19537'
 is "UDP publish" "$(echo ping | nc -u -w 1 127.0.0.1 19537)" pong
 "$L" rm -f datagram >/dev/null
+"$L" run -d --name udp6 -p '[::1]:19538:8000/udp' "$I" sh -c 'echo pong6 | nc -u -l -p 8000 -w 5' >/dev/null
+sleep .2
+is "IPv6 UDP host publish" "$(echo ping | nc -6 -u -w 1 ::1 19538)" pong6
+"$L" rm -f udp6 >/dev/null
 printf 'GREETING=hello\n' >"$W/env"
 is "env, user, hostname, init, hosts, read-only, tmpfs" "$("$L" run --rm --init --hostname machine --add-host custom:1.2.3.4 --env-file "$W/env" --user 1001:1002 --read-only --tmpfs /work:size=1m --entrypoint sh "$I" -ec 'test $$ -gt 1 && grep -q custom /etc/hosts && ! touch /tmp/no 2>/dev/null && touch /work/yes && echo "$GREETING" "$(id -u)" "$(id -g)" "$(hostname)"')" 'hello 1001 1002 machine'
 "$L" volume create store >/dev/null; has "volume ls" "$("$L" volume ls)" store

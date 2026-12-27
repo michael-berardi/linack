@@ -177,9 +177,12 @@ int64_t lk_udp_bind(ClackString host, ClackString port) {
     clack_cstr_close(&h); return fd;
 }
 int64_t lk_udp_port(int64_t fd) {
-    struct sockaddr_in local;
+    struct sockaddr_storage local;
     socklen_t size = sizeof local;
-    return getsockname((int)fd, (struct sockaddr *)&local, &size) == 0 ? ntohs(local.sin_port) : -1;
+    if (getsockname((int)fd, (struct sockaddr *)&local, &size)) return -1;
+    if (local.ss_family == AF_INET6) return ntohs(((struct sockaddr_in6 *)&local)->sin6_port);
+    if (local.ss_family == AF_INET) return ntohs(((struct sockaddr_in *)&local)->sin_port);
+    return -1;
 }
 int64_t lk_udp_recvfrom(int64_t fd, ClackVec *out, ClackVec *peer, int64_t timeout_ms) {
     struct pollfd p = { (int)fd, POLLIN, 0 };
