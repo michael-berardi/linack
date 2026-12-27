@@ -518,7 +518,7 @@ static int open_in(int root, const char *path, int flags) { u64 how[3] = {(u64)(
 // ---- Requests ----
 #define MAX_ITEMS 4096
 struct req {
-    const char *input, *execid, *interval, *timeout, *period, *retries, *maxretry;
+    const char *parents, *input, *execid, *interval, *timeout, *period, *retries, *maxretry;
     const char *probe[256]; int nprobe;
     const char *credit, *dns, *since, *networks, *aliases, *hosts, *meta, *policy, *sig, *grace, *tail;
     const char *init, *readonly, *memory, *quota, *pids, *follow, *timestamps, *udp;
@@ -541,7 +541,7 @@ static void parse(char *b, u64 n) {
 #define TEXT(f) else if (eq(k, #f)) q.f = v
 #define LIST(key, f, c, max) else if (eq(k, key)) { if (q.c >= (max)) fatal("the request has too many entries: " key); q.f[q.c++] = v; }
         if (0) {} TEXT(op); TEXT(name); TEXT(cwd); TEXT(user); TEXT(internal); TEXT(net); TEXT(host); TEXT(info); TEXT(own); TEXT(mode); TEXT(dst);
-        TEXT(input); TEXT(execid); TEXT(interval); TEXT(timeout); TEXT(period); TEXT(retries); TEXT(maxretry);
+        TEXT(parents); TEXT(input); TEXT(execid); TEXT(interval); TEXT(timeout); TEXT(period); TEXT(retries); TEXT(maxretry);
         LIST("probe",probe,nprobe,256)
         TEXT(credit); TEXT(dns); TEXT(since); TEXT(networks); TEXT(aliases); TEXT(hosts); TEXT(meta); TEXT(policy); TEXT(sig); TEXT(grace); TEXT(tail);
         TEXT(init); TEXT(readonly); TEXT(memory); TEXT(quota); TEXT(pids); TEXT(follow); TEXT(timestamps); TEXT(udp);
@@ -1123,7 +1123,6 @@ static void expand_glob(int from, const char *prefix, const char *rest, const ch
         for (i64 at = 0; at < k;) {
             struct dent *e = (struct dent *)(buf + at); at += e->len;
             if (eq(e->name, ".") || eq(e->name, "..")) continue;
-            if (e->name[0] == '.' && seg[0] != '.') continue;
             if (!match(seg, e->name)) continue;
             const char *next = *prefix ? cat(prefix, "/", e->name, NULL) : cat(e->name, NULL);
             if (!tail) {
@@ -1161,6 +1160,15 @@ static void do_copy(int from) {
     if (n > 1 && !is_dir) stop("COPY of several files needs a folder ending in / as its target");
     if (!is_dir && statat(AT_CWD, dst, &s, 0) == 0 && (s.mode & S_IFMT) == S_IFDIR) is_dir = 1;
     for (int i = 0; i < n; i++) {
+        dst=q.dst;
+        if (q.parents) {
+            const char *rel=list[i];
+            for (const char *p=rel; *p; p++) {
+                if (after(p,"/./")) rel=p+3;
+                if ((p==list[i] || p[-1]=='/') && after(p,"..") && (!p[2] || p[2]=='/')) stop("invalid COPY --parents path");
+            }
+            dst=cat(q.dst,"/",rel,NULL);
+        }
         int f = open_in(from, list[i], O_PATH); if (f < 0) stop(cat("COPY: ", list[i], ": ", reason(f), NULL));
         statat(f, "", &s, EMPTY_PATH);
         if ((s.mode & S_IFMT) == S_IFDIR) {
@@ -1168,7 +1176,7 @@ static void do_copy(int from) {
             int a = open_in(from, list[i], O_DIRECTORY), b = (int)open_(dst, O_DIRECTORY, 0); if (a < 0 || b < 0) stop(cat("cannot open ", list[i], NULL));
             copy_children(a, b); close_(a); close_(b);
         } else {
-            const char *b = rchr(list[i], '/'); b = b ? b + 1 : list[i]; const char *to = is_dir ? cat(dst, "/", b, NULL) : dst;
+            const char *b = rchr(list[i], '/'); b = b ? b + 1 : list[i]; const char *to = is_dir && !q.parents ? cat(dst, "/", b, NULL) : dst;
             char *up = cat(to, NULL), *cut = rchr(up, '/'); if (cut && cut != up) { *cut = 0; i64 r = mkdirs_own(up, 0755, has_own, own_uid, own_gid); if (r < 0) stop(cat("cannot make ", up, ": ", reason(r), NULL)); }
             int d = (int)open_(cut && cut != up ? up : "/", O_DIRECTORY, 0); char *sp = cat(list[i], NULL), *sc = rchr(sp, '/'); int sd = from;
             if (sc) { *sc = 0; sd = open_in(from, sp, O_DIRECTORY); }

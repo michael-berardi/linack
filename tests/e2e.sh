@@ -323,6 +323,21 @@ is 'logs since future' "$("$L" logs --since 2100-01-01T00:00:00Z kept)" ''
 is 'snapshot contents' "$("$L" run --rm snapshot:local cat /count | xargs)" 'run run'
 "$L" rm missing kept >/dev/null 2>&1; is 'rm reports partial failure' $? 125
 is 'rm continues after error' "$("$L" ps -aq)" ''
+mkdir -p "$W/flags/src"
+echo keep >"$W/flags/src/a1"; echo skip >"$W/flags/src/a2"; echo skip >"$W/flags/src/tmp"
+printf '\357\273\277src/[a-z][2-9]\n' >"$W/flags/.dockerignore"
+cat >"$W/flags/Dockerfile" <<'D'
+FROM alpine:3.20
+RUN mkdir /actual; ln -s /actual /linked
+COPY --link --exclude=src/tmp src /linked/
+COPY --parents src/a1 /nested/
+COPY src/tmp /tmp2
+RUN test ! -L /linked && test ! -e /linked/tmp && test ! -e /linked/a2 && test -f /linked/a1 && test -f /nested/src/a1 && test -f /tmp2
+D
+"$L" build -q -t flags "$W/flags" >/dev/null; is 'COPY link, parents, exclude and BOM ignore classes' $? 0
+: >"$W/flags/Dockerfile.dockerignore"
+printf 'FROM alpine:3.20\nCOPY src/a2 /a2\n' >"$W/flags/Dockerfile"
+"$L" build -q -t flags "$W/flags" >/dev/null; is 'empty Dockerfile-specific ignore overrides root' $? 0
 mkdir "$W/stages"
 cat >"$W/stages/Dockerfile" <<'D'
 FROM alpine:3.20 AS Compile

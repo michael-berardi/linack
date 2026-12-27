@@ -272,17 +272,32 @@ fn parts_match(p: &Vec<String>, i: usize, q: &Vec<String>, j: usize) -> bool {
     part_match(&a, 0, &b, 0) && parts_match(p, i + 1, q, j + 1)
 }
 
-fn part_match(a: &Vec<char>, i: usize, b: &Vec<char>, j: usize) -> bool {
-    if i == a.len() {
-        return j == b.len();
+fn part_match(a:&Vec<char>,start:usize,b:&Vec<char>,offset:usize)->bool {
+    // Remember just the most recent star, rather than recursing for every
+    // possible length. Bracket classes and escapes follow filepath.Match.
+    let mut i=start;let mut j=offset;let mut star=0;let mut retry=0;
+    while j<b.len() {
+        let mut ok=false;
+        if i<a.len() {
+            if a[i]=='*' {i+=1;star=i;retry=j;continue;}
+            if a[i]=='[' {
+                let mut k=i+1;let mut hit=false;
+                let no=k<a.len() && a[k]=='^';if no {k+=1;}
+                while k<a.len() && a[k]!=']' {
+                    if k+2<a.len() && a[k+1]=='-' && a[k+2]!=']' {
+                        if a[k]<=b[j] && a[k+2]>=b[j] {hit=true;} k+=3;
+                    } else {if a[k]==b[j] {hit=true;} k+=1;}
+                }
+                if k<a.len() && hit!=no {i=k;ok=true;}
+            } else if a[i]=='\\' && i+1<a.len() {i+=1;ok=a[i]==b[j];}
+            else {ok=a[i]=='?' || a[i]==b[j];}
+        }
+        if ok {i+=1;j+=1;continue;}
+        if star==0 {return false;}
+        retry+=1;j=retry;i=star;
     }
-    if a[i] == '*' {
-        return part_match(a, i + 1, b, j) || (j < b.len() && part_match(a, i, b, j + 1));
-    }
-    if j == b.len() {
-        return false;
-    }
-    (a[i] == '?' || a[i] == b[j]) && part_match(a, i + 1, b, j + 1)
+    while i<a.len() && a[i]=='*' {i+=1;}
+    i==a.len()
 }
 
 fn ignored(path: &str, rules: &Vec<String>) -> bool {
@@ -313,12 +328,13 @@ fn ignored(path: &str, rules: &Vec<String>) -> bool {
 }
 
 fn ignore_rules(context: &str, file: &str) -> Vec<String> {
-    let mut text = std::fs::read_to_string(format!("{}.dockerignore", file)).unwrap_or(String::new());
-    if text.is_empty() {
+    let specific=format!("{}.dockerignore", file);
+    let mut text = std::fs::read_to_string(specific.as_str()).unwrap_or(String::new());
+    if !util::exists(specific.as_str()) {
         text = std::fs::read_to_string(format!("{}/.dockerignore", context)).unwrap_or(String::new());
     }
     let mut out: Vec<String> = Vec::new();
-    for l in text.lines() {
+    for l in text.trim_start_matches("\u{feff}").lines() {
         let t = l.trim().to_string();
         if t.is_empty() || t.starts_with("#") {
             continue;
@@ -329,7 +345,8 @@ fn ignore_rules(context: &str, file: &str) -> Vec<String> {
         } else {
             t
         };
-        let p = p.trim_start_matches("./").trim_matches('/').to_string();
+        let p = p.trim().trim_start_matches("./").trim_matches('/').to_string();
+        if p=="." {continue;}
         if !p.is_empty() {
             out.push(if no {
                 format!("!{}", p)
@@ -883,7 +900,9 @@ impl Build {
                     let mut from = String::new();
                     let mut r = Request::new("run");
                     r.add("internal", "copy");
-                    let mut key = format!("{}\nCOPY", chain);
+                    let mut key = format!("{}\nCOPY-v2", chain);
+                    let mut excludes=Vec::new();let mut checksum=String::new();let mut link=false;
+                    let mut parents=false;
                     for f in &s.flags {
                         let (k, v) = match f.split_once('=') {
                             Some((a, b)) => (a.to_string(), expand(b, &vars)), None => (f.clone(), String::new())
@@ -895,9 +914,14 @@ impl Build {
                                 r.add("own", v.as_str());
                                 key = format!("{} own {}", key, v);
                             } "--chmod" => {
+                                if v.is_empty() || v.len()>4 || !v.chars().all(|x|x>='0' && x<='7') {return Err(bad("--chmod needs octal permissions"));}
                                 r.add("mode", v.as_str());
                                 key = format!("{} mode {}", key, v);
-                            } "--link" => {} _ => {
+                            } "--link" if matches!(v.as_str(),""|"true"|"false") => {link=v!="false";}
+                            "--parents" if s.word=="COPY" && matches!(v.as_str(),""|"true"|"false") => {parents=v!="false";}
+                            "--exclude" if !v.is_empty() && !v.starts_with("!") => {excludes.push(v);}
+                            "--checksum" if s.word=="ADD" && v.starts_with("sha256:") => {checksum=v;}
+                            _ => {
                                 return Err(bad(format!("{} {} is not supported", s.word, f).as_str()));
                             }
                         }
@@ -926,14 +950,24 @@ impl Build {
                     if list.len() > 1 && !dst.ends_with("/") {
                         return Err(bad("COPY of several files needs a folder ending in / as its target"));
                     }
+                    if parents && !dst.ends_with("/") {dst.push('/');}
+                    r.flag("parents",parents);
+                    key=format!("{} link={} parents={} exclude={:?}",key,link,parents,excludes);
+                    if !checksum.is_empty() && (list.len()!=1 || !(list[0].starts_with("https://") || list[0].starts_with("http://"))) {return Err(bad("--checksum needs one HTTP(S) URL"));}
+                    if !excludes.is_empty() && !from.is_empty() {return Err(bad("--exclude requires a local context"));}
                     r.add("dst", dst.as_str());
                     let mut packed: Option<(String, Vec<Entry>)> = None;
                     let special = if from.is_empty() && list.len() == 1 { self.special_source(s, &vars, list[0].as_str(), &mut r)? } else { None };
                     if let Some((file, hash)) = special {
+                        if !checksum.is_empty() && format!("sha256:{}",hash)!=checksum {return Err(bad("ADD checksum mismatch"));}
+                        if !excludes.is_empty() {return Err(bad("--exclude requires a local file or directory"));}
                         key = format!("{} {} {} {}", key, s.word, list[0], hash);
                         list[0] = file;
                     } else if from.is_empty() {
+                        let keep=self.rules.len();
+                        for pattern in excludes {self.rules.push(pattern);}
                         let (id, entries) = self.context_layer(&list).map_err(|e| format!("line {}: {}", s.line, e))?;
+                        self.rules.truncate(keep);
                         key = format!("{} {}", key, id);
                         let name = format!("ctx-{}-{}", std::process::id(), util::random_id());
                         r.add("from", name.as_str());
@@ -971,7 +1005,14 @@ impl Build {
                             }
                         }
                     }
-                    chain = self.layer_step(&mut r, &mut image, key.as_str(), format!("line {}: COPY", s.line).as_str(), packed)?;
+                    let what=format!("line {}: COPY",s.line);
+                    if link {
+                        // Linked copies resolve the destination against scratch,
+                        // never a symlink in the preceding image.
+                        let mut fresh=Image::default();
+                        chain=self.layer_step(&mut r,&mut fresh,key.as_str(),what.as_str(),packed)?;
+                        for id in fresh.layers {image.layers.push(id);}
+                    } else {chain=self.layer_step(&mut r,&mut image,key.as_str(),what.as_str(),packed)?;}
                 }
                 _ => {
                     return Err(bad(format!("unknown instruction {}", s.word).as_str()));
@@ -1399,6 +1440,8 @@ fn variables_and_words() {
 
 #[test]
 fn ignore_patterns() {
+    assert!(matches("[a-z][0-9].log","x3.log"));
+    assert!(!matches("[^a-z]*","x3.log"));
     assert!(matches("*.log", "a.log"));
     assert!(!matches("*.log", "x/a.log"));
     assert!(matches("**/*.log", "x/y/a.log"));
