@@ -951,7 +951,7 @@ pub fn unpack_images(input: &str, work: &str) -> Result<(),String> {
     let file = std::fs::File::open(path.as_str()).map_err(|e| e.to_string())?;
     let tool = compression(&file);
     if tool.is_empty() { return unpack_stream(file.as_raw_fd() as i64,work); }
-    let mut child = Command::new(tool).arg("-dc").stdin(Stdio::from(file)).stdout(Stdio::piped()).spawn().map_err(|e|e.to_string())?;
+    let mut child = decoder(tool)?.stdin(Stdio::from(file)).stdout(Stdio::piped()).spawn().map_err(|e|e.to_string())?;
     let pipe = child.stdout.take().unwrap();
     let result = unpack_stream(pipe.as_raw_fd() as i64,work);
     drop(pipe);
@@ -970,6 +970,23 @@ pub fn archive(path: &str) -> bool {
         return Command::new("tar").args(["-tf", path]).stdout(Stdio::null()).stderr(Stdio::null()).status().map(|s| s.success()).unwrap_or(false);
     }
     false
+}
+
+extern "C" {
+    #[axiom]
+    fn lk_unzstd(input:i64,output:i64) -> i64;
+}
+
+pub fn unzstd() -> i32 {
+    if unsafe { lk_unzstd(0,1) } == 0 { 0 } else { 1 }
+}
+
+fn decoder(tool:&str) -> Result<Command,String> {
+    if tool=="zstd" {
+        let mut cmd=Command::new(std::env::current_exe().map_err(|e|e.to_string())?);
+        cmd.arg("_unzstd"); return Ok(cmd);
+    }
+    let mut cmd=Command::new(tool); cmd.arg("-dc"); Ok(cmd)
 }
 
 fn compression(file: &std::fs::File) -> &'static str {
@@ -1002,7 +1019,7 @@ pub fn convert(archive: &str, target: &str) -> Result<i64, String> {
             return Err(e);
         }
     } else {
-        let mut child = match Command::new(tool).arg("-dc").stdin(Stdio::from(file)).stdout(Stdio::piped()).spawn() {
+        let mut child = match decoder(tool)?.stdin(Stdio::from(file)).stdout(Stdio::piped()).spawn() {
             Ok(c) => c,
             Err(e) => {
                 layer.abandon();

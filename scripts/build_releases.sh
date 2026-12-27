@@ -37,6 +37,7 @@ codesign --verify --strict "$STAGE/linack"
 codesign --display --entitlements - "$STAGE/linack" 2>/dev/null | grep -q com.apple.security.virtualization || { echo "release: the virtualization entitlement is missing" >&2; exit 1; }
 if strings "$STAGE/linack" | grep -F "$HOME" >/dev/null; then echo "release: the binary contains a path of this computer" >&2; exit 1; fi
 
+cp platform/zstd/LICENSE "$STAGE/ZSTD-LICENSE"
 cp LICENSE PRIVACY.md README.md "$STAGE/"
 NAME="linack-$VERSION-macos-arm64.tar.gz"
 COPYFILE_DISABLE=1 tar --uid 0 --gid 0 --uname root --gname wheel -czf "$DIST/$NAME" -C "$STAGE" .

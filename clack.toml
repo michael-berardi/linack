@@ -10,5 +10,5 @@ repository = "https://github.com/michael-berardi/linack"
 [build]
 c_flags = ["-Iplatform", "-Iplatform/linux", "-O2", "-fobjc-arc"]
 macos_frameworks = ["Foundation", "Virtualization"]
-macos_c_sources = ["platform/macos/linack_vz.m"]
-linux_c_sources = ["platform/linux/linack_ns.c"]
+macos_c_sources = ["platform/macos/linack_vz.m", "platform/decode.c"]
+linux_c_sources = ["platform/linux/linack_ns.c", "platform/decode.c"]
