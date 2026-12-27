@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.1 (2026-12-27)
+
+- Annotate two upstream AVX-512 XXH3 intrinsic lines in vendored `platform/zstd/zstddeclib.c` so secret scanners do not false-positive on `_mm512_loadu_si512(secret)`.
+
 ## 0.2.0 (2026-12-27)
 
 Before upgrading, back up important data and shut down any warm Linack VMs you own with the previous binary. Start them again after upgrading to load the new guest agent. The first start of an older profile or Linux volume may need space for a second copy during journal migration.
