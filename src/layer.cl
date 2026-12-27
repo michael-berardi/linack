@@ -270,6 +270,18 @@ impl Layer {
     }
 
     /// Reads a tar archive to its end.
+    pub fn add_bytes(&mut self, path: &str, data: &Vec<u8>, mode: i64, mtime: i64) -> Result<(), String> {
+        let p = clean_path(path)?;
+        let mut n = blank(p.as_str(), FILE, mode);
+        n.mtime = mtime;
+        n.size = data.len() as u64;
+        n.at = self.at;
+        if !data.is_empty() {
+            self.put(data)?;
+        }
+        self.add(n)
+    }
+
     pub fn add_tar(&mut self, fd: i64) -> Result<(), String> {
         let mut h: Vec<u8> = Vec::new();
         let mut waste: Vec<u8> = Vec::new();
@@ -870,21 +882,119 @@ fn skip(fd: i64, size: u64, waste: &mut Vec<u8>) -> Result<(), String> {
 }
 
 /// Makes `target` from a tar archive that is plain, gzip or zstd. Returns the number of its entries.
+// Read the *outer* Docker/OCI tar as data, never as instructions to the
+// host filesystem. Even a manifest cannot refer to arbitrary host files.
+pub fn member(work: &str, name: &str) -> Result<String,String> {
+    let key = clean_path(name)?;
+    if key.is_empty() || name.starts_with("/") { return Err("bad archive member".to_string()); }
+    Ok(format!("{}/{}",work,std::crypto::sha256::str(key.as_str())))
+}
+
+fn unpack_stream(fd: i64, work: &str) -> Result<(),String> {
+    let mut h = Vec::new(); let mut data = Vec::new(); let mut path = String::new();
+    let mut override_size = None;
+    loop {
+        let n = read_full(fd,&mut h,512);
+        if n == 0 { break; }
+        if n != 512 { return Err("short image archive".to_string()); }
+        if h.iter().all(|b| *b == 0) { continue; }
+        check_sum(&h)?;
+        let kind = h[156];
+        let mut size = number(&h,124,12);
+        if kind == b'x' || kind == b'L' || kind == b'g' {
+            if size > 1048576 { return Err("image archive header too large".to_string()); }
+            let padded = (size + 511) / 512 * 512;
+            if read_full(fd,&mut data,padded) != padded { return Err("short image archive".to_string()); }
+            if kind == b'L' { path = text(&data,0,size as usize); }
+            if kind == b'x' {
+                for (k,v) in pax_records(&data,size as usize)? {
+                    if k == "path" { path = String::from_utf8_lossy(&v).to_string(); }
+                    if k == "size" { override_size = Some(whole(&v)?); }
+                }
+            }
+            continue;
+        }
+        if path.is_empty() {
+            path = text(&h,0,100);
+            let prefix = text(&h,345,155);
+            if text(&h,257,6) == "ustar" && !prefix.is_empty() { path = format!("{}/{}",prefix,path); }
+        }
+        size = override_size.take().unwrap_or(size);
+        if kind == b'5' && size == 0 { path.clear(); continue; }
+        if size < 0 || (kind != 0 && kind != b'0') { return Err(format!("invalid image archive entry {}",path)); }
+        let out = member(work,path.as_str())?; path.clear();
+        let file = std::fs::File::create(out.as_str()).map_err(|e| e.to_string())?;
+        while size > 0 {
+            let take = if size > 262144 { 262144 } else { size };
+            let padded = (take + 511) / 512 * 512;
+            if read_full(fd,&mut data,padded) != padded { return Err("short image archive member".to_string()); }
+            data.truncate(take as usize);
+            if !write_fd(file.as_raw_fd() as i64,&data) { return Err("cannot store archive member".to_string()); }
+            size -= take;
+        }
+    }
+    Ok(())
+}
+
+pub fn unpack_images(input: &str, work: &str) -> Result<(),String> {
+    let mut path = input.to_string();
+    if input.is_empty() || input == "-" {
+        path = format!("{}/stdin",work);
+        let f = std::fs::File::create(path.as_str()).map_err(|e| e.to_string())?;
+        let mut b = Vec::new();
+        loop {
+            let n = crate::util::read_some(0,&mut b,262144);
+            if n == 0 { break; }
+            if n < 0 || !write_fd(f.as_raw_fd() as i64,&b) { return Err("cannot read archive from stdin".to_string()); }
+        }
+    }
+    let file = std::fs::File::open(path.as_str()).map_err(|e| e.to_string())?;
+    let tool = compression(&file);
+    if tool.is_empty() { return unpack_stream(file.as_raw_fd() as i64,work); }
+    let mut child = Command::new(tool).arg("-dc").stdin(Stdio::from(file)).stdout(Stdio::piped()).spawn().map_err(|e|e.to_string())?;
+    let pipe = child.stdout.take().unwrap();
+    let result = unpack_stream(pipe.as_raw_fd() as i64,work);
+    drop(pipe);
+    let status = child.wait().map_err(|e| e.to_string())?;
+    result?;
+    if !status.success() { return Err("invalid compressed image archive".to_string()); }
+    Ok(())
+}
+
+pub fn archive(path: &str) -> bool {
+    let Ok(f) = std::fs::File::open(path) else { return false; };
+    let mut b = vec![0u8; 512];
+    if f.read_at(&mut b, 0).is_err() { return false; }
+    if b[257..262] == [117u8,115,116,97,114] { return true; }
+    if b[0..2] == [31u8,139] || b[0..3] == [66u8,90,104] || b[0..4] == [253u8,55,122,88] {
+        return Command::new("tar").args(["-tf", path]).stdout(Stdio::null()).stderr(Stdio::null()).status().map(|s| s.success()).unwrap_or(false);
+    }
+    false
+}
+
+fn compression(file: &std::fs::File) -> &'static str {
+    let mut magic: Vec<u8> = vec![0u8; 4];
+    let _ = file.read_at(&mut magic, 0);
+    if magic[0] == 31 && magic[1] == 139 {
+        "gzip"
+    } else if magic[0] == 40 && magic[1] == 181 && magic[2] == 47 && magic[3] == 253 {
+        "zstd"
+    } else if magic[0] == 66 && magic[1] == 90 && magic[2] == 104 {
+        "bzip2"
+    } else if magic[0] == 253 && magic[1] == 55 && magic[2] == 122 && magic[3] == 88 {
+        "xz"
+    } else {
+        ""
+    }
+}
+
 pub fn convert(archive: &str, target: &str) -> Result<i64, String> {
     let file = match std::fs::File::open(archive) {
         Ok(f) => f, Err(e) => {
             return Err(format!("cannot open {}: {}", archive, e));
         }
     };
-    let mut magic: Vec<u8> = vec![0u8; 4];
-    let _ = file.read_at(&mut magic, 0);
-    let tool = if magic[0] == 31 && magic[1] == 139 {
-        "gzip"
-    } else if magic[0] == 40 && magic[1] == 181 && magic[2] == 47 && magic[3] == 253 {
-        "zstd"
-    } else {
-        ""
-    };
+    let tool = compression(&file);
     let mut layer = Layer::create(target)?;
     if tool.is_empty() {
         if let Err(e) = layer.add_tar(file.as_raw_fd() as i64) {
@@ -975,5 +1085,451 @@ fn hardlink_nlink_and_opaque_dedup() {
     l.drop_tree("d/b");
     assert_eq!(l.nodes[fi].links, 1);
     l.abandon();
+    let _ = std::fs::remove_dir_all(std::path::Path::new(dir.as_str()));
+}
+
+fn g16(b: &Vec<u8>, at: usize) -> i64 {
+    b[at] as i64 + (b[at + 1] as i64) * 256
+}
+
+fn g32(b: &Vec<u8>, at: usize) -> u64 {
+    (b[at] as u64) | ((b[at + 1] as u64) << 8) | ((b[at + 2] as u64) << 16) | ((b[at + 3] as u64) << 24)
+}
+
+fn g64(b: &Vec<u8>, at: usize) -> u64 {
+    g32(b, at) | (g32(b, at + 4) << 32)
+}
+
+fn read_meta_region(f: &std::fs::File, start: u64, end: u64) -> Result<(Vec<u8>, HashMap<u64, usize>), String> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut map: HashMap<u64, usize> = HashMap::new();
+    let mut pos = start;
+    while pos < end {
+        let mut hdr: Vec<u8> = vec![0u8; 2];
+        if f.read_exact_at(&mut hdr, pos).is_err() {
+            break;
+        }
+        let raw = g16(&hdr, 0);
+        let len = (raw & 32767) as usize;
+        if (raw & 32768) == 0 {
+            return Err("compressed squashfs metadata is not supported for export".to_string());
+        }
+        map.insert(pos - start, out.len());
+        let mut blk: Vec<u8> = vec![0u8; len];
+        if len > 0 && f.read_exact_at(&mut blk, pos + 2).is_err() {
+            return Err("truncated squashfs metadata block".to_string());
+        }
+        append(&mut out, &blk);
+        pos += 2 + len as u64;
+    }
+    Ok((out, map))
+}
+
+fn put_oct(h: &mut Vec<u8>, at: usize, len: usize, val: u64) {
+    let s = format!("{:o}", val);
+    let bytes = s.into_bytes();
+    let mut i: usize = 0;
+    while i + 1 < len {
+        h[at + i] = b'0';
+        i += 1;
+    }
+    h[at + len - 1] = 0;
+    let max_d = len - 1;
+    let take = if bytes.len() > max_d { max_d } else { bytes.len() };
+    let start = at + max_d - take;
+    let mut j: usize = 0;
+    while j < take {
+        h[start + j] = bytes[bytes.len() - take + j];
+        j += 1;
+    }
+}
+
+fn put_str(h: &mut Vec<u8>, at: usize, max: usize, s: &str) {
+    let bytes = s.to_string().into_bytes();
+    let n = if bytes.len() < max { bytes.len() } else { max };
+    let mut i: usize = 0;
+    while i < n {
+        h[at + i] = bytes[i];
+        i += 1;
+    }
+}
+
+fn finalize_tar_header(h: &mut Vec<u8>) {
+    put_str(h, 257, 6, "ustar");
+    h[263] = b'0';
+    h[264] = b'0';
+    let mut i: usize = 148;
+    while i < 156 {
+        h[i] = b' ';
+        i += 1;
+    }
+    let mut sum: u64 = 0;
+    i = 0;
+    while i < 512 {
+        sum += h[i] as u64;
+        i += 1;
+    }
+    put_oct(h, 148, 7, sum);
+    h[155] = b' ';
+}
+
+fn write_tar_padded(fd: i64, data: &Vec<u8>) -> Result<(), String> {
+    if !data.is_empty() && !write_fd(fd, data) {
+        return Err("cannot write tar output".to_string());
+    }
+    let rem = data.len() % 512;
+    if rem != 0 {
+        let pad: Vec<u8> = vec![0u8; 512 - rem];
+        if !write_fd(fd, &pad) {
+            return Err("cannot write tar padding".to_string());
+        }
+    }
+    Ok(())
+}
+
+fn pax_record(key: &str, val: &str) -> String {
+    let body = format!(" {}={}\n", key, val);
+    let mut len = body.len() + 1;
+    loop {
+        let s = format!("{}{}", len, body);
+        if s.len() == len {
+            return s;
+        }
+        len = s.len();
+    }
+}
+
+fn write_tar_entry(out_fd: i64, path: &str, kind: u8, mode: i64, uid: i64, gid: i64, size: u64, mtime: i64, link: &str, devmajor: u64, devminor: u64) -> Result<(), String> {
+    let mut pax = String::new();
+    if path.len() > 100 {
+        pax.push_str(pax_record("path", path).as_str());
+    }
+    if link.len() > 100 {
+        pax.push_str(pax_record("linkpath", link).as_str());
+    }
+    if size > 8589934591 {
+        pax.push_str(pax_record("size", format!("{}", size).as_str()).as_str());
+    }
+    if !pax.is_empty() {
+        let pbytes = pax.into_bytes();
+        let mut ph: Vec<u8> = vec![0u8; 512];
+        put_str(&mut ph, 0, 100, "PaxHeaders/entry");
+        put_oct(&mut ph, 100, 8, 0o644);
+        put_oct(&mut ph, 108, 8, 0);
+        put_oct(&mut ph, 116, 8, 0);
+        put_oct(&mut ph, 124, 12, pbytes.len() as u64);
+        put_oct(&mut ph, 136, 12, 0);
+        ph[156] = b'x';
+        finalize_tar_header(&mut ph);
+        if !write_fd(out_fd, &ph) {
+            return Err("cannot write PAX header".to_string());
+        }
+        write_tar_padded(out_fd, &pbytes)?;
+    }
+    let mut h: Vec<u8> = vec![0u8; 512];
+    put_str(&mut h, 0, 100, path);
+    put_oct(&mut h, 100, 8, (mode & 0o7777) as u64);
+    put_oct(&mut h, 108, 8, if uid >= 0 { uid as u64 } else { 0 });
+    put_oct(&mut h, 116, 8, if gid >= 0 { gid as u64 } else { 0 });
+    put_oct(&mut h, 124, 12, if size > 8589934591 { 0 } else { size });
+    put_oct(&mut h, 136, 12, if mtime >= 0 { mtime as u64 } else { 0 });
+    h[156] = kind;
+    put_str(&mut h, 157, 100, link);
+    if kind == b'3' || kind == b'4' {
+        put_oct(&mut h, 329, 8, devmajor);
+        put_oct(&mut h, 337, 8, devminor);
+    }
+    finalize_tar_header(&mut h);
+    if !write_fd(out_fd, &h) {
+        return Err("cannot write tar header".to_string());
+    }
+    Ok(())
+}
+
+struct SqfsReader {
+    file: std::fs::File,
+    inodes: Vec<u8>,
+    inode_map: HashMap<u64, usize>,
+    dirs: Vec<u8>,
+    dir_map: HashMap<u64, usize>,
+    ids: Vec<i64>,
+    opaque_sets: Vec<i64>,
+    seen_inodes: HashMap<u64, String>,
+}
+
+impl SqfsReader {
+    fn inode_pos(&self, block: u64, off: usize) -> Result<usize, String> {
+        let Some(&base) = self.inode_map.get(&block) else {
+            return Err("invalid squashfs inode block reference".to_string());
+        };
+        Ok(base + off)
+    }
+
+    fn dir_pos(&self, block: u64, off: usize) -> Result<usize, String> {
+        let Some(&base) = self.dir_map.get(&block) else {
+            return Err("invalid squashfs directory block reference".to_string());
+        };
+        Ok(base + off)
+    }
+
+    fn walk(&mut self, block: u64, off: usize, path: &str, out_fd: i64) -> Result<(), String> {
+        let p = self.inode_pos(block, off)?;
+        if p + 16 > self.inodes.len() {
+            return Err("truncated squashfs inode".to_string());
+        }
+        let itype = g16(&self.inodes, p);
+        let mode = g16(&self.inodes, p + 2);
+        let uid_idx = g16(&self.inodes, p + 4) as usize;
+        let gid_idx = g16(&self.inodes, p + 6) as usize;
+        let mtime = g32(&self.inodes, p + 8) as i64;
+        let ino = g32(&self.inodes, p + 12);
+        let uid = if uid_idx < self.ids.len() { self.ids[uid_idx] } else { 0 };
+        let gid = if gid_idx < self.ids.len() { self.ids[gid_idx] } else { 0 };
+
+        if itype == 8 || itype == 1 {
+            // Directory (extended=8, basic=1)
+            let (dir_size, dir_block, dir_off, xattr_idx) = if itype == 8 {
+                (g32(&self.inodes, p + 20) as usize, g32(&self.inodes, p + 24), g16(&self.inodes, p + 34) as usize, g32(&self.inodes, p + 36) as i64)
+            } else {
+                (g16(&self.inodes, p + 24) as usize, g32(&self.inodes, p + 16), g16(&self.inodes, p + 28) as usize, -1)
+            };
+            if !path.is_empty() {
+                write_tar_entry(out_fd, format!("{}/", path).as_str(), b'5', mode, uid, gid, 0, mtime, "", 0, 0)?;
+                if xattr_idx >= 0 && self.opaque_sets.contains(&xattr_idx) {
+                    write_tar_entry(out_fd, format!("{}/.wh..wh..opq", path).as_str(), b'0', 0o644, 0, 0, 0, mtime, "", 0, 0)?;
+                }
+            }
+            if dir_size > 3 {
+                let mut dpos = self.dir_pos(dir_block, dir_off)?;
+                let dend = dpos + (dir_size - 3);
+                let mut children: Vec<(String, u64, usize)> = Vec::new();
+                while dpos + 12 <= dend && dpos + 12 <= self.dirs.len() {
+                    let count = g32(&self.dirs, dpos) as usize + 1;
+                    let start_block = g32(&self.dirs, dpos + 4);
+                    dpos += 12;
+                    let mut c: usize = 0;
+                    while c < count && dpos + 8 <= dend && dpos + 8 <= self.dirs.len() {
+                        let eoff = g16(&self.dirs, dpos) as usize;
+                        let nlen = g16(&self.dirs, dpos + 6) as usize + 1;
+                        dpos += 8;
+                        if dpos + nlen > self.dirs.len() {
+                            return Err("truncated squashfs dir entry".to_string());
+                        }
+                        let cname = String::from_utf8_lossy(&self.dirs[dpos..(dpos + nlen)]).to_string();
+                        dpos += nlen;
+                        children.push((cname, start_block, eoff));
+                        c += 1;
+                    }
+                }
+                for (cname, cb, co) in children {
+                    let cpath = if path.is_empty() { cname } else { format!("{}/{}", path, cname) };
+                    self.walk(cb, co, cpath.as_str(), out_fd)?;
+                }
+            }
+            return Ok(());
+        }
+
+        if path.is_empty() {
+            return Ok(());
+        }
+
+        // Hard link deduplication for non-directories
+        if let Some(first_path) = self.seen_inodes.get(&ino) {
+            let target = first_path.clone();
+            write_tar_entry(out_fd, path, b'1', mode, uid, gid, 0, mtime, target.as_str(), 0, 0)?;
+            return Ok(());
+        }
+
+        if itype == 9 {
+            // Extended regular file
+            let data_start = g64(&self.inodes, p + 16);
+            let file_size = g64(&self.inodes, p + 24);
+            self.seen_inodes.insert(ino, path.to_string());
+            write_tar_entry(out_fd, path, b'0', mode, uid, gid, file_size, mtime, "", 0, 0)?;
+            let mut left = file_size;
+            let mut fpos = data_start;
+            while left > 0 {
+                let chunk = if left > 65536 { 65536 } else { left as usize };
+                let mut buf: Vec<u8> = vec![0u8; chunk];
+                if self.file.read_exact_at(&mut buf, fpos).is_err() {
+                    return Err("truncated squashfs file data".to_string());
+                }
+                if !write_fd(out_fd, &buf) {
+                    return Err("cannot write tar file data".to_string());
+                }
+                fpos += chunk as u64;
+                left -= chunk as u64;
+            }
+            let rem = (file_size % 512) as usize;
+            if rem != 0 {
+                let pad: Vec<u8> = vec![0u8; 512 - rem];
+                if !write_fd(out_fd, &pad) {
+                    return Err("cannot write tar file padding".to_string());
+                }
+            }
+        } else if itype == 10 {
+            // Extended symlink
+            let tlen = g32(&self.inodes, p + 20) as usize;
+            let target = String::from_utf8_lossy(&self.inodes[(p + 24)..(p + 24 + tlen)]).to_string();
+            self.seen_inodes.insert(ino, path.to_string());
+            write_tar_entry(out_fd, path, b'2', mode, uid, gid, 0, mtime, target.as_str(), 0, 0)?;
+        } else if itype == 11 || itype == 12 {
+            // Extended block (11) or char (12) device
+            let rdev = g32(&self.inodes, p + 20);
+            if itype == 12 && rdev == 0 {
+                // OCI whiteout (overlayfs char 0/0)
+                let parent = parent_of(path);
+                let name = name_of(path);
+                let wh = if parent.is_empty() { format!(".wh.{}", name) } else { format!("{}/.wh.{}", parent, name) };
+                write_tar_entry(out_fd, wh.as_str(), b'0', 0o644, 0, 0, 0, mtime, "", 0, 0)?;
+            } else {
+                let major = (rdev >> 8) & 0xfff;
+                let minor = (rdev & 0xff) | ((rdev >> 12) & 0xfff00);
+                write_tar_entry(out_fd, path, if itype == 11 { b'4' } else { b'3' }, mode, uid, gid, 0, mtime, "", major, minor)?;
+            }
+        } else if itype == 13 {
+            // Extended FIFO
+            write_tar_entry(out_fd, path, b'6', mode, uid, gid, 0, mtime, "", 0, 0)?;
+        }
+        Ok(())
+    }
+}
+
+/// Converts a Linack squashfs layer back into an uncompressed OCI/Docker tar archive.
+pub fn to_tar(sqfs_path: &str, tar_path: &str) -> Result<(), String> {
+    let f = match std::fs::File::open(sqfs_path) {
+        Ok(f) => f,
+        Err(e) => return Err(format!("cannot open {}: {}", sqfs_path, e)),
+    };
+    let mut sb: Vec<u8> = vec![0u8; 96];
+    if f.read_exact_at(&mut sb, 0).is_err() {
+        return Err(format!("invalid squashfs layer: {}", sqfs_path));
+    }
+    if g32(&sb, 0) != 1936814952 {
+        return Err(format!("not a squashfs layer: {}", sqfs_path));
+    }
+    let id_count = g16(&sb, 26) as usize;
+    let root_ref = g64(&sb, 32);
+    let bytes_used = g64(&sb, 40);
+    let id_table_start = g64(&sb, 48);
+    let xattr_table_start = g64(&sb, 56);
+    let inode_table_start = g64(&sb, 64);
+    let dir_table_start = g64(&sb, 72);
+
+    let (inodes, inode_map) = read_meta_region(&f, inode_table_start, dir_table_start)?;
+    let dir_end = if id_table_start > dir_table_start {
+        // ID metadata blocks sit immediately after dir_table and before id_table_start
+        let mut ptr: Vec<u8> = vec![0u8; 8];
+        if f.read_exact_at(&mut ptr, id_table_start).is_ok() {
+            g64(&ptr, 0)
+        } else {
+            id_table_start
+        }
+    } else {
+        bytes_used
+    };
+    let (dirs, dir_map) = read_meta_region(&f, dir_table_start, dir_end)?;
+
+    // Read ID table
+    let (id_raw, _) = read_meta_region(&f, dir_end, id_table_start)?;
+    let mut ids: Vec<i64> = Vec::new();
+    let mut i: usize = 0;
+    while i < id_count && (i + 1) * 4 <= id_raw.len() {
+        ids.push(g32(&id_raw, i * 4) as i64);
+        i += 1;
+    }
+
+    // Read xattr sets to detect opaque directories (trusted.overlay.opaque)
+    let mut opaque_sets: Vec<i64> = Vec::new();
+    if xattr_table_start != NONE && xattr_table_start + 24 <= bytes_used {
+        let mut xhdr: Vec<u8> = vec![0u8; 24];
+        if f.read_exact_at(&mut xhdr, xattr_table_start).is_ok() {
+            let pairs_start = g64(&xhdr, 0);
+            let nsets = g32(&xhdr, 8) as usize;
+            let sets_start = g64(&xhdr, 16);
+            if let Ok((pairs, pair_map)) = read_meta_region(&f, pairs_start, sets_start) {
+                if let Ok((sets, _)) = read_meta_region(&f, sets_start, xattr_table_start) {
+                    let mut si: usize = 0;
+                    while si < nsets && (si + 1) * 16 <= sets.len() {
+                        let pref = g64(&sets, si * 16);
+                        let pcnt = g32(&sets, si * 16 + 8) as usize;
+                        let pblk = pref >> 16;
+                        let poff = (pref & 65535) as usize;
+                        if let Some(&pbase) = pair_map.get(&pblk) {
+                            let mut cur = pbase + poff;
+                            let mut pi: usize = 0;
+                            while pi < pcnt && cur + 4 <= pairs.len() {
+                                let cls = g16(&pairs, cur);
+                                let klen = g16(&pairs, cur + 2) as usize;
+                                cur += 4;
+                                if cur + klen + 4 > pairs.len() { break; }
+                                let key = String::from_utf8_lossy(&pairs[cur..(cur + klen)]).to_string();
+                                cur += klen;
+                                let vlen = g32(&pairs, cur) as usize;
+                                cur += 4;
+                                if cur + vlen > pairs.len() { break; }
+                                if cls == 1 && key == "overlay.opaque" {
+                                    opaque_sets.push(si as i64);
+                                }
+                                cur += vlen;
+                                pi += 1;
+                            }
+                        }
+                        si += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    let tmp = partial(tar_path);
+    let out = match std::fs::File::create(tmp.as_str()) {
+        Ok(f) => f,
+        Err(e) => return Err(format!("cannot create {}: {}", tar_path, e)),
+    };
+    let out_fd = out.as_raw_fd() as i64;
+    let mut reader = SqfsReader {
+        file: f, inodes: inodes, inode_map: inode_map, dirs: dirs, dir_map: dir_map, ids: ids, opaque_sets: opaque_sets, seen_inodes: HashMap::new()
+    };
+    let res = reader.walk(root_ref >> 16, (root_ref & 65535) as usize, "", out_fd);
+    if let Err(e) = res {
+        drop(out);
+        let _ = std::fs::remove_file(tmp.as_str());
+        return Err(e);
+    }
+    let eof: Vec<u8> = vec![0u8; 1024];
+    if !write_fd(out_fd, &eof) {
+        drop(out);
+        let _ = std::fs::remove_file(tmp.as_str());
+        return Err("cannot finish tar archive".to_string());
+    }
+    drop(out);
+    match std::fs::rename(tmp.as_str(), tar_path) {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            let _ = std::fs::remove_file(tmp.as_str());
+            Err(format!("cannot write {}: {}", tar_path, e))
+        }
+    }
+}
+
+#[test]
+fn sqfs_to_tar_roundtrip() {
+    let dir = format!("{}/linack-totar-{}", std::env::temp_dir().display(), crate::util::random_id());
+    std::fs::create_dir_all(dir.as_str()).unwrap();
+    let s1 = format!("{}/l1.sqfs", dir);
+    let t1 = format!("{}/l1.tar", dir);
+    let s2 = format!("{}/l2.sqfs", dir);
+    let mut l = Layer::create(s1.as_str()).unwrap();
+    l.add_dir("etc", 0o755, 1000).unwrap();
+    l.add_bytes("etc/hello.txt", &"hello world\n".to_string().into_bytes(), 0o644, 1000).unwrap();
+    l.add_link("etc/link.txt", "hello.txt", 1000).unwrap();
+    l.white_out("etc/.wh.old", ".wh.old", 1000).unwrap();
+    l.white_out("etc/.wh..wh..opq", ".wh..wh..opq", 1000).unwrap();
+    l.finish().unwrap();
+
+    to_tar(s1.as_str(), t1.as_str()).unwrap();
+    let entries = convert(t1.as_str(), s2.as_str()).unwrap();
+    assert!(entries >= 4);
     let _ = std::fs::remove_dir_all(std::path::Path::new(dir.as_str()));
 }

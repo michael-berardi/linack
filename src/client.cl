@@ -25,6 +25,7 @@ impl Request {
         }
     }
     pub fn send(&self, fd: i64) -> bool {
+        if self.bytes.len() > 4194304 { util::hang_up(fd); return false; }
         util::send(fd, b'R', &self.bytes)
     }
 }

@@ -69,13 +69,22 @@ pub fn ready() -> bool {
 
 /// Fetches one file over HTTPS and refuses it when its SHA-256 is another one.
 pub fn fetch(url: &str, headers: &Vec<String>, sum: &str, to: &str) -> Result<(), String> {
+    fetch_with(url, headers, sum, to, false, "")
+}
+
+/// Fetches one file with optional HTTP loopback allowance and custom CA cert.
+pub fn fetch_with(url: &str, headers: &Vec<String>, sum: &str, to: &str, allow_http: bool, cacert: &str) -> Result<(), String> {
     let tmp = partial(to);
     let mut c = Command::new("curl");
-    c.args(["--fail", "--silent", "--show-error", "--location", "--proto", "=https", "--proto-redir", "=https", "--tlsv1.2", "--retry", "3", "--connect-timeout", "20", "--speed-limit", "1000", "--speed-time", "60"]);
+    let protos = if allow_http { "=http,https" } else { "=https" };
+    c.args(["-q", "--globoff", "--fail", "--silent", "--show-error", "--location", "--proto", protos, "--proto-redir", protos, "--tlsv1.2", "--retry", "3", "--connect-timeout", "20", "--speed-limit", "1000", "--speed-time", "60"]);
+    if !cacert.is_empty() {
+        c.args(["--cacert", cacert]);
+    }
     if !headers.is_empty() {
         c.args(["-K", "-"]);
     }
-    c.arg("--output").arg(tmp.as_str()).arg(url);
+    c.arg("--output").arg(tmp.as_str()).arg("--").arg(url);
     let out = if headers.is_empty() {
         c.output()
     } else {

@@ -9,6 +9,7 @@ mod net;
 mod vm;
 mod oci;
 mod builder;
+mod compose;
 mod update;
 
 use std::io::IsTerminal;
@@ -36,7 +37,13 @@ Containers
   exec [OPTIONS] NAME COMMAND...       run a command in a running container (--vm: in the warm microVM)
   shell [IMAGE]                        open a shell
   ps [-a]                              list containers
-  logs NAME                            show the output of a detached container
+  logs [-ft] [--tail N] NAME           show the output of a detached container
+  stop [-t SECONDS] NAME               stop a running container, otherwise the named VM
+  kill [-s SIGNAL] NAME                send a signal (default KILL)
+  restart [-t SECONDS] NAME            restart a detached container
+  port NAME                            list published ports
+  stats [--no-stream] [NAME]           show CPU, RSS and process counts
+  inspect NAME...                      print container or image metadata as JSON
   wait NAME                            wait until it ends and return its exit code
   cp SOURCE TARGET                     copy files; NAME:PATH is inside a container
   rm [-f] NAME...                      remove containers
@@ -45,9 +52,21 @@ Images
   build [-t NAME] [-f FILE] FOLDER     build an image from a Dockerfile
   pull IMAGE                           download an image
   images                               list images
+  login [SERVER] -u USER --password-stdin
+  logout [SERVER]                      remove a saved login
+  tag SOURCE DEST                      add an image name
+  push IMAGE                           upload an image
+  save [-o FILE] IMAGE...              export an image archive (default stdout)
+  load [-i FILE]                       import an image archive (default stdin)
   rmi IMAGE...                         remove images
 
-Warm microVMs
+Projects and storage
+  compose [-f FILE] [-p PROJECT] up [-d] [--build] | down [-v] | ps | logs | exec | stop | restart | build
+  network create|ls|inspect|rm         manage user-defined networks
+  volume create|ls|inspect|rm|prune    manage named volumes
+  system prune [-f] [--volumes]        clean up unused resources
+
+Warm microVMs (also: linack vm start|stop|status|list|delete)
   start [NAME]                         keep a microVM running, so that commands start at once
   stop [NAME] [--all]                  stop it
   status [NAME]                        show one
@@ -66,13 +85,16 @@ Options of run
   -d, --detach         keep running in the background --name NAME      name of the container
   -v HOST:GUEST[:ro]   share a folder or a file       -e NAME=VALUE    set a variable (--env-file FILE)
   -w FOLDER            start in this folder           -u USER[:GROUP]  run as this user
-  -p [IP:]PORT:PORT    open a port of the Mac         --network user | nat | none
+  -p [IP:]PORT:PORT    open a port of the Mac         --network user | nat | none | NAME
   --platform linux/arm64 | linux/amd64
   --cpus N  --memory SIZE                             --entrypoint PROGRAM
-  --hostname NAME  --pull always                      --rm             (containers are always removed)
+  --hostname NAME  --pull always                      --rm             remove after exit
+  --network-alias NAME  --add-host NAME:IP            -p HOST:PORT/udp publish UDP
+  --read-only  --init  --pids-limit N  --tmpfs PATH[:OPTS]  --mount type=bind|volume|tmpfs,...
+  --restart no|always|unless-stopped|on-failure
   --cold               use a new microVM also when a warm one runs
   --profile NAME       use this warm microVM
-start takes --cpus, --memory, --network and --no-rosetta. build takes --build-arg, --target, --platform, --no-cache, --network,
+start takes --cpus, --memory, --network and --no-rosetta. build takes --secret id=NAME,src=FILE, --build-arg, --target, --platform, --no-cache, --network,
 --cpus and --memory.";
 
 /// Options and the words after them. Options end at the first other word unless `mixed`.
@@ -175,7 +197,8 @@ fn unknown(option: &str) -> String {
 fn shape_of(a: &Args) -> Result<Shape, String> {
     let mut s = vm::default_shape();
     if let Some(c) = a.get("--cpus", "--cpu") {
-        s.cpus = match c.split('.').next().unwrap_or(String::new()).parse::<i64>() {
+        let whole = if c.starts_with(".") { "0".to_string() } else { c.split('.').next().unwrap_or(String::new()) };
+        s.cpus = match whole.parse::<i64>() {
             Ok(n) => if n < 1 {
                 1
             } else {
@@ -202,7 +225,7 @@ fn shape_of(a: &Args) -> Result<Shape, String> {
         } "nat" => {
             s.net = "nat".to_string();
         } "user" | "bridge" | "default" => {} n => {
-            return Err(format!("unknown network {}; use user, nat or none", n));
+            resource("network", n, false)?;
         }
     }
     Ok(s)
@@ -224,7 +247,7 @@ fn volume(text: &str) -> Result<Volume, String> {
         host = format!("{}{}", util::home(), &host[1..]);
     }
     if util::plain_name(host.as_str()) && !host.contains("/") {
-        host = format!("{}/volumes/{}", util::data_dir(), host);
+        host = format!("{}/{}", util::volumes_dir(), host);
         util::make_dir(host.as_str())?;
     }
     let full = match std::fs::canonicalize(host.as_str()) {
@@ -259,10 +282,10 @@ fn environment(a: &Args) -> Result<Vec<String>, String> {
             }
         };
         for l in text.lines() {
-            let t = l.trim();
-            if !t.is_empty() && !t.starts_with("#") && t.contains("=") {
-                out.push(t.to_string());
-            }
+            let t = l.trim_start();
+            if t.is_empty() || t.starts_with("#") { continue; }
+            if t.contains("=") { out.push(t.to_string()); }
+            else if let Ok(value) = std::env::var(t.trim()) { out.push(format!("{}={}", t.trim(), value)); }
         }
     }
     for e in a.all("--env", "-e") {
@@ -321,9 +344,19 @@ fn simple(s: &Session, r: &Request, keep: bool) -> Result<Ended, String> {
     e
 }
 
+fn mount_options(text: &str) -> std::collections::HashMap<String,String> {
+    let mut out = std::collections::HashMap::new();
+    for opt in text.split(',') {
+        let (k, v) = opt.split_once('=').unwrap_or((opt.as_str(), "true"));
+        let key = match k { "dst" | "destination" => "target", "src" => "source", "readonly" => "ro", _ => k };
+        out.insert(key.to_string(), v.to_string());
+    }
+    out
+}
+
 fn run(args: &[String]) -> Result<i32, String> {
-    let a = Args::parse(args, &["-i", "--interactive", "-t", "--tty", "-d", "--detach", "--rm", "--cold", "--init", "--privileged"],
-    &["-v", "--volume", "-e", "--env", "--env-file", "-w", "--workdir", "-u", "--user", "--name", "--platform", "--network", "--net", "--cpus", "--cpu", "-m", "--memory", "--entrypoint", "-h", "--hostname", "--pull", "--profile", "-p", "--publish"], false)?;
+    let a = Args::parse(args, &["-i", "--interactive", "-t", "--tty", "-d", "--detach", "--rm", "--cold", "--init", "--privileged", "--read-only"],
+    &["-v", "--volume", "-e", "--env", "--env-file", "-w", "--workdir", "-u", "--user", "--name", "--platform", "--network", "--net", "--cpus", "--cpu", "-m", "--memory", "--entrypoint", "-h", "--hostname", "--pull", "--profile", "-p", "--publish", "--network-alias", "--tmpfs", "--add-host", "--restart", "--pids-limit", "--mount"], false)?;
     if a.rest.is_empty() {
         return Err("run needs an image, for example: linack run alpine:3.20 uname -a".to_string());
     }
@@ -335,6 +368,39 @@ fn run(args: &[String]) -> Result<i32, String> {
     let mut volumes: Vec<Volume> = Vec::new();
     for v in a.all("--volume", "-v") {
         volumes.push(volume(v.as_str())?);
+    }
+    let mut tmpfs = a.all("--tmpfs", "--tmpfs");
+    for m in a.all("--mount", "--mount") {
+        let opts = mount_options(m.as_str());
+        let kind = opts.get("type").map(|x| x.as_str()).unwrap_or("volume");
+        let src = opts.get("source").cloned().unwrap_or(String::new());
+        let dst = opts.get("target").ok_or("--mount needs a target".to_string())?;
+        let ro = opts.contains_key("ro");
+        if kind == "tmpfs" {
+            let mut data = Vec::new();
+            for key in ["size", "mode"] { if let Some(v) = opts.get(&format!("tmpfs-{}", key)) { data.push(format!("{}={}", key, v)); } }
+            if ro { data.push("ro".to_string()); }
+            tmpfs.push(format!("{}:{}", dst, data.join(",")));
+        } else {
+            if (kind != "bind" && kind != "volume") || src.is_empty() || (kind == "volume" && !util::plain_name(src.as_str())) {
+                return Err(format!("invalid mount: {}", m));
+            }
+            let prefix = if kind == "bind" && !src.contains("/") { "./" } else { "" };
+            volumes.push(volume(format!("{}{}:{}:{}", prefix, src, dst, if ro {"ro"} else {"rw"}).as_str())?);
+        }
+    }
+    let mut networks = Vec::new();
+    for n in a.all("--network", "--net") {
+        if !["user", "bridge", "default", "none", "nat"].contains(&n.as_str()) {
+            resource("network", n.as_str(), false)?; networks.push(n);
+        }
+    }
+    if !networks.is_empty() && a.all("--network", "--net").len() != networks.len() {
+        return Err("cannot combine a named network with user, none or nat".to_string());
+    }
+    let aliases = a.all("--network-alias", "--network-alias");
+    if aliases.iter().any(|n| !util::plain_name(n.as_str())) || (!aliases.is_empty() && networks.is_empty()) {
+        return Err("--network-alias needs a valid name and user-defined network".to_string());
     }
     let mut ports: Vec<Port> = Vec::new();
     for p in a.all("--publish", "-p") {
@@ -352,6 +418,13 @@ fn run(args: &[String]) -> Result<i32, String> {
         return Err(format!("not a name for a container: {}", name));
     }
     let image = oci::need(a.rest[0].as_str(), platform.as_str(), a.get("--pull", "--pull") == Some("always".to_string()))?;
+    // An image VOLUME is writable even on a read-only root. A user mount
+    // always takes precedence over an anonymous volume.
+    for dest in &image.settings.volumes {
+        if !dest.starts_with("/") || dest.contains(":") || dest.contains("|") { return Err("invalid image volume".to_string()); }
+        if volumes.iter().any(|v| v.guest == *dest) || tmpfs.iter().any(|v| v.split(':').next() == Some(dest.clone())) { continue; }
+        tmpfs.push(dest.clone());
+    }
     let mut r = Request::new("run");
     let streams = terminal(&mut r, &a)?;
     for l in &image.layers {
@@ -368,6 +441,7 @@ fn run(args: &[String]) -> Result<i32, String> {
     } else if own.is_empty() {
         own = image.settings.cmd.clone();
     }
+    let cmd = own.clone();
     for x in own {
         argv.push(x);
     }
@@ -377,10 +451,11 @@ fn run(args: &[String]) -> Result<i32, String> {
     for x in &argv {
         r.add("arg", x.as_str());
     }
-    for e in &image.settings.env {
-        r.add("env", e.as_str());
-    }
+    let mut env = image.settings.env.clone();
     for e in environment(&a)? {
+        if let Some((k, v)) = e.split_once('=') { builder::set_env(&mut env, k, v); }
+    }
+    for e in &env {
         r.add("env", e.as_str());
     }
     r.add("cwd", a.get("--workdir", "-w").unwrap_or(image.settings.cwd.clone()).as_str());
@@ -392,12 +467,71 @@ fn run(args: &[String]) -> Result<i32, String> {
     r.flag("detach", detach);
     r.flag("keep", detach && !a.has("--rm", "--rm"));
 
+    let host = a.get("--hostname", "-h").unwrap_or(name.clone());
+    if !util::plain_name(host.as_str()) { return Err("invalid hostname".to_string()); }
+    let policy = a.get("--restart", "--restart").unwrap_or("no".to_string());
+    if !["no", "always", "on-failure", "unless-stopped"].contains(&policy.as_str()) || (policy != "no" && !detach) {
+        return Err("--restart requires -d and no, always, on-failure or unless-stopped".to_string());
+    }
+    r.add("policy", policy.as_str());
+    r.flag("readonly", a.has("--read-only", "--read-only"));
+    r.flag("init", a.has("--init", "--init"));
+    if let Some(mem) = a.get("--memory", "-m") {
+        r.add("memory", format!("{}", util::mebibytes(mem.as_str()).unwrap() * 1048576).as_str());
+    }
+    if let Some(cpu) = a.get("--cpus", "--cpu") {
+        let quota = (cpu.parse::<f64>().unwrap_or(0.0) * 100000.0) as i64;
+        if quota < 1000 { return Err("--cpus needs at least 0.01".to_string()); }
+        r.add("quota", format!("{} 100000", quota).as_str());
+    }
+    if let Some(n) = a.get("--pids-limit", "--pids-limit") {
+        if n != "-1" {
+            if n.parse::<i64>().unwrap_or(0) < 1 { return Err("invalid --pids-limit".to_string()); }
+            r.add("pids", n.as_str());
+        }
+    }
+    let mut hosts = String::new();
+    for entry in a.all("--add-host", "--add-host") {
+        let (key, ip) = entry.split_once(':').or(entry.split_once('=')).ok_or("--add-host needs HOST:IP".to_string())?;
+        let ip = if ip == "host-gateway" { "10.0.2.2" } else { ip };
+        if !util::plain_name(key) || !net::valid_ipv4(ip) { return Err(format!("invalid host: {}", entry)); }
+        hosts.push_str(format!("{}\t{}\n", ip, key).as_str());
+    }
+    r.add("hosts", hosts.as_str());
+    r.add("networks", networks.join(",").as_str());
+    r.add("aliases", aliases.join(" ").as_str());
+    let mut mounts = Vec::new();
+    for v in &volumes {
+        let prefix = format!("{}/", std::fs::canonicalize(util::volumes_dir()).map(|x| x.display().to_string()).unwrap_or(util::volumes_dir()));
+        let key = v.path.strip_prefix(prefix.as_str()).unwrap_or("");
+        mounts.push(json!({"Type":if key.is_empty() {"bind"} else {"volume"}, "Name":key, "Source":if v.name.is_empty() {v.path.clone()} else {format!("{}/{}", v.path, v.name)}, "Destination":v.guest, "RW":!v.ro}));
+    }
+    for t in &tmpfs {
+        if !t.starts_with("/") { return Err("tmpfs needs an absolute target".to_string()); }
+        r.add("tmpfs", t.as_str());
+        mounts.push(json!({"Type":"tmpfs", "Destination":t.split(':').next().unwrap()}));
+    }
+    let mut netmap = json!({});
+    for key in &networks { netmap[key.as_str()] = json!({"Aliases":aliases}); }
+    let mut restart = Vec::new();
+    if detach {
+        if a.get("--name", "--name").is_none() { restart = row(&["--name", name.as_str()]); }
+        for arg in args { restart.push(arg.clone()); }
+    }
+    let mut cfg = oci::config_json_of(&image, &Vec::new())["config"].clone();
+    cfg["Image"] = json!(a.rest[0]); cfg["Hostname"] = json!(host);
+    cfg["User"] = json!(a.get("--user", "-u").unwrap_or(image.settings.user.clone()));
+    cfg["WorkingDir"] = json!(a.get("--workdir", "-w").unwrap_or(image.settings.cwd.clone()));
+    cfg["Env"] = json!(env); cfg["Cmd"] = json!(cmd);
+    if let Some(ep) = a.get("--entrypoint", "--entrypoint") { cfg["Entrypoint"] = json!([ep]); }
+    let mut meta = json!({"Id":util::random_id(), "Name":name, "Image":image.digest, "Config":cfg, "Mounts":mounts, "Architecture":image.platform.replace("linux/", ""), "Layers": image.layers,
+        "NetworkSettings":{"Networks":netmap,"Ports":{}}, "RunArgs":restart, "HostConfig":{"RestartPolicy":{"Name":policy},"ReadonlyRootfs":a.has("--read-only", "--read-only")}});
     let profile = profile_of(&a);
     let named = a.get("--profile", "--profile").is_some();
     if a.has("--cold", "--cold") && (detach || named) {
         return Err("--cold does not go together with -d or --profile".to_string());
     }
-    let own_vm = a.has("--cold", "--cold") || ((a.get("--cpus", "--cpu").is_some() || a.get("--memory", "-m").is_some()) && !named && !detach);
+    let own_vm = a.has("--cold", "--cold");
     // A held connection: the microVM of a profile cannot end between here and the request.
     let mut held: i64 = -1;
     let session = if detach {
@@ -468,10 +602,13 @@ fn run(args: &[String]) -> Result<i32, String> {
     }
     if setup_err.is_empty() {
         for p in &ports {
-            if let Err(e) = session.publish(fd, name.as_str(), p) {
-                setup_err = e;
-                break;
-            }
+            let bound = match session.publish(fd, name.as_str(), p) {
+                Ok(n) => n, Err(e) => { setup_err = e; break; }
+            };
+            let key = format!("{}/{}", p.inside, if p.udp {"udp"} else {"tcp"});
+            let map = &mut meta["NetworkSettings"]["Ports"];
+            if !map[key.as_str()].is_array() { map[key.as_str()] = json!([]); }
+            map[key.as_str()].as_array_mut().unwrap().push(json!({"HostIp":p.address,"HostPort":format!("{}",bound)}));
         }
     }
     if !setup_err.is_empty() {
@@ -479,6 +616,7 @@ fn run(args: &[String]) -> Result<i32, String> {
         session.end();
         return Err(setup_err);
     }
+    r.add("meta", meta.to_string().as_str());
     r.send(fd);
     let ended = attend(fd, &if detach {
         Streams {
@@ -686,11 +824,19 @@ fn rm(args: &[String]) -> Result<i32, String> {
 }
 
 fn logs(args: &[String]) -> Result<i32, String> {
-    let a = Args::parse(args, &[], &["--profile"], true)?;
+    let a = Args::parse(args, &["-f", "--follow", "-t", "--timestamps"], &["--profile", "--tail", "-n"], true)?;
     if a.rest.len() != 1 {
         return Err("logs needs the name of a container".to_string());
     }
     let mut r = Request::new("logs");
+    r.flag("follow", a.has("-f", "--follow"));
+    r.flag("timestamps", a.has("-t", "--timestamps"));
+    if let Some(n) = a.get("--tail", "-n") {
+        if n != "all" {
+            if n.parse::<u64>().is_err() { return Err("invalid tail count".to_string()); }
+            r.add("tail", n.as_str());
+        }
+    }
     r.add("name", a.rest[0].as_str());
     Ok(simple(&session_of(profile_of(&a).as_str())?, &r, false)?.code)
 }
@@ -872,7 +1018,7 @@ fn copy_in(s: &Session, r: &Request, from: &str, name: &str, work: &str) -> Resu
 }
 
 fn build(args: &[String]) -> Result<i32, String> {
-    let a = Args::parse(args, &["--no-cache", "--pull", "-q", "--quiet"], &["-t", "--tag", "-f", "--file", "--build-arg", "--target", "--platform", "--network", "--net", "--cpus", "--cpu", "-m", "--memory", "--progress"], true)?;
+    let a = Args::parse(args, &["--no-cache", "--pull", "-q", "--quiet"], &["-t", "--tag", "-f", "--file", "--build-arg", "--target", "--platform", "--network", "--net", "--cpus", "--cpu", "-m", "--memory", "--progress", "--secret"], true)?;
     if a.rest.len() != 1 {
         return Err("build needs the folder with the files, for example: linack build -t app .".to_string());
     }
@@ -892,7 +1038,7 @@ fn build(args: &[String]) -> Result<i32, String> {
     }
     let quiet = a.has("--quiet", "-q");
     let image = builder::build(&builder::Options {
-        context: context, file: file, tags: a.all("--tag", "-t"), platform: platform, target: a.get("--target", "--target").unwrap_or(String::new()), args: a.all("--build-arg", "--build-arg"), no_cache: a.has("--no-cache", "--no-cache"), pull: a.has("--pull", "--pull"), quiet: quiet, shape: shape
+        secrets: a.all("--secret", "--secret"), context: context, file: file, tags: a.all("--tag", "-t"), platform: platform, target: a.get("--target", "--target").unwrap_or(String::new()), args: a.all("--build-arg", "--build-arg"), no_cache: a.has("--no-cache", "--no-cache"), pull: a.has("--pull", "--pull"), quiet: quiet, shape: shape
     })?;
     if !quiet {
         eprintln!("linack: built {} in {:.1} s", oci::short(image.name.as_str()), since.elapsed().as_millis() as f64 / 1000.0);
@@ -1146,8 +1292,244 @@ fn doctor() -> Result<i32, String> {
     })
 }
 
+fn registry(op: &str, args: &[String]) -> Result<i32, String> {
+    let a = match op {
+        "login" => Args::parse(args, &["--password-stdin"], &["-u", "--username", "-p", "--password"], true)?,
+        "logout" => Args::parse(args, &[], &[], true)?,
+        "load" => Args::parse(args, &[], &["-i", "--input"], true)?,
+        "save" => Args::parse(args, &[], &["-o", "--output", "--platform"], true)?,
+        _ => Args::parse(args, &["-q", "--quiet"], &["--platform"], true)?
+    };
+    let name = a.rest.first().cloned().unwrap_or(String::new());
+    let platform = match a.get("--platform", "--platform") {
+        Some(p) => oci::platform(p.as_str())?, None => String::new()
+    };
+    match op {
+        "login" if a.rest.len() <= 1 => {
+            let mut user = a.get("--username", "-u").unwrap_or(String::new());
+            let terminal = std::io::stdin().is_terminal() && !a.has("--password-stdin", "--password-stdin");
+            if user.is_empty() && terminal {
+                eprint!("Username: ");
+                let _ = std::io::stdin().read_line(&mut user);
+                user = user.trim().to_string();
+            }
+            let mut pass = a.get("--password", "-p").unwrap_or(String::new());
+            if pass.is_empty() && terminal { pass = util::password(); }
+            if a.has("--password-stdin", "--password-stdin") {
+                if !pass.is_empty() { return Err("use either -p or --password-stdin".to_string()); }
+                let _ = std::io::stdin().read_line(&mut pass);
+                pass = pass.trim_end_matches('\n').trim_end_matches('\r').to_string();
+            }
+            if user.is_empty() || user.contains(":") || pass.is_empty() { return Err("provide -u USER and --password-stdin".to_string()); }
+            println!("logged in to {}", oci::login(name.as_str(), user.as_str(), pass.as_str())?);
+        }
+        "logout" if a.rest.len() <= 1 => {
+            oci::logout(name.as_str())?;
+            println!("logged out of {}", oci::normalize_server(name.as_str()));
+        }
+        "tag" if a.rest.len() == 2 => { oci::tag(name.as_str(), a.rest[1].as_str(), platform.as_str())?; }
+        "push" if a.rest.len() == 1 => println!("{}", oci::push(name.as_str(), platform.as_str(), a.has("-q", "--quiet"))?),
+        "save" => oci::save_archive(&a.rest, a.get("--output", "-o").unwrap_or(String::new()).as_str(), platform.as_str())?,
+        "load" if a.rest.is_empty() => for tag in oci::load_archive(a.get("--input", "-i").unwrap_or(String::new()).as_str())? { println!("Loaded image: {}", tag); },
+        _ => return Err(format!("invalid arguments for {}", op))
+    }
+    Ok(0)
+}
+
+fn resource_dir(kind: &str) -> String { format!("{}/{}s", util::data_dir(), kind) }
+fn resource(kind: &str, name: &str, create: bool) -> Result<String, String> {
+    if !util::plain_name(name) { return Err(format!("invalid {} name: {}", kind, name)); }
+    if kind == "network" && ["none", "user", "default", "bridge", "nat"].contains(&name) {
+        return Err(format!("reserved network name: {}", name));
+    }
+    let path = format!("{}/{}", resource_dir(kind), name);
+    if create { util::make_dir(path.as_str())?; }
+    if !util::is_dir(path.as_str()) { return Err(format!("no such {}: {}", kind, name)); }
+    Ok(path)
+}
+
+fn metadata(s: &Session, name: &str) -> Result<Value, String> {
+    let mut r = Request::new("meta"); r.add("name", name);
+    let bytes = simple(s, &r, true)?.output;
+    let text = String::from_utf8_lossy(&bytes).to_string();
+    let (ip, data) = text.split_once('\n').ok_or("missing metadata".to_string())?;
+    let mut v: Value = serde_json::from_str(data).map_err(|_| "invalid metadata".to_string())?;
+    v["NetworkSettings"]["IPAddress"] = json!(ip);
+    if let Some(networks) = v["NetworkSettings"]["Networks"].as_object_mut() {
+        for (_, net) in networks.iter_mut() { net["IPAddress"] = json!(ip); }
+    }
+    Ok(v)
+}
+
+fn uses(kind: &str, name: &str) -> Result<Vec<Value>, String> {
+    let mut users = Vec::new();
+    for p in vm::profiles() {
+        if vm::running(p.as_str()).is_none() { continue; }
+        let s = Session { profile: p };
+        for c in containers(&s)? {
+            let v = metadata(&s, c[0].as_str())?;
+            let used = if kind == "network" { v["NetworkSettings"]["Networks"][name].is_object() }
+            else { v["Mounts"].as_array().map(|l| l.iter().any(|m| m["Name"].as_str() == Some(name))).unwrap_or(false) };
+            if used { users.push(json!({"Name":c[0], "IPv4Address":v["NetworkSettings"]["IPAddress"]})); }
+        }
+    }
+    Ok(users)
+}
+
+fn resources(kind: &str, args: &[String]) -> Result<i32, String> {
+    let a = Args::parse(args, &["-q", "-f", "--force"], &[], true)?;
+    if a.rest.is_empty() { return Err(format!("{} create|ls|inspect|rm|prune", kind)); }
+    let op = a.rest[0].as_str();
+    let all = ["ls", "list", "prune"].contains(&op);
+    let names = if all { util::files_in(resource_dir(kind).as_str()) } else { a.rest[1..].to_vec() };
+    if !all && names.is_empty() { return Err(format!("{} {} needs a name", kind, op)); }
+    let mut inspected = Vec::new();
+    for n in &names {
+        if all && !util::plain_name(n.as_str()) { continue; }
+        let path = resource(kind, n.as_str(), op == "create")?;
+        match op {
+            "create" | "ls" | "list" => println!("{}", n),
+            "inspect" => inspected.push(json!({"Name": n, "Id": std::crypto::sha256::str(path.as_str()), "Driver": if kind == "network" { "bridge" } else { "local" }, "Mountpoint":path, "Containers":uses(kind, n.as_str())?})),
+            "rm" | "prune" => {
+                if !uses(kind, n.as_str())?.is_empty() {
+                    if op == "prune" { continue; }
+                    return Err(format!("{} {} is in use", kind, n));
+                }
+                std::fs::remove_dir_all(std::path::Path::new(path.as_str())).map_err(|e| format!("cannot remove {}: {}", n, e))?;
+                println!("{}", n);
+            }
+            _ => return Err(format!("unknown {} command {}", kind, op))
+        }
+    }
+    if op == "inspect" { println!("{}", serde_json::to_string_pretty(&inspected).unwrap()); }
+    Ok(0)
+}
+
+fn system_prune(args: &[String]) -> Result<i32, String> {
+    let a = Args::parse(args, &["-f", "--force", "--volumes"], &[], true)?;
+    if a.rest != vec!["prune".to_string()] { return Err("usage: linack system prune [-f]".to_string()); }
+    if !a.has("-f", "--force") {
+        eprintln!("Remove stopped containers, unused networks and build cache? [y/N]");
+        let mut line = String::new(); let _ = std::io::stdin().read_line(&mut line);
+        if !line.trim().eq_ignore_ascii_case("y") { return Ok(0); }
+    }
+    for p in vm::profiles() {
+        if vm::running(p.as_str()).is_some() {
+            for c in containers(&Session { profile: p.clone() })? {
+                if c[1].starts_with("exited") { rm(&row(&["--profile", p.as_str(), c[0].as_str()]))?; }
+            }
+        }
+    }
+    resources("network", &row(&["prune"]))?;
+    if a.has("--volumes", "--volumes") { resources("volume", &row(&["prune"]))?; }
+    if !vm::profiles().iter().any(|p| vm::running(p.as_str()).is_some()) {
+        println!("freed {}", util::human(oci::collect(true)));
+    }
+    Ok(0)
+}
+
+fn signal_number(text: &str) -> Result<i64, String> {
+    let names = ["", "HUP", "INT", "QUIT", "ILL", "TRAP", "ABRT", "BUS", "FPE", "KILL", "USR1", "SEGV", "USR2", "PIPE", "ALRM", "TERM", "STKFLT", "CHLD", "CONT", "STOP", "TSTP", "TTIN", "TTOU", "URG", "XCPU", "XFSZ", "VTALRM", "PROF", "WINCH", "IO", "PWR", "SYS"];
+    let up = text.to_uppercase();
+    let code = up.strip_prefix("SIG").unwrap_or(up.as_str());
+    let n = code.parse::<i64>().unwrap_or(names.iter().position(|x| *x == code).unwrap_or(0) as i64);
+    if n < 1 || n > 64 { return Err(format!("invalid signal {}", text)); }
+    Ok(n)
+}
+
+fn manage(op: &str, args: &[String]) -> Result<i32, String> {
+    let a = Args::parse(args, &["--no-stream"], &["--profile", "-s", "--signal", "-t", "--time", "--timeout"], true)?;
+    if !util::plain_name(profile_of(&a).as_str()) { return Err("invalid VM profile".to_string()); }
+    if op == "stats" { return stats(&a); }
+    if a.rest.is_empty() { return Err(format!("{} needs a name", op)); }
+    let s = Session { profile: profile_of(&a) };
+    let list = if vm::running(s.profile.as_str()).is_some() { containers(&s)? } else { Vec::new() };
+    let mut out = Vec::new();
+    for n in &a.rest {
+        let Some(c) = list.iter().find(|c| c[0] == *n) else {
+            if op == "inspect" {
+                if let Some(i) = oci::find_any(n.as_str(), "")? { out.push(oci::inspect_json(&i)); continue; }
+            }
+            return Err(format!("no such container or image: {}", n));
+        };
+        let running = c[1] == "running";
+        let mut v = metadata(&s, n.as_str())?;
+        if op == "inspect" {
+            v["State"] = json!({"Status": if running { "running" } else { "exited" }, "Running": running, "ExitCode": c[1].strip_prefix("exited ").unwrap_or("0").parse::<i64>().unwrap_or(0)});
+            v.as_object_mut().unwrap().remove("RunArgs"); out.push(v); continue;
+        }
+        if op == "port" {
+            if let Some(ports) = v["NetworkSettings"]["Ports"].as_object() {
+                for (key, values) in ports {
+                    if let Some(bindings) = values.as_array() {
+                        for b in bindings { println!("{} -> {}:{}", key, b["HostIp"].as_str().unwrap_or(""), b["HostPort"].as_str().unwrap_or("")); }
+                    }
+                }
+            }
+            continue;
+        }
+        if op == "restart" && !running {
+            let original: Vec<String> = serde_json::from_value(v["RunArgs"].clone()).map_err(|_| "missing run options".to_string())?;
+            if original.is_empty() { return Err("only detached containers can restart".to_string()); }
+            let hold = vm::hold(s.profile.as_str()).unwrap_or(-1);
+            let result = rm(&row(&["--profile", s.profile.as_str(), n.as_str()])).and_then(|_| run(&original));
+            util::close_fd(hold); result?; continue;
+        }
+        if op == "restart" && v["RunArgs"].as_array().map(|a| a.is_empty()).unwrap_or(true) {
+            return Err("only detached containers can restart".to_string());
+        }
+        let mut r = Request::new(if op == "restart" { "restart" } else { "signal" });
+        r.add("name", n.as_str());
+        let default = if op == "kill" { "KILL" } else { v["Config"]["StopSignal"].as_str().unwrap_or("TERM") };
+        let sig = signal_number(a.get("-s", "--signal").unwrap_or(default.to_string()).as_str())?;
+        r.add("sig", format!("{}", sig).as_str());
+        if op != "kill" {
+            let timeout = a.get("-t", "--time").or(a.get("--timeout", "--timeout")).unwrap_or("10".to_string());
+            if timeout.parse::<i64>().unwrap_or(-1) < 0 { return Err("invalid timeout".to_string()); }
+            r.add("grace", timeout.as_str());
+        }
+        simple(&s, &r, false)?;
+        println!("{}", n);
+    }
+    if op == "inspect" { println!("{}", serde_json::to_string_pretty(&out).unwrap()); }
+    Ok(0)
+}
+
+fn stats(a: &Args) -> Result<i32, String> {
+    let s = session_of(profile_of(a).as_str())?;
+    let mut prev = std::collections::HashMap::new();
+    let mut sampled = false;
+    let mut start = std::time::Instant::now();
+    loop {
+        let mut rows = vec![row(&["NAME", "CPU %", "RSS", "PIDS"])];
+        let elapsed = start.elapsed().as_micros() as f64;
+        start = std::time::Instant::now();
+        for c in containers(&s)? {
+            if c[1] != "running" || (!a.rest.is_empty() && !a.rest.contains(&c[0])) { continue; }
+            let mut r = Request::new("stats"); r.add("name", c[0].as_str());
+            let text = String::from_utf8_lossy(&simple(&s, &r, true)?.output).to_string();
+            let values: Vec<u64> = text.split_whitespace().map(|x| x.parse::<u64>().unwrap_or(0)).collect();
+            if values.len() != 3 { continue; }
+            let old = prev.insert(c[0].clone(), values[0]);
+            if let Some(before) = old {
+                let pct = (values[0] as f64 - before as f64) * 100.0 / elapsed;
+                rows.push(vec![c[0].clone(), format!("{:.2}%", pct), util::human(values[1]), format!("{}", values[2])]);
+            }
+        }
+        if sampled && rows.len() == 1 && !a.rest.is_empty() { return Err("no matching running container".to_string()); }
+        if sampled || prev.is_empty() {
+            table(&rows);
+            if a.has("--no-stream", "--no-stream") || prev.is_empty() { break; }
+        }
+        sampled = true;
+        std::time::sleep_ms(if rows.len() > 1 { 1000 } else { 100 });
+    }
+    Ok(0)
+}
+
 fn command(name: &str, rest: &[String]) -> Result<i32, String> {
     match name {
+        "compose" => compose::run(rest),
         "run" => run(rest),
         "exec" => exec(rest),
         "shell" => shell(rest),
@@ -1184,7 +1566,23 @@ fn command(name: &str, rest: &[String]) -> Result<i32, String> {
         "wait" => wait(rest),
         "cp" => copy(rest),
         "start" => start(rest),
-        "stop" => stop(rest),
+        "stop" => {
+            let a = Args::parse(rest, &["--all", "-a", "-f", "--force"], &["--profile", "--time", "-t", "--timeout", "--signal", "-s"], true)?;
+            if !a.has("-a", "--all") && !a.rest.is_empty() {
+                if let Ok(s) = session_of(profile_of(&a).as_str()) {
+                    if containers(&s)?.iter().any(|c| c[0] == a.rest[0] && c[1] == "running") { return manage("stop", rest); }
+                }
+            }
+            stop(rest)
+        }
+        "vm" if !rest.is_empty() => match rest[0].as_str() {
+            "stop" => stop(&rest[1..]), "start" | "status" | "list" | "ls" | "delete" => command(rest[0].as_str(), &rest[1..]),
+            _ => Err("vm start|stop|status|list|delete".to_string())
+        },
+        "kill" | "restart" | "port" | "inspect" | "stats" => manage(name, rest),
+        "system" => system_prune(rest),
+        "volume" | "network" => resources(name, rest),
+        "tag" | "push" | "save" | "load" | "login" | "logout" => registry(name, rest),
         "delete" => delete(rest),
         "status" => status(rest),
         "list" | "ls" => list(rest),
@@ -1247,7 +1645,7 @@ fn main() {
             125
         }
     };
-    update::maybe_print_notice();
+    if name != "save" { update::maybe_print_notice(); }
     std::process::exit(code);
 }
 

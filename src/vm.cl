@@ -234,16 +234,15 @@ impl Session {
     }
 
     /// Opens a port of the Mac for a container.
-    pub fn publish(&self, fd: i64, name: &str, p: &Port) -> Result<(), String> {
+    pub fn publish(&self, fd: i64, name: &str, p: &Port) -> Result<i64, String> {
         if self.is_cold() {
-            net::listen(p, name)?;
-            return Ok(());
+            return Ok(net::listen(p, name)?.bound);
         }
         util::send(fd, b'P', &json!( {
             "name": name, "port": serde_json::to_value(p).unwrap()
         }).to_string().into_bytes());
         match client::next_frame(fd) {
-            Some((b'P', _)) => Ok(()),
+            Some((b'P', b)) => Ok(String::from_utf8_lossy(&b).to_string().parse::<i64>().unwrap_or(p.outside)),
             Some((b'M', b)) => Err(String::from_utf8_lossy(&b).to_string()),
             _ => Err("the microVM closed the connection".to_string()),
         }
@@ -755,8 +754,9 @@ fn carry(client_fd: i64, shares: Arc<Mutex<Shares>>, gate: &Arc<Mutex<Gate>>, so
             let p: Port = serde_json::from_value(v["port"].clone()).unwrap_or(Port::default());
             match net::listen(&p, name.as_str()) {
                 Ok(l) => {
+                    let port = format!("{}", l.bound);
                     open.push(l);
-                    util::send(client_fd, b'P', &Vec::new());
+                    util::send(client_fd, b'P', &port.into_bytes());
                 }
                 Err(e) => {
                     util::send(client_fd, b'M', &e.into_bytes());

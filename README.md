@@ -2,7 +2,7 @@
 
 Linack ran an arm64 Linux container on Apple silicon in 12.6 ms with a warm VM, 16.6× faster than Docker on stock Colima at 210 ms.
 
-One 0.9 MB program starts a small Linux VM for your command and shuts it down when the command exits. No background service is required. For a test suite, keep a VM warm with `linack start` and stop it with `linack stop`.
+One small program starts a small Linux VM for your command and shuts it down when the command exits. No background service is required. For a test suite, keep a VM warm with `linack start` and stop it with `linack stop`.
 
 | Workload (alpine:3, Apple M5 Max) | Linack 0.1.2 | Stock Colima 0.10.3 |
 | --- | ---: | ---: |
@@ -63,7 +63,11 @@ linack rm -f web
 linack stop
 ```
 
-Containers in one warm microVM share a Linux kernel; a cold run shares nothing. Not there yet: private registries, compose files and networks between containers. [All commands and limits](docs/ARCHITECTURE.md), [updates](docs/updates.md), [changes](CHANGELOG.md).
+Containers in one warm microVM share a Linux kernel; a cold run shares nothing. Create a shared network with `linack network create app` and run containers with `--network app --name NAME` to reach them by name, without publishing ports. Or use `linack compose up -d`, `linack compose ps`, and `linack compose down` with a Compose file.
+
+Use `linack login SERVER -u USER --password-stdin` for a private registry, `linack tag app SERVER/team/app:latest` and `linack push SERVER/team/app:latest` to publish. For offline use, `linack save -o app.tar app` and `linack load -i app.tar`.
+
+[All commands and limits](docs/ARCHITECTURE.md), [updates](docs/updates.md), [changes](CHANGELOG.md).
 
 ## Privacy
 

@@ -114,5 +114,117 @@ is "starts while it ends" "$(cat "$W/parallel")" ""
 is "and nothing is left" "$(stopped)" "default is stopped"
 is "nothing keeps running" "$(ps -axo command | grep -c "^$L ")" 0
 
+# Local images must round-trip without a registry.
+"$L" tag "$I" saved:local; is "tag" $? 0
+has "image inspect" "$("$L" inspect saved:local)" '"Architecture": "arm64"'
+"$L" save -o "$W/saved.tar" saved:local; is "save archive" $? 0
+has "Docker manifest" "$(tar -tf "$W/saved.tar")" manifest.json
+"$L" rmi saved:local >/dev/null
+"$L" load -i "$W/saved.tar" >/dev/null; is "load archive" $? 0
+is "offline image runs" "$("$L" run --rm saved:local echo restored)" restored
+
+# No secret, cache contents or tmpfs data may appear in the image.
+mkdir "$W/build2"; echo token >"$W/secret"; cd "$W/build2"
+echo bound >input; echo packed >member; COPYFILE_DISABLE=1 tar czf payload.tar.gz member
+cat >Dockerfile <<'D'
+FROM alpine:3.20 AS prep
+COPY <<'HERE' /inline
+from-heredoc
+HERE
+RUN <<-SCRIPT
+	cat /inline >/built
+	SCRIPT
+FROM alpine:3.20
+ADD payload.tar.gz /unpacked/
+RUN --mount=type=cache,id=e2e-cache,target=/cache --mount=type=secret,id=demo,required --mount=type=tmpfs,target=/scratch <<'STEP'
+set -e
+test "$(cat /run/secrets/demo)" = token
+echo data > /scratch/transient
+if [ -f /cache/saved ]; then cat /cache/saved > /result; else echo persisted >/cache/saved; fi
+STEP
+RUN --mount=type=bind,source=input,target=/input cat /input >>/result
+RUN --mount=type=bind,from=prep,source=/built,target=/file cat /file /unpacked/member >>/result
+STOPSIGNAL SIGQUIT
+HEALTHCHECK --interval=1s CMD test -f /result
+VOLUME ["/data"]
+ONBUILD RUN echo yes >/triggered
+D
+for i in 1 2; do
+  "$L" build --no-cache --secret id=demo,src=../secret -t build2 . > /dev/null 2>"$W/build$i.log"; is "Dockerfile mounts build $i" $? 0
+done
+is "cache persists across builds; bind, heredocs and ADD" "$("$L" run --rm build2 cat /result | xargs)" 'persisted bound from-heredoc packed'
+"$L" run --rm build2 sh -ec 'test ! -e /run/secrets/demo && test ! -e /cache/saved && test ! -e /scratch/transient'; is "ephemeral mounts not committed" $? 0
+has "image stop signal" "$("$L" inspect build2)" SIGQUIT
+has "image healthcheck" "$("$L" inspect build2)" CMD-SHELL
+printf 'FROM build2\n' >Child
+"$L" build -q -f Child -t triggered . >/dev/null; is "ONBUILD" "$("$L" run --rm triggered cat /triggered)" yes
+cd - >/dev/null
+
+"$L" vm start >/dev/null; is "vm alias" $? 0
+"$L" network create isolated >/dev/null; is "network create" $? 0
+"$L" run -d --network isolated --network-alias backend --name c2 --init --cpus 0.5 --memory 128m --pids-limit 25 "$I" sh -c 'echo first; echo ready; while :; do printf "HTTP/1.0 200 OK\r\n\r\npeer\n" | nc -l -p 80 >/dev/null; done' >/dev/null
+"$L" run -d --network isolated --name c1 --entrypoint sleep curlimages/curl:8.14.1 100 >/dev/null
+is "container DNS + TCP" "$("$L" exec c1 curl -fsS --max-time 3 http://c2/)" peer
+is "DNS alias" "$("$L" exec c1 curl -fsS --max-time 3 http://backend/)" peer
+"$L" run -d --network isolated --name echo-udp "$I" sh -c 'echo replied | nc -u -l -p 9000 -w 4' >/dev/null
+sleep 0.2
+is "container DNS + UDP" "$("$L" run --rm --network isolated "$I" sh -c 'echo ping | nc -u -w 1 echo-udp 9000')" replied
+"$L" rm -f echo-udp >/dev/null
+has "network membership" "$("$L" network inspect isolated)" c2
+has "container inspect" "$("$L" inspect c1)" '10.89.'
+has "timestamps" "$("$L" logs -t c2)" 'Z ready'
+is "logs tail" "$("$L" logs --tail 1 c2)" ready
+has "stats" "$("$L" stats --no-stream c2)" c2
+is "cgroup limits" "$("$L" exec --vm sh -c 'cd /sys/fs/cgroup/linack/c2; cat memory.max cpu.max pids.max' | xargs)" '134217728 50000 100000 25'
+"$L" kill c1 >/dev/null; is "kill" $? 0
+"$L" wait c1; is "killed status" $? 137
+"$L" restart -t 1 c2 >/dev/null; is "restart" "$("$L" exec c2 hostname)" c2
+"$L" stop -t 1 c2 >/dev/null; is "container stop leaves VM up" "$("$L" ps -q)" ''
+"$L" rm c1 c2 >/dev/null; "$L" network rm isolated >/dev/null; is "network cleanup" $? 0
+"$L" run -d --name datagram -p 19537:8000/udp "$I" sh -c 'echo pong | nc -u -l -p 8000 -w 5' >/dev/null
+sleep 0.2
+has "port" "$("$L" port datagram)" '8000/udp -> 127.0.0.1:19537'
+is "UDP publish" "$(echo ping | nc -u -w 1 127.0.0.1 19537)" pong
+"$L" rm -f datagram >/dev/null
+printf 'GREETING=hello\n' >"$W/env"
+is "env, user, hostname, init, hosts, read-only, tmpfs" "$("$L" run --rm --init --hostname machine --add-host custom:1.2.3.4 --env-file "$W/env" --user 1001:1002 --read-only --tmpfs /work:size=1m --entrypoint sh "$I" -ec 'test $$ -gt 1 && grep -q custom /etc/hosts && ! touch /tmp/no 2>/dev/null && touch /work/yes && echo "$GREETING" "$(id -u)" "$(id -g)" "$(hostname)"')" 'hello 1001 1002 machine'
+"$L" volume create store >/dev/null; has "volume ls" "$("$L" volume ls)" store
+"$L" run --rm --mount type=volume,src=store,dst=/data "$I" sh -c 'echo held >/data/file'
+is "named volume" "$("$L" run --rm -v store:/data:ro "$I" cat /data/file)" held
+"$L" volume rm store >/dev/null; is "volume cleanup" $? 0
+"$L" run -d --name retry --restart on-failure "$I" sh -c 'if [ ! -e /once ]; then touch /once; echo first; exit 1; fi; echo second' >/dev/null
+is "policy and logs follow" "$("$L" logs -f retry | xargs)" 'first second'
+"$L" rm retry >/dev/null
+"$L" vm stop >/dev/null
+
+cat >"$W/compose.yaml" <<'YAML'
+services:
+  client:
+    image: alpine:3.20
+    command: [sh, -c, 'echo "$GREETING"; sleep 100']
+    environment: {GREETING: "${LINACK_E2E_VALUE:-composed}"}
+    volumes: ["state:/state"]
+    depends_on:
+      web: {condition: service_healthy}
+  web:
+    image: alpine:3.20
+    command: [sh, -c, 'touch /ready; while :; do printf "HTTP/1.0 200 OK\r\n\r\nserved\n" | nc -l -p 80 >/dev/null; done']
+    healthcheck:
+      test: [CMD, test, -f, /ready]
+      interval: 100ms
+      retries: 10
+volumes:
+  state:
+YAML
+compose() { "$L" compose -f "$W/compose.yaml" -p demo "$@"; }
+compose up -d >/dev/null; is "compose up" $? 0
+is "compose service communication" "$(compose exec client wget -qO- -T 3 http://web/)" served
+has "compose ps" "$(compose ps)" demo-client-1
+is "compose interpolation and logs" "$(compose logs client)" composed
+compose down -v >/dev/null; is "compose down" $? 0
+is "compose removes volumes" "$("$L" volume ls | grep -c '^demo_state$')" 0
+is "compose removes network" "$("$L" network ls | grep -c '^demo_default$')" 0
+is "compose releases VM" "$(stopped)" 'default is stopped'
+
 echo "$passed passed, $failed failed"
 [ "$failed" = 0 ]

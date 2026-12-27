@@ -13,6 +13,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <netinet/in.h>
 #include <sys/time.h>
 #include <termios.h>
 #include <unistd.h>
@@ -117,6 +118,61 @@ int64_t lk_udp_timeout(ClackString host, ClackString port, int64_t timeout_ms) {
     clack_cstr_close(&h); return fd;
 }
 int64_t lk_udp(ClackString host, ClackString port) { return lk_udp_timeout(host, port, 60000); }
+int64_t lk_udp_bind(ClackString host, ClackString port) {
+    ClackCStr h, p; struct addrinfo want = {.ai_socktype = SOCK_DGRAM, .ai_flags = AI_NUMERICHOST | AI_NUMERICSERV | AI_PASSIVE}, *a = NULL; int fd = -1;
+    if (!clack_cstr_open(&h, host)) return -1;
+    if (clack_cstr_open(&p, port)) {
+        if (!getaddrinfo(h.p, p.p, &want, &a) && a && (fd = socket(a->ai_family, SOCK_DGRAM, 0)) >= 0) {
+            fcntl(fd, F_SETFD, FD_CLOEXEC);
+            if (bind(fd, a->ai_addr, a->ai_addrlen)) { close(fd); fd = -1; }
+        }
+        if (a) freeaddrinfo(a);
+        clack_cstr_close(&p);
+    }
+    clack_cstr_close(&h); return fd;
+}
+int64_t lk_udp_port(int64_t fd) {
+    struct sockaddr_in local;
+    socklen_t size = sizeof local;
+    return getsockname((int)fd, (struct sockaddr *)&local, &size) == 0 ? ntohs(local.sin_port) : -1;
+}
+int64_t lk_udp_recvfrom(int64_t fd, ClackVec *out, ClackVec *peer, int64_t timeout_ms) {
+    struct pollfd p = { (int)fd, POLLIN, 0 };
+    int pr = poll(&p, 1, (int)timeout_ms);
+    if (pr == 0) return -2;
+    if (pr < 0) return errno == EINTR ? -2 : -1;
+    clack_vec_clear(out); clack_vec_reserve(out, 65535);
+    clack_vec_clear(peer); clack_vec_reserve(peer, sizeof(struct sockaddr_storage));
+    socklen_t alen = sizeof(struct sockaddr_storage);
+    ssize_t n;
+    do n = recvfrom((int)fd, out->data, 65535, 0, (struct sockaddr *)peer->data, &alen);
+    while (n < 0 && errno == EINTR);
+    if (n < 0) return -1;
+    out->len = (size_t)n;
+    peer->len = (size_t)alen;
+    return (int64_t)n;
+}
+int64_t lk_udp_sendto(int64_t fd, const ClackVec *data, const ClackVec *peer) {
+    static const uint8_t empty = 0;
+    ssize_t k;
+    do k = sendto((int)fd, data->len ? (const void *)data->data : (const void *)&empty, data->len, 0, (const struct sockaddr *)peer->data, (socklen_t)peer->len);
+    while (k < 0 && errno == EINTR);
+    return k < 0 ? -1 : 0;
+}
+ClackString lk_password(void) {
+    char *pass = getpass("Password: ");
+    ClackString result = clack_str_from_cstr(pass ? pass : "");
+    if (pass) memset(pass, 0, strlen(pass));
+    return result;
+}
+// Create auth files owner-only, including the temporary file before rename.
+int64_t lk_secret_open(ClackString path) {
+    ClackCStr p;
+    if (!clack_cstr_open(&p, path)) return -1;
+    int fd = open(p.p, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    clack_cstr_close(&p);
+    return fd;
+}
 int64_t lk_keep(int64_t fd) { return fcntl((int)fd, F_DUPFD_CLOEXEC, 3); }
 void lk_quiet_pipes(void) { signal(SIGPIPE, SIG_IGN); }
 int64_t lk_alive(int64_t pid) { return pid > 1 && (kill((pid_t)pid, 0) == 0 || errno == EPERM); }

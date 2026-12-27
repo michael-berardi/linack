@@ -16,12 +16,12 @@ use crate::vm::Session;
 
 #[derive(Clone, Debug, Default)]
 pub struct Options {
-    pub context: String, pub file: String, pub tags: Vec<String>, pub platform: String, pub target: String, pub args: Vec<String>, pub no_cache: bool, pub pull: bool, pub quiet: bool, pub shape: vm::Shape
+    pub secrets: Vec<String>, pub context: String, pub file: String, pub tags: Vec<String>, pub platform: String, pub target: String, pub args: Vec<String>, pub no_cache: bool, pub pull: bool, pub quiet: bool, pub shape: vm::Shape
 }
 
 #[derive(Clone, Debug)]
 pub struct Step {
-    pub line: i64, pub word: String, pub flags: Vec<String>, pub rest: String
+    pub body: Option<String>, pub line: i64, pub word: String, pub flags: Vec<String>, pub rest: String
 }
 
 #[derive(Clone, Debug)]
@@ -35,7 +35,9 @@ pub fn parse(text: &str) -> Result<Vec<Step>, String> {
     let mut whole = String::new();
     let mut from: i64 = 0;
     let mut n: i64 = 0;
-    for raw in text.lines() {
+    let lines: Vec<String> = text.lines().map(|x| x.to_string()).collect();
+    while (n as usize) < lines.len() {
+        let raw = &lines[n as usize];
         n += 1;
         let line = raw.trim_end().to_string();
         let bare = line.trim_start().to_string();
@@ -51,7 +53,25 @@ pub fn parse(text: &str) -> Result<Vec<Step>, String> {
             continue;
         }
         whole.push_str(line.as_str());
-        out.push(split_step(whole.trim(), from)?);
+        let mut step = split_step(whole.trim(), from)?;
+        if (step.word == "RUN" || step.word == "COPY") && step.rest.starts_with("<<") {
+            let strip = step.rest.starts_with("<<-");
+            let tokens = words(step.rest.as_str());
+            let marker = tokens[0][if strip { 3 } else { 2 }..].to_string();
+            if marker.is_empty() { return Err(format!("line {}: empty here-document delimiter", from)); }
+            let mut body = String::new();
+            loop {
+                if n as usize >= lines.len() { return Err(format!("line {}: missing {}", from, marker)); }
+                let raw = &lines[n as usize]; n += 1;
+                let part = if strip { raw.trim_start_matches('\t') } else { raw.as_str() };
+                if part == marker { break; }
+                body.push_str(part); body.push('\n');
+            }
+            if step.word == "RUN" {
+                step.rest = if tokens.len() == 1 { body } else { format!("{}\n{}{}\n", step.rest, body, marker) };
+            } else { step.body = Some(body); }
+        }
+        out.push(step);
         whole = String::new();
     }
     if !whole.trim().is_empty() {
@@ -67,21 +87,18 @@ fn split_step(text: &str, line: i64) -> Result<Step, String> {
     let word = word.to_uppercase();
     let mut rest = rest;
     let mut flags: Vec<String> = Vec::new();
-    while (word == "FROM" || word == "COPY" || word == "ADD" || word == "RUN") && rest.starts_with("--") {
+    while (word == "FROM" || word == "COPY" || word == "ADD" || word == "HEALTHCHECK" || word == "RUN") && rest.starts_with("--") {
         let (f, r) = match rest.split_once(|c: char| c == ' ' || c == '\t') {
             Some((a, b)) => (a.to_string(), b.trim().to_string()), None => (rest.clone(), String::new())
         };
         flags.push(f);
         rest = r;
     }
-    if (word == "RUN" || word == "COPY") && rest.starts_with("<<") {
-        return Err(format!("line {}: here-documents are not supported; write the commands with && instead", line));
-    }
     if rest.is_empty() {
         return Err(format!("line {}: {} needs a value", line, word));
     }
     Ok(Step {
-        line: line, word: word, flags: flags, rest: rest
+        body: None, line: line, word: word, flags: flags, rest: rest
     })
 }
 
@@ -372,14 +389,45 @@ fn walk(context: &str, path: &str, rules: &Vec<String>, out: &mut Vec<Entry>) ->
     Ok(())
 }
 
+pub fn duration_ns(value: &str) -> Result<u64, String> {
+    for (suffix, mul) in [("ns", 1.0), ("us", 1000.0), ("ms", 1000000.0), ("s", 1000000000.0), ("m", 60000000000.0), ("h", 3600000000000.0)] {
+        if let Some(v) = value.strip_suffix(suffix) {
+            let n = v.parse::<f64>().unwrap_or(-1.0);
+            if n >= 0.0 { return Ok((n * mul) as u64); }
+        }
+    }
+    Err(format!("invalid duration: {}", value))
+}
+
+fn healthcheck(step: &Step) -> Result<Option<oci::Healthcheck>, String> {
+    if step.rest.to_uppercase() == "NONE" { return Ok(None); }
+    let cmd = step.rest.strip_prefix("CMD ").ok_or("HEALTHCHECK requires CMD or NONE".to_string())?.trim();
+    let mut hc = oci::Healthcheck::default();
+    if let Some(args) = exec_form(cmd) {
+        hc.test.push("CMD".to_string());
+        for a in args { hc.test.push(a); }
+    } else { hc.test = vec!["CMD-SHELL".to_string(), cmd.to_string()]; }
+    for f in &step.flags {
+        let (k, v) = f.split_once('=').ok_or(format!("bad HEALTHCHECK option {}", f))?;
+        match k {
+            "--interval" => hc.interval_ns = duration_ns(v)?,
+            "--timeout" => hc.timeout_ns = duration_ns(v)?,
+            "--start-period" => hc.start_period_ns = duration_ns(v)?,
+            "--retries" => hc.retries = v.parse::<i64>().map_err(|_| "invalid retry count".to_string())?,
+            _ => return Err(format!("unknown HEALTHCHECK option: {}", k))
+        }
+    }
+    Ok(Some(hc))
+}
+
 struct Build {
-    o: Options, session: Option<Session>, rules: Vec<String>, done: Vec<(String, Image)>, step: i64, steps: i64
+    shares: Vec<vm::Volume>, secrets: HashMap<String, String>, temp: Vec<String>, o: Options, session: Option<Session>, rules: Vec<String>, done: Vec<(String, Image)>, step: i64, steps: i64
 }
 
 impl Build {
     fn vm(&mut self) -> Result<Session, String> {
         if self.session.is_none() {
-            self.session = Some(vm::cold(&self.o.shape, &Vec::new())?);
+            self.session = Some(vm::cold(&self.o.shape, &self.shares)?);
         }
         Ok(self.session.clone().unwrap())
     }
@@ -484,6 +532,10 @@ impl Build {
             }
             let before = entries.len();
             for f in &found {
+                if let Some((parent, _)) = f.rsplit_once('/') {
+                    let real = std::fs::canonicalize(format!("{}/{}",context,parent)).map_err(|e| e.to_string())?.display().to_string();
+                    if real != context && !real.starts_with(format!("{}/", context).as_str()) { return Err(format!("COPY outside context: {}",f)); }
+                }
                 walk(context.as_str(), f.as_str(), &self.rules, &mut entries)?;
             }
             if entries.len() == before && !clean.is_empty() && !util::is_dir(format!("{}/{}", context, clean).as_str()) {
@@ -541,6 +593,114 @@ impl Build {
         }
     }
 
+    fn temp_layer(&mut self) -> String {
+        let name = format!("ctx-{}-{}", std::process::id(), util::random_id());
+        self.temp.push(util::layer_path(name.as_str()));
+        name
+    }
+
+    // The build VM shares the cache root, never the whole home directory.
+    // Each instruction gets just its selected subtree, outside its overlay.
+    fn mounts(&mut self, step: &Step, vars: &HashMap<String,String>, platform: &str, r: &mut Request, key: &mut String) -> Result<(), String> {
+        let mut sources: Vec<String> = Vec::new();
+        let mut files = Vec::new();
+        for flag in &step.flags {
+            let Some(raw) = flag.strip_prefix("--mount=") else { continue; };
+            let text = expand(raw, vars);
+            key.push_str(format!("\nmount:{}", text).as_str());
+            let opts = crate::mount_options(text.as_str());
+            let kind = opts.get("type").map(|v| v.as_str()).unwrap_or("bind");
+            let id = opts.get("id").cloned().unwrap_or(String::new());
+            let target = opts.get("target").cloned().unwrap_or(if kind == "secret" { format!("/run/secrets/{}", id) } else { String::new() });
+            if !target.starts_with("/") || target.contains("|") || layer::clean_path(target.as_str())?.is_empty() { return Err(format!("invalid mount target: {}", target)); }
+            match kind {
+                "cache" => {
+                    let dir = if id.is_empty() { std::crypto::sha256::str(target.as_str()) } else { id };
+                    if !util::plain_name(dir.as_str()) { return Err(format!("invalid cache id {}", dir)); }
+                    util::make_dir(format!("{}/{}", util::build_cache_dir(), dir).as_str())?;
+                    r.add("vol", format!("vols|vol0/{}|{}|{}", dir, target, if opts.contains_key("ro") { "ro" } else { "rw" }).as_str());
+                }
+                "secret" => {
+                    if let Some(path) = self.secrets.get(&id) {
+                        if util::size_of(path.as_str()) > 524288 { return Err("build secret exceeds 512 KiB".to_string()); }
+                        let data = std::fs::read(path.as_str()).map_err(|_| format!("cannot read secret {}",id))?;
+                        r.add("secret", format!("{}|{}",target, util::base64_encode(&data)).as_str());
+                    } else if opts.contains_key("required") || id.is_empty() { return Err(format!("missing build secret {}", id)); }
+                }
+                "tmpfs" => {
+                    let size = opts.get("size").map(|v| format!(":size={}", v)).unwrap_or(String::new());
+                    r.add("tmpfs", format!("{}{}", target, size).as_str());
+                }
+                "bind" => {
+                    let from = opts.get("from").cloned().unwrap_or(String::new());
+                    let path = opts.get("source").cloned().unwrap_or(".".to_string());
+                    if path.contains("|") { return Err("invalid bind source".to_string()); }
+                    let idx = match sources.iter().position(|x| *x == from) {
+                        Some(i) => i,
+                        None => { sources.push(from.clone()); sources.len()-1 }
+                    };
+                    r.add("bind", format!("{}|{}|{}", idx, path, target).as_str());
+                    if from.is_empty() { files.push(path); }
+                }
+                _ => return Err(format!("unknown build mount type {}", kind))
+            }
+        }
+        for from in sources {
+            r.add("group", "1");
+            if from.is_empty() {
+                let (hash, entries) = self.context_layer(&files)?;
+                key.push_str(hash.as_str());
+                let name = self.temp_layer(); self.pack(name.as_str(), &entries)?;
+                r.add("from", name.as_str());
+            } else {
+                let image = match self.done.iter().find(|x| x.0.to_lowercase() == from.to_lowercase()) {
+                    Some((_, im)) => im.clone(), None => oci::need(from.as_str(), platform, false)?
+                };
+                for l in image.layers { key.push_str(l.as_str()); r.add("from", l.as_str()); }
+            }
+        }
+        Ok(())
+    }
+
+    // Use the same in-VM copy path for archives, remote files and here-docs.
+    // No archive contents are ever extracted on the host.
+    fn special_source(&mut self, step: &Step, vars: &HashMap<String,String>, src: &str, r: &mut Request) -> Result<Option<(String,String)>, String> {
+        let url = step.word == "ADD" && (src.starts_with("https://") || src.starts_with("http://"));
+        if step.body.is_none() && !url && step.word != "ADD" { return Ok(None); }
+        let id = self.temp_layer();
+        let path = util::layer_path(id.as_str());
+        let (file, hash) = if let Some(body) = &step.body {
+            let text = if step.rest.starts_with("<<'") || step.rest.starts_with("<<\"") || step.rest.starts_with("<<-'") || step.rest.starts_with("<<-\"") { body.clone() } else { expand(body.as_str(), vars) };
+            let mut l = layer::Layer::create(path.as_str())?;
+            l.add_bytes("inline", &text.clone().into_bytes(), 420, 0)?;
+            l.finish()?;
+            ("inline".to_string(), std::crypto::sha256::str(text.as_str()))
+        } else if url {
+            let file = src.split('?').next().unwrap().rsplit('/').next().unwrap();
+            if file.is_empty() || file == "." || file == ".." { return Err("URL needs a file name".to_string()); }
+            let tmp = format!("{}/run/{}", util::cache_dir(), id);
+            self.temp.push(tmp.clone());
+            let ok = std::process::Command::new("curl").args(["-q", "-fsSL", "--globoff", "--proto", "=http,https", "--max-time", "300", "-o", tmp.as_str(), "--", src]).status().map_err(|e| e.to_string())?;
+            if !ok.success() { return Err("ADD download failed".to_string()); }
+            let f = std::fs::File::open(tmp.as_str()).map_err(|e| e.to_string())?;
+            let mut l = layer::Layer::create(path.as_str())?;
+            l.add_file(file.as_str(), f.as_raw_fd() as i64, util::size_of(tmp.as_str()), 384, 0)?;
+            l.finish()?;
+            (file, std::crypto::sha256::file(tmp.as_str())?)
+        } else {
+            let name = layer::clean_path(src)?;
+            let archive = format!("{}/{}", self.o.context, name);
+            if ignored(name.as_str(), &self.rules) || !std::path::Path::new(archive.as_str()).is_file() { return Ok(None); }
+            let real = std::fs::canonicalize(archive.as_str()).map_err(|e| e.to_string())?.display().to_string();
+            if !real.starts_with(format!("{}/", self.o.context).as_str()) { return Err("ADD outside context".to_string()); }
+            if !layer::archive(archive.as_str()) { return Ok(None); }
+            layer::convert(archive.as_str(), path.as_str())?;
+            (".".to_string(), std::crypto::sha256::file(archive.as_str())?)
+        };
+        r.add("from", id.as_str());
+        Ok(Some((file, hash)))
+    }
+
     fn run_stage(&mut self, stage: &Stage, first_args: &HashMap<String, String>) -> Result<Image, String> {
         let given = self.given();
         let mut image = Image::default();
@@ -565,7 +725,14 @@ impl Build {
         let mut chain = format!("{} {}", image.layers.join(" "), image.platform);
         let mut args: HashMap<String, String> = HashMap::new();
         let mut shell = vec!["/bin/sh".to_string(), "-c".to_string()];
-        for s in &stage.steps {
+        let mut instructions = Vec::new();
+        for trigger in &image.settings.onbuild {
+            instructions.push(split_step(trigger.as_str(), 0)?);
+            self.steps += 1;
+        }
+        image.settings.onbuild.clear();
+        for s in &stage.steps { instructions.push(s.clone()); }
+        for s in &instructions {
             self.step += 1;
             if !self.o.quiet {
                 eprintln!("[{}/{}] {} {}", self.step, self.steps, s.word, if s.flags.is_empty() {
@@ -653,7 +820,25 @@ impl Build {
                         }
                     };
                 }
-                "VOLUME" | "STOPSIGNAL" | "HEALTHCHECK" | "MAINTAINER" | "ONBUILD" => eprintln!("linack: {} has no effect here", s.word),
+                "STOPSIGNAL" => {
+                    let sig = expand(s.rest.as_str(), &vars);
+                    crate::signal_number(sig.as_str())?;
+                    image.settings.stop_signal = sig;
+                }
+                "HEALTHCHECK" => image.settings.healthcheck = healthcheck(s)?,
+                "VOLUME" => {
+                    for p in exec_form(s.rest.as_str()).unwrap_or(words(s.rest.as_str())) {
+                        let path = expand(p.as_str(), &vars);
+                        if !path.starts_with("/") { return Err(bad("VOLUME requires absolute paths")); }
+                        if !image.settings.volumes.contains(&path) { image.settings.volumes.push(path); }
+                    }
+                }
+                "ONBUILD" => {
+                    let trigger = split_step(s.rest.as_str(), s.line)?;
+                    if ["ONBUILD", "FROM", "MAINTAINER"].contains(&trigger.word.as_str()) { return Err(bad("invalid ONBUILD trigger")); }
+                    image.settings.onbuild.push(s.rest.clone());
+                }
+                "MAINTAINER" => { image.settings.labels.insert("maintainer".to_string(), s.rest.clone()); }
                 "WORKDIR" => {
                     let to = expand(s.rest.as_str(), &vars);
                     image.settings.cwd = if to.starts_with("/") {
@@ -671,7 +856,7 @@ impl Build {
                 "RUN" => {
                     let mut step_net = self.o.shape.net.clone();
                     for f in &s.flags {
-                        if f.starts_with("--mount=") && f.contains("type=cache") {
+                        if f.starts_with("--mount=") {
                             continue;
                         }
                         if let Some(nv) = f.strip_prefix("--network=") {
@@ -693,6 +878,7 @@ impl Build {
                     let argv = command(s.rest.as_str(), &shell);
                     let mut r = Request::new("run");
                     let mut key = format!("{}\nRUN {:?} {} {}", chain, argv, image.settings.cwd, image.settings.user);
+                    self.mounts(s, &vars, stage.platform.as_str(), &mut r, &mut key)?;
                     if step_net == "none" {
                         key = format!("{} net=none", key);
                     }
@@ -746,9 +932,6 @@ impl Build {
                         return Err(bad("COPY needs a source and a target"));
                     }
                     let mut dst = list.pop().unwrap();
-                    if s.word == "ADD" && list.iter().any(|x| x.contains("://") || x.ends_with(".tar") || x.ends_with(".tar.gz") || x.ends_with(".tgz") || x.ends_with(".tar.xz")) {
-                        return Err(bad("ADD of a web address or an archive is not supported; use COPY, and RUN to unpack it"));
-                    }
                     if !dst.starts_with("/") {
                         let folder = dst.ends_with("/") || dst == "." || dst == "./";
                         let rel = if dst == "." || dst == "./" {
@@ -767,7 +950,11 @@ impl Build {
                     }
                     r.add("dst", dst.as_str());
                     let mut packed: Option<(String, Vec<Entry>)> = None;
-                    if from.is_empty() {
+                    let special = if from.is_empty() && list.len() == 1 { self.special_source(s, &vars, list[0].as_str(), &mut r)? } else { None };
+                    if let Some((file, hash)) = special {
+                        key = format!("{} {} {} {}", key, s.word, list[0], hash);
+                        list[0] = file;
+                    } else if from.is_empty() {
                         let (id, entries) = self.context_layer(&list).map_err(|e| format!("line {}: {}", s.line, e))?;
                         key = format!("{} {}", key, id);
                         let name = format!("ctx-{}-{}", std::process::id(), util::random_id());
@@ -865,7 +1052,7 @@ impl Build {
     }
 }
 
-fn set_env(env: &mut Vec<String>, key: &str, value: &str) {
+pub fn set_env(env: &mut Vec<String>, key: &str, value: &str) {
     let pre = format!("{}=", key);
     let line = format!("{}={}", key, value);
     let mut i: usize = 0;
@@ -960,7 +1147,20 @@ pub fn build(o: &Options) -> Result<Image, String> {
             }
         }
     }
+    util::make_dir(util::build_cache_dir().as_str())?;
+    let shares = vec![vm::Volume { path: util::build_cache_dir(), ..vm::Volume::default() }];
+    let mut secrets = HashMap::new();
+    for secret in &o.secrets {
+        let opts = crate::mount_options(secret.as_str());
+        let id = opts.get("id").ok_or("--secret needs id".to_string())?;
+        let src = opts.get("source").ok_or("--secret needs src".to_string())?;
+        let path = std::fs::canonicalize(src.as_str()).map_err(|_| format!("secret {} not found", id))?.display().to_string();
+        if !std::path::Path::new(path.as_str()).is_file() || path.contains("|") { return Err(format!("invalid secret file for {}", id)); }
+        if !util::plain_name(id.as_str()) { return Err("invalid secret id".to_string()); }
+        secrets.insert(id.clone(),path);
+    }
     let mut b = Build {
+        shares: shares, secrets: secrets, temp: Vec::new(),
         o: o.clone(), session: None, rules: ignore_rules(context.as_str(), o.file.as_str()), done: Vec::new(), step: 0, steps: 0
     };
     b.o.context = context;
@@ -1044,6 +1244,9 @@ pub fn build(o: &Options) -> Result<Image, String> {
         let mut wants = vec![stages[i].from.to_lowercase()];
         for s in &stages[i].steps {
             for f in &s.flags {
+                if let Some(v) = f.strip_prefix("--mount=") {
+                    if let Some(name) = crate::mount_options(v).get("from") { wants.push(expand(name.as_str(), &first).to_lowercase()); }
+                }
                 if let Some(v) = f.strip_prefix("--from=") {
                     wants.push(expand(v, &first).to_lowercase());
                 }
@@ -1075,6 +1278,7 @@ pub fn build(o: &Options) -> Result<Image, String> {
     if let Some(s) = &b.session {
         s.end();
     }
+    for tmp in &b.temp { let _ = std::fs::remove_file(tmp.as_str()); }
     let mut image = result?;
     if image.layers.is_empty() {
         image.layers.push(empty_layer()?);
@@ -1099,6 +1303,10 @@ fn dockerfile_lines() {
     assert_eq!(s[2].flags.len(), 2);
     assert_eq!(s[2].rest, "/x /y".to_string());
     assert!(parse("RUN <<EOF\n").is_err());
+    let docs = parse("RUN <<-END\n\t# keep\n\techo hi\n\tEND\nCOPY <<'END' /x\n$X\nEND").unwrap();
+    assert_eq!(docs[0].rest, "# keep\necho hi\n".to_string());
+    assert_eq!(docs[1].body, Some("$X\n".to_string()));
+    assert_eq!(duration_ns("500ms").unwrap(),500000000);
 }
 
 #[test]

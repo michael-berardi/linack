@@ -34,6 +34,18 @@ extern "C" {
     #[axiom]
     fn lk_udp_timeout(host: String, port: String, timeout_ms: i64) -> i64;
     #[axiom]
+    fn lk_udp_bind(host: String, port: String) -> i64;
+    #[axiom]
+    fn lk_udp_port(fd: i64) -> i64;
+    #[axiom]
+    fn lk_password() -> String;
+    #[axiom]
+    fn lk_secret_open(path: String) -> i64;
+    #[axiom]
+    fn lk_udp_recvfrom(fd: i64, out: &mut Vec<u8>, peer: &mut Vec<u8>, timeout_ms: i64) -> i64;
+    #[axiom]
+    fn lk_udp_sendto(fd: i64, data: &Vec<u8>, peer: &Vec<u8>) -> i64;
+    #[axiom]
     fn lk_quiet_pipes();
     #[axiom]
     fn lk_alive(pid: i64) -> i64;
@@ -169,6 +181,22 @@ pub fn udp_timeout(host: &str, port: &str, timeout_ms: i64) -> i64 {
     unsafe { lk_udp_timeout(host.to_string(), port.to_string(), timeout_ms) }
 }
 
+pub fn udp_bind(host: &str, port: &str) -> i64 {
+    unsafe { lk_udp_bind(host.to_string(), port.to_string()) }
+}
+
+pub fn password() -> String { unsafe { lk_password() } }
+
+pub fn udp_port(fd: i64) -> i64 { unsafe { lk_udp_port(fd) } }
+
+pub fn udp_recvfrom(fd: i64, out: &mut Vec<u8>, peer: &mut Vec<u8>, timeout_ms: i64) -> i64 {
+    unsafe { lk_udp_recvfrom(fd, out, peer, timeout_ms) }
+}
+
+pub fn udp_sendto(fd: i64, data: &Vec<u8>, peer: &Vec<u8>) -> bool {
+    unsafe { lk_udp_sendto(fd, data, peer) == 0 }
+}
+
 pub fn redirect_stderr(path: &str) -> bool {
     unsafe { lk_redirect_stderr(path.to_string()) == 0 }
 }
@@ -258,6 +286,135 @@ pub fn image_dir() -> String {
 
 pub fn build_dir() -> String {
     format!("{}/build", cache_dir())
+}
+
+pub fn build_cache_dir() -> String {
+    format!("{}/build-cache", cache_dir())
+}
+
+pub fn volumes_dir() -> String {
+    format!("{}/volumes", data_dir())
+}
+
+pub fn auth_path() -> String {
+    format!("{}/auth.json", config_dir())
+}
+
+pub fn is_loopback_host(host: &str) -> bool {
+    let h = host.to_lowercase();
+    for name in ["localhost", "127.0.0.1", "[::1]"] {
+        if h == name { return true; }
+        if let Some(p) = h.strip_prefix(format!("{}:",name).as_str()) {
+            let port = p.parse::<i64>().unwrap_or(0);
+            return port > 0 && port <= 65535 && p.chars().all(|c| c.is_ascii_digit());
+        }
+    }
+    false
+}
+
+pub fn ca_cert_for_host(host: &str) -> String {
+    let custom = format!("{}/certs.d/{}/ca.crt", config_dir(), host);
+    if exists(custom.as_str()) {
+        return custom;
+    }
+    if let Ok(env_ca) = std::env::var("SSL_CERT_FILE") {
+        if !env_ca.is_empty() && exists(env_ca.as_str()) {
+            return env_ca;
+        }
+    }
+    String::new()
+}
+
+pub fn write_secret_file(path: &str, text: &str) -> Result<(), String> {
+    let tmp = partial(path);
+    let fd = unsafe { lk_secret_open(tmp.clone()) };
+    if fd < 0 { return Err(format!("cannot create {}", path)); }
+    let ok = write_fd(fd, &text.to_string().into_bytes());
+    close_fd(fd);
+    if !ok {
+        let _ = std::fs::remove_file(tmp.as_str());
+        return Err(format!("cannot write {}", path));
+    }
+    match std::fs::rename(tmp.as_str(), path) {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            let _ = std::fs::remove_file(tmp.as_str());
+            Err(format!("cannot write {}: {}", path, e))
+        }
+    }
+}
+
+pub fn base64_encode(data: &Vec<u8>) -> String {
+    let tbl: Vec<u8> = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".to_string().into_bytes();
+    let mut out = String::new();
+    let mut i: usize = 0;
+    while i < data.len() {
+        let b0 = data[i] as usize;
+        let b1 = if i + 1 < data.len() { data[i + 1] as usize } else { 0 };
+        let b2 = if i + 2 < data.len() { data[i + 2] as usize } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(tbl[(n >> 18) & 63] as char);
+        out.push(tbl[(n >> 12) & 63] as char);
+        if i + 1 < data.len() {
+            out.push(tbl[(n >> 6) & 63] as char);
+        } else {
+            out.push('=');
+        }
+        if i + 2 < data.len() {
+            out.push(tbl[n & 63] as char);
+        } else {
+            out.push('=');
+        }
+        i += 3;
+    }
+    out
+}
+
+pub fn base64_decode(text: &str) -> Option<Vec<u8>> {
+    let mut vals: Vec<u8> = Vec::new();
+    for ch in text.bytes() {
+        if ch == b' ' || ch == b'\r' || ch == b'\n' || ch == b'\t' {
+            continue;
+        }
+        if ch == b'=' {
+            vals.push(64);
+        } else if ch >= b'A' && ch <= b'Z' {
+            vals.push(ch - b'A');
+        } else if ch >= b'a' && ch <= b'z' {
+            vals.push(ch - b'a' + 26);
+        } else if ch >= b'0' && ch <= b'9' {
+            vals.push(ch - b'0' + 52);
+        } else if ch == b'+' {
+            vals.push(62);
+        } else if ch == b'/' {
+            vals.push(63);
+        } else {
+            return None;
+        }
+    }
+    if vals.len() % 4 != 0 {
+        return None;
+    }
+    let mut out: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    while i < vals.len() {
+        let a = vals[i] as u32;
+        let b = vals[i + 1] as u32;
+        let c = vals[i + 2] as u32;
+        let d = vals[i + 3] as u32;
+        if a >= 64 || b >= 64 {
+            return None;
+        }
+        out.push(((a << 2) | (b >> 4)) as u8);
+        if c < 64 {
+            out.push((((b & 15) << 4) | (c >> 2)) as u8);
+            if d < 64 {
+                out.push((((c & 3) << 6) | d) as u8);
+            }
+        }
+        i += 4;
+    }
+    Some(out)
 }
 
 pub fn layer_path(id: &str) -> String {

@@ -23,10 +23,10 @@ pub const PORT: i64 = 5557;
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct Port {
-    pub address: String, pub outside: i64, pub inside: i64
+    pub address: String, pub outside: i64, pub inside: i64, pub udp: bool
 }
 
-fn valid_ipv4(s: &str) -> bool {
+pub fn valid_ipv4(s: &str) -> bool {
     let parts: Vec<String> = s.split('.').map(|x| x.to_string()).collect::<Vec<String>>();
     if parts.len() != 4 {
         return false;
@@ -45,8 +45,8 @@ fn valid_ipv4(s: &str) -> bool {
 
 /// `8080:80`, `127.0.0.1:8080:80` or `80` (ephemeral host port). Without an address the port is open for this Mac only.
 pub fn port(text: &str) -> Result<Port, String> {
-    let bad = format!("-p needs PORT:PORT, IP:PORT:PORT or PORT for TCP, not {}", text);
-    let t = text.strip_suffix("/tcp").unwrap_or(text).to_string();
+    let bad = format!("-p needs PORT:PORT, IP:PORT:PORT or PORT for TCP/UDP, not {}", text);
+    let t = text.strip_suffix("/tcp").unwrap_or(text.strip_suffix("/udp").unwrap_or(text)).to_string();
     let p: Vec<String> = t.split(':').map(|s| s.to_string()).collect::<Vec<String>>();
     let number = |s: &str| match s.parse::<i64>() {
         Ok(n) => if n > 0 && n < 65536 {
@@ -73,7 +73,7 @@ pub fn port(text: &str) -> Result<Port, String> {
         return Err(bad);
     }
     Ok(Port {
-        address: address, outside: outside, inside: inside
+        address: address, outside: outside, inside: inside, udp: text.ends_with("/udp")
     })
 }
 
@@ -187,11 +187,100 @@ fn split_host_port(to: &str) -> Option<(String, String)> {
     Some((host.trim_matches('[').trim_matches(']').to_string(), port.to_string()))
 }
 
+/// One uncompressed DNS question. Internal names are authoritative, including
+/// empty AAAA answers; never send a sibling name to an external resolver.
+fn local_answer(q: &Vec<u8>, table: &str) -> Option<Vec<u8>> {
+    if q.len() < 17 || q[2] & 248 != 0 || q[4] != 0 || q[5] != 1 { return None; }
+    let mut at: usize = 12;
+    let mut parts: Vec<String> = Vec::new();
+    while at < q.len() && q[at] != 0 {
+        let size = q[at] as usize;
+        at += 1;
+        if size > 63 || at + size >= q.len() { return None; }
+        parts.push(String::from_utf8_lossy(&q[at..at+size]).to_string());
+        at += size;
+    }
+    if at + 5 > q.len() || q[at+3] != 0 || q[at+4] != 1 { return None; }
+    let name = parts.join(".").to_lowercase();
+    let mut ip = String::new();
+    for row in table.lines() {
+        let Some((addr, names)) = row.split_once(' ') else { continue; };
+        if names.split_whitespace().any(|x| x.to_lowercase() == name) {
+            ip = addr.to_string();
+            break;
+        }
+    }
+    if !valid_ipv4(ip.as_str()) { return None; }
+    let mut a = q[..at+5].to_vec();
+    a[2] = 133; a[3] = 128;
+    for i in 6..12 { a[i] = 0; }
+    if q[at+1] == 0 && (q[at+2] == 1 || q[at+2] == 255) {
+        a[7] = 1;
+        util::append(&mut a, &vec![192u8,12,0,1,0,1,0,0,0,0,0,4]);
+        for x in ip.split('.') { a.push(x.parse::<i64>().ok()? as u8); }
+    }
+    Some(a)
+}
+
+fn packet(fd: i64, tcp: bool) -> Option<Vec<u8>> {
+    let mut size: Vec<u8> = Vec::new();
+    if util::read_full(fd, &mut size, 2) != 2 { return None; }
+    let len = if tcp { size[0] as i64 * 256 + size[1] as i64 } else { size[1] as i64 * 256 + size[0] as i64 };
+    let mut body: Vec<u8> = Vec::new();
+    if len > 0 && util::read_full(fd, &mut body, len) != len { return None; }
+    Some(body)
+}
+
+fn send_packet(fd: i64, data: &Vec<u8>, tcp: bool) -> bool {
+    let n = data.len();
+    let mut m = if tcp { vec![(n >> 8) as u8, (n & 255) as u8] } else { vec![(n & 255) as u8, (n >> 8) as u8] };
+    util::append(&mut m, data);
+    util::write_fd(fd, &m)
+}
+
+fn dns(fd: i64, tcp: bool) {
+    let Some(rows) = packet(fd, false) else { return; };
+    let table = format!("10.0.2.2 host.linack.internal host.docker.internal\n{}", String::from_utf8_lossy(&rows).to_string());
+    if tcp && !util::write_fd(fd, &vec![0u8]) { return; }
+    let mut resolvers: Vec<String> = Vec::new();
+    while let Some(query) = packet(fd, tcp) {
+        if let Some(a) = local_answer(&query, table.as_str()) {
+            if !send_packet(fd, &a, tcp) { break; }
+            continue;
+        }
+        if resolvers.is_empty() { resolvers = host_dns_servers(); }
+        for to in &resolvers {
+            let Some((host, port)) = split_host_port(to.as_str()) else { continue; };
+            if tcp {
+                let Ok(addr) = to.parse::<SocketAddr>() else { continue; };
+                if let Ok(stream) = TcpStream::connect_timeout(&addr, Duration::from_secs(3)) {
+                    let s = stream.as_raw_fd() as i64;
+                    if send_packet(s, &query, true) {
+                        if let Some(reply) = packet(s, true) { send_packet(fd, &reply, true); break; }
+                    }
+                }
+            } else {
+                let s = util::udp_timeout(host.as_str(), port.as_str(), 1500);
+                if s < 0 { continue; }
+                let mut reply: Vec<u8> = Vec::new();
+                let ok = util::send_dgram(s, &query) && util::read_some(s, &mut reply, 65535) >= 12;
+                util::close_fd(s);
+                if ok { send_packet(fd, &reply, false); break; }
+            }
+        }
+    }
+}
+
 /// Serves one connection from the guest: protocol, address and port, then the data.
 pub fn carry(fd: i64) {
     util::quiet_pipes();
     let mut h: Vec<u8> = Vec::new();
     if util::read_full(fd, &mut h, 7) != 7 {
+        util::close_fd(fd);
+        return;
+    }
+    if h[0] & 128 != 0 {
+        dns(fd, h[0] == 134);
         util::close_fd(fd);
         return;
     }
@@ -220,71 +309,6 @@ pub fn carry(fd: i64) {
                 util::close_fd(fd);
             }
         }
-        return;
-    }
-    let is_dns = h[1] == 10 && h[2] == 0 && h[3] == 2 && h[4] == 3;
-    if is_dns && list.len() > 1 {
-        // Read the first DNS query and fall back across all host resolvers until one answers.
-        let mut size: Vec<u8> = Vec::new();
-        let mut first: Vec<u8> = Vec::new();
-        if util::read_full(fd, &mut size, 2) != 2 {
-            util::close_fd(fd);
-            return;
-        }
-        let n = size[0] as i64 + size[1] as i64 * 256;
-        if n > 0 && util::read_full(fd, &mut first, n) != n {
-            util::close_fd(fd);
-            return;
-        }
-        let mut chosen: i64 = -1;
-        let mut reply: Vec<u8> = Vec::new();
-        for to in &list {
-            let Some((host, port)) = split_host_port(to.as_str()) else { continue; };
-            let cand = util::udp_timeout(host.as_str(), port.as_str(), 2000);
-            if cand < 0 { continue; }
-            if util::send_dgram(cand, &first) {
-                let rn = util::read_some(cand, &mut reply, 65535);
-                if rn >= 0 {
-                    let mut m: Vec<u8> = vec![(rn & 255) as u8, (rn >> 8) as u8];
-                    util::append(&mut m, &reply);
-                    let _ = util::write_fd(fd, &m);
-                    chosen = cand;
-                    break;
-                }
-            }
-            util::close_fd(cand);
-        }
-        if chosen < 0 {
-            util::close_fd(fd);
-            return;
-        }
-        // Continue streaming any further queries on this DNS flow using the working resolver.
-        let _down = std::thread::spawn(move || {
-            let mut b: Vec<u8> = Vec::new();
-            loop {
-                let n = util::read_some(chosen, &mut b, 65535);
-                if n < 0 { break; }
-                let mut m: Vec<u8> = vec![(n & 255) as u8, (n >> 8) as u8];
-                util::append(&mut m, &b);
-                if !util::write_fd(fd, &m) { break; }
-            }
-            util::hang_up(fd);
-            0
-        });
-        let mut b: Vec<u8> = Vec::new();
-        while util::read_full(fd, &mut size, 2) == 2 {
-            let n = size[0] as i64 + size[1] as i64 * 256;
-            if n > 0 {
-                if util::read_full(fd, &mut b, n) != n { break; }
-            } else {
-                b.clear();
-            }
-            util::send_dgram(chosen, &b);
-        }
-        util::hang_up(chosen);
-        let _ = _down.join();
-        util::close_fd(chosen);
-        util::close_fd(fd);
         return;
     }
     let Some(to) = list.first() else {
@@ -337,6 +361,7 @@ pub fn carry(fd: i64) {
 }
 
 pub struct Listener {
+    pub bound: i64,
     stop: Arc<AtomicBool>, at: String, thread: Mutex<Option<std::thread::JoinHandle<i32>>>
 }
 
@@ -356,6 +381,7 @@ impl Listener {
 /// Opens a port on the Mac that leads to one of a container.
 pub fn listen(p: &Port, name: &str) -> Result<Listener, String> {
     let at = format!("{}:{}", p.address, p.outside);
+    if p.udp { return listen_udp(p, name); }
     let l = match TcpListener::bind(at.as_str()) {
         Ok(l) => l, Err(e) => {
             return Err(format!("cannot open port {}: {}", at, e));
@@ -400,8 +426,70 @@ pub fn listen(p: &Port, name: &str) -> Result<Listener, String> {
         format!("{}:{}", p.address, bound_port)
     };
     Ok(Listener {
-        stop: stop, at: wake_addr, thread: Mutex::new(Some(wait))
+        bound: bound_port, stop: stop, at: wake_addr, thread: Mutex::new(Some(wait))
     })
+}
+
+// Keep a single guest UDP socket per publisher/client tuple until idle.
+fn listen_udp(p: &Port, name: &str) -> Result<Listener, String> {
+    let fd = util::udp_bind(p.address.as_str(), format!("{}", p.outside).as_str());
+    if fd < 0 { return Err(format!("cannot bind UDP {}:{}", p.address, p.outside)); }
+    let bound = util::udp_port(fd);
+    let stop = Arc::new(AtomicBool::new(false));
+    let seen = stop.clone();
+    let inside = p.inside;
+    let name = name.to_string();
+    let wait = std::thread::spawn(move || {
+        let flows: Arc<Mutex<Vec<(Vec<u8>, i64)>>> = Arc::new(Mutex::new(Vec::new()));
+        let mut data: Vec<u8> = Vec::new();
+        let mut peer: Vec<u8> = Vec::new();
+        while !seen.load(Ordering::SeqCst) {
+            let n = util::udp_recvfrom(fd, &mut data, &mut peer, 100);
+            if n == -2 { continue; }
+            if n < 0 { break; }
+            let mut map = flows.lock().unwrap();
+            if let Some((_, to)) = map.iter().find(|x| x.0 == peer) {
+                send_packet(*to, &data, false);
+                continue;
+            }
+            if map.len() >= 256 { continue; }
+            let to = vm::dial();
+            let mut req = client::Request::new("dial");
+            req.add("name", name.as_str()); req.add("udp", "1");
+            req.add("port", format!("{}", inside).as_str());
+            if to < 0 || !req.send(to) || !matches!(client::next_frame(to), Some((b'S', _))) {
+                util::close_fd(to); continue;
+            }
+            map.push((peer.clone(), to));
+            send_packet(to, &data, false);
+            let dst = peer.clone(); let active = flows.clone();
+            let _relay = std::thread::spawn(move || {
+                while let Some(reply) = packet(to, false) {
+                    let map = active.lock().unwrap();
+                    if !map.iter().any(|x| x.1 == to) { break; }
+                    util::udp_sendto(fd, &reply, &dst);
+                }
+                let mut map = active.lock().unwrap();
+                if let Some(i) = map.iter().position(|x| x.1 == to) { map.remove(i); }
+                util::close_fd(to);
+            });
+        }
+        let mut map = flows.lock().unwrap();
+        for (_, to) in map.iter() { util::hang_up(*to); }
+        map.clear();
+        util::close_fd(fd);
+        0
+    });
+    Ok(Listener { bound: bound, stop: stop, at: String::new(), thread: Mutex::new(Some(wait)) })
+}
+
+#[test]
+fn scoped_answers() {
+    let mut q = vec![3u8,4,1,0,0,1,0,0,0,0,0,0,2,100,98,0,0,1,0,1];
+    assert!(local_answer(&q, "").is_none());
+    assert_eq!(local_answer(&q, "10.89.0.4 redis db").unwrap()[7], 1);
+    q[17] = 28;
+    assert_eq!(local_answer(&q, "10.89.0.4 db").unwrap()[7], 0);
 }
 
 #[test]
@@ -413,7 +501,7 @@ fn ports() {
     assert!(eph.address == "127.0.0.1" && eph.outside == 0 && eph.inside == 80);
     assert!(port("80:x").is_err());
     assert!(port("0:80").is_err());
-    assert!(port("53:53/udp").is_err());
+    assert!(port("53:53/udp").unwrap().udp);
     assert!(port("a.b.c.d:80:80").is_err());
     assert!(port("999.0.0.1:80:80").is_err());
 }
