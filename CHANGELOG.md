@@ -12,6 +12,7 @@ Before upgrading, back up important data and shut down any warm Linack VMs you o
 - Add registry credentials, tag/push/save/load/inspect, built-in zstd decoding, heredocs, build mounts, ADD archives and URLs, streaming build exports, a Compose subset and an optional foreground Docker API adapter. See the architecture guide for limits.
 - Fix VM, input, update, layer and archive handling. Mark caches with `CACHEDIR.TAG`, sweep stale work and apply a throttled 4 GiB rootfs eviction target by default. This can remove unused local images; `LINACK_MAX_CACHE_BYTES=0` disables automatic size eviction.
 - Add a smaller boot image for cold commands, sparse image layers and parallel independent build stages. [Timings and storage measurements](docs/BENCHMARKS.md) compare two development builds, not the previous release.
+- Check the packaged binary and Engine version against the manifest. Keep Linack benchmark pulls out of the user’s image cache.
 - The Docker API adapter is a subset. Host networking, live network attachment and full Compose YAML support remain unavailable. See [compatibility and limits](docs/ARCHITECTURE.md).
 
 ## 0.1.4 (2026-12-26)

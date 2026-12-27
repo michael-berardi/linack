@@ -486,6 +486,12 @@ else is 'registry endpoint' missing expected; fi
 sock=$LINACK_DATA_DIR/profiles/default/docker.sock
 for _ in $(seq 80); do curl -sf --unix-socket "$sock" http://localhost/_ping >/dev/null && break; sleep .05; done
 is 'engine ping' "$(curl -s --unix-socket "$sock" http://localhost/_ping)" OK
+version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' clack.toml | head -n 1)
+is 'CLI version matches package' "$("$L" --version)" "linack $version"
+for field in version:Version info:ServerVersion; do
+  value=$(curl -fsS --max-time 5 --unix-socket "$sock" "http://localhost/${field%:*}" | plutil -extract "${field#*:}" raw -o - -)
+  is "Engine ${field%:*} matches package" "$value" "$version"
+done
 if [ -n "${LINACK_CLIENT_CONFIG:-}" ]; then
   mkdir "$W/clients"
   DOCKER_CONFIG="$LINACK_CLIENT_CONFIG" DOCKER_HOST="unix://$sock" bash tests/clients.sh "$W/clients"; is "Compose, Testcontainers and Dev Containers" $? 0

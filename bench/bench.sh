@@ -12,7 +12,9 @@ quiet() {
     }
 }
 quiet
-T=$(mktemp -d); export LINACK_NO_UPDATE_CHECK=1 LINACK_DATA_DIR="$T/data"
+# Pull into a disposable cache. A temporary profile alone does not isolate image eviction.
+T=$(mktemp -d)
+export LINACK_NO_UPDATE_CHECK=1 LINACK_DATA_DIR="$T/data" LINACK_CACHE_DIR="$T/cache" LINACK_CONFIG_DIR="$T/config"
 cleanup() { "$L" vm stop >/dev/null 2>&1 || true; rm -rf "$T"; }
 trap cleanup EXIT
 clack build --release "$(dirname "$0")/time.cl" -o "$T/time"

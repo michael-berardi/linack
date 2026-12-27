@@ -9,7 +9,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 [ "$(uname -s)-$(uname -m)" = Darwin-arm64 ] || { echo "release: build on a Mac with Apple silicon" >&2; exit 1; }
 VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' clack.toml | head -n 1)"
-grep -q "VERSION: &str = \"$VERSION\"" src/update.cl || { echo "release: src/update.cl has another version than clack.toml" >&2; exit 1; }
+grep -Fqx "pub const VERSION: &str = \"$VERSION\";" src/update.cl || { echo "release: src/update.cl has another version than clack.toml" >&2; exit 1; }
 SOURCE="$(shasum -a 256 platform/linux/linack_ns.c | cut -d' ' -f1)"
 grep -q "source-sha256: $SOURCE" platform/linux/linack_agent.inc || { echo "release: run scripts/build_agent.sh first" >&2; exit 1; }
 
@@ -34,6 +34,7 @@ else
     codesign --force --entitlements "$ENTITLEMENTS" --sign - "$STAGE/linack"
 fi
 codesign --verify --strict "$STAGE/linack"
+[ "$("$STAGE/linack" --version)" = "linack $VERSION" ] || { echo "release: binary version does not match clack.toml" >&2; exit 1; }
 codesign --display --entitlements - "$STAGE/linack" 2>/dev/null | grep -q com.apple.security.virtualization || { echo "release: the virtualization entitlement is missing" >&2; exit 1; }
 if strings "$STAGE/linack" | grep -F "$HOME" >/dev/null; then echo "release: the binary contains a path of this computer" >&2; exit 1; fi
 
