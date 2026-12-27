@@ -474,6 +474,8 @@ if command -v docker >/dev/null; then
   mkdir "$W/http-build"
   printf 'FROM alpine:3.20\nARG X\nRUN echo "$X" >/built\n' >"$W/http-build/Dockerfile"
   DOCKER_BUILDKIT=0 d build --build-arg X=real -t http-test "$W/http-build" >/dev/null; is 'Docker CLI legacy build' $? 0
+  has 'Engine history' "$(d history --no-trunc http-test)" 'RUN echo'
+  has 'native history' "$("$L" history http-test)" 'ARG X'
   d run -d --name http-test http-test sleep 90 >/dev/null
   d cp http-test:/built "$W/copied"; is 'Docker CLI archive GET' "$(cat "$W/copied")" real
   d cp "$W/copied" http-test:/new; is 'Docker CLI archive PUT' "$(d exec http-test cat /new)" real

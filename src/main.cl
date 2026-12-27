@@ -46,6 +46,7 @@ Containers
   pause NAME, unpause NAME             freeze or resume a container
   top NAME, diff NAME                  show processes or writable changes
   export [-o FILE] NAME                archive the filesystem without volumes
+  history IMAGE                        list image instructions
   commit NAME IMAGE                    save writable changes as an image
   restart [-t SECONDS] NAME            restart a detached container
   port NAME                            list published ports
@@ -1885,6 +1886,11 @@ fn command(name: &str, rest: &[String]) -> Result<i32, String> {
             Ok(0)
         }
         "images" => images(rest),
+        "history" if rest.len()==1 => {
+            let image=oci::find_any(rest[0].as_str(),"")?.ok_or("no such image".to_string())?;
+            for entry in oci::history(&image) {println!("{}\t{}",entry["Size"],entry["CreatedBy"].as_str().unwrap_or(""));}
+            Ok(0)
+        }
         "rmi" => {
             let a = Args::parse(rest, &["-f", "--force"], &[], true)?;
             if a.rest.is_empty() {

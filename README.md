@@ -73,7 +73,7 @@ Use `linack login SERVER -u USER --password-stdin` for a private registry, `lina
 
 Use `linack run --ulimit nofile=1024:4096 --cap-drop ALL --cap-add CHOWN IMAGE` to limit open files and Linux root capabilities.
 
-`linack top NAME` lists guest processes. `linack diff NAME` shows additions, changes and deletions in the writable layer. `linack export -o root.tar NAME` streams the merged filesystem without mounted volume contents. Stop writes first for a consistent archive.
+`linack history IMAGE` shows recorded image instructions and stored layer sizes. `linack top NAME` lists guest processes. `linack diff NAME` shows additions, changes and deletions in the writable layer. `linack export -o root.tar NAME` streams the merged filesystem without mounted volume contents. Stop writes first for a consistent archive.
 
 Detached containers without `--rm` keep their writable changes when stopped. `linack start NAME` resumes one; `linack cp` works while stopped. They also survive `linack vm stop` and `linack vm start` on a sparse 4 GiB profile disk. New disks use ext4 journaling; existing disks keep their original format. Stop cleanly and back up important data. `linack vm delete NAME` destroys the profile, including its containers. Use named volumes for data and `linack commit NAME IMAGE` followed by `linack save` for a portable snapshot. The 4 GiB default layer cache can evict unused images, including locally built ones; `LINACK_MAX_CACHE_BYTES=0` disables automatic size eviction.
 

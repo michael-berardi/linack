@@ -792,6 +792,7 @@ impl Build {
         image.settings.onbuild.clear();
         for s in &stage.steps { instructions.push(s.clone()); }
         for s in &instructions {
+            let before=image.layers.len();
             self.step += 1;
             if !self.o.quiet {
                 eprintln!("[{}/{}] {} {}", self.step, self.steps, s.word, if s.flags.is_empty() {
@@ -958,129 +959,138 @@ impl Build {
                     chain = self.layer_step(&mut r, &mut image, key.as_str(), format!("line {}: RUN", s.line).as_str(), None)?;
                 }
                 "COPY" | "ADD" => {
-                    let mut from = String::new();
-                    let mut r = Request::new("run");
-                    r.add("internal", "copy");
-                    let mut key = format!("{}\nCOPY-v3", chain);
-                    let mut excludes=Vec::new();let mut checksum=String::new();let mut link=false;
-                    let mut parents=false;
-                    for f in &s.flags {
-                        let (k, v) = match f.split_once('=') {
-                            Some((a, b)) => (a.to_string(), expand(b, &vars)), None => (f.clone(), String::new())
-                        };
-                        match k.as_str() {
-                            "--from" => {
-                                from = v;
-                            } "--chown" => {
-                                r.add("own", v.as_str());
-                                key = format!("{} own {}", key, v);
-                            } "--chmod" => {
-                                if v.is_empty() || !(v.len()<=4 && v.chars().all(|x|x>='0' && x<='7') || v.chars().all(|x|"ugoa+-=rwxXst,".contains(x))) {return Err(bad("invalid --chmod permissions"));}
-                                r.add("mode", v.as_str());
-                                key = format!("{} mode {}", key, v);
-                            } "--link" if matches!(v.as_str(),""|"true"|"false") => {link=v!="false";}
-                            "--parents" if s.word=="COPY" && matches!(v.as_str(),""|"true"|"false") => {parents=v!="false";}
-                            "--exclude" if !v.is_empty() && !v.starts_with("!") => {excludes.push(v);}
-                            "--checksum" if s.word=="ADD" && v.starts_with("sha256:") => {checksum=v;}
-                            _ => {
-                                return Err(bad(format!("{} {} is not supported", s.word, f).as_str()));
-                            }
-                        }
-                    }
-                    let mut list = match exec_form(s.rest.as_str()) {
-                        Some(v) => v, None => words(s.rest.as_str())
-                    };
-                    list = list.iter().map(|x| expand(x.as_str(), &vars)).collect::<Vec<String>>();
-                    if list.len() < 2 {
-                        return Err(bad("COPY needs a source and a target"));
-                    }
-                    let mut dst = list.pop().unwrap();
-                    if !dst.starts_with("/") {
-                        let folder = dst.ends_with("/") || dst == "." || dst == "./";
-                        let rel = if dst == "." || dst == "./" {
-                            String::new()
-                        } else {
-                            dst.trim_start_matches("./").trim_matches('/').to_string()
-                        };
-                        dst = format!("{}/{}{}", image.settings.cwd.trim_end_matches('/'), rel, if folder {
-                            "/"
-                        } else {
-                            ""
-                        }).replace("//", "/");
-                    }
-                    if list.len() > 1 && !dst.ends_with("/") {
-                        return Err(bad("COPY of several files needs a folder ending in / as its target"));
-                    }
-                    if parents && !dst.ends_with("/") {dst.push('/');}
-                    r.flag("parents",parents);
-                    key=format!("{} link={} parents={} exclude={:?}",key,link,parents,excludes);
-                    if !checksum.is_empty() && (list.len()!=1 || !(list[0].starts_with("https://") || list[0].starts_with("http://"))) {return Err(bad("--checksum needs one HTTP(S) URL"));}
-                    if !from.is_empty() {for pattern in &excludes {r.add("exclude",pattern.as_str());}}
-                    r.add("dst", dst.as_str());
-                    let mut packed: Option<(String, Vec<Entry>)> = None;
-                    let special = if from.is_empty() && list.len() == 1 { self.special_source(s, &vars, list[0].as_str(), &mut r)? } else { None };
-                    if let Some((file, hash)) = special {
-                        if !checksum.is_empty() && format!("sha256:{}",hash)!=checksum {return Err(bad("ADD checksum mismatch"));}
-                        if !excludes.is_empty() {return Err(bad("--exclude requires a local file or directory"));}
-                        key = format!("{} {} {} {}", key, s.word, list[0], hash);
-                        list[0] = file;
-                    } else if from.is_empty() {
-                        let keep=self.rules.len();
-                        for pattern in excludes {self.rules.push(pattern);}
-                        let (id, entries) = self.context_layer(&list).map_err(|e| format!("line {}: {}", s.line, e))?;
-                        self.rules.truncate(keep);
-                        key = format!("{} {}", key, id);
-                        let name = format!("ctx-{}-{}", std::process::id(), util::random_id());
-                        r.add("from", name.as_str());
-                        packed = Some((name, entries));
-                    } else {
-                        let from_l = from.to_lowercase();
-                        let source = match self.done.iter().find(|d| d.0.to_lowercase() == from_l) {
-                            Some((_, i)) => i.clone(),
-                            None => if self.o.pull {
-                                match oci::find(from.as_str(), stage.platform.as_str())? {
-                                    Some(i) if i.built => i,
-                                    _ => oci::pull(from.as_str(), stage.platform.as_str(), self.o.quiet)?,
-                                }
-                            } else {
-                                match oci::find(from.as_str(), stage.platform.as_str())? {
-                                    Some(i) => i,
-                                    None => oci::pull(from.as_str(), stage.platform.as_str(), self.o.quiet)?,
-                                }
-                            }
-                        };
-                        self.keep_layers(&source.layers);
-                        for l in &source.layers {
-                            r.add("from", l.as_str());
-                        }
-                        key = format!("{} {}", key, source.layers.join(" "));
-                    }
-                    for x in &list {
-                        r.add("src", x.as_str());
-                    }
-                    key = format!("{} {:?} {}", key, list, dst);
-                    if image.layers.is_empty() && s.flags.is_empty() && list.len()==1 {
-                        if let Some((_,entries))=&packed {
-                            if let Some(id)=self.direct_copy(entries,dst.as_str(),key.as_str())? {
-                                chain=id.clone(); image.layers.push(id); continue;
-                            }
-                        }
-                    }
-                    let what=format!("line {}: COPY",s.line);
-                    if link {
-                        // Linked copies resolve the destination against scratch,
-                        // never a symlink in the preceding image.
-                        let mut fresh=Image::default();
-                        chain=self.layer_step(&mut r,&mut fresh,key.as_str(),what.as_str(),packed)?;
-                        for id in fresh.layers {image.layers.push(id);}
-                    } else {chain=self.layer_step(&mut r,&mut image,key.as_str(),what.as_str(),packed)?;}
+                    chain=self.copy_step(s,&vars,&mut image,chain,stage)?;
                 }
                 _ => {
                     return Err(bad(format!("unknown instruction {}", s.word).as_str()));
                 }
             }
+            let command=if s.word=="ARG" {format!("ARG {}",s.rest.split('=').next().unwrap_or(""))}
+                else {format!("{} {}{}",s.word,if s.flags.is_empty(){String::new()}else{format!("{} ",s.flags.join(" "))},s.rest)};
+            image.settings.history.push(serde_json::json!({"created_by":command,"created":crate::engine::timestamp(util::now() as i64),"empty_layer":image.layers.len()==before}));
         }
         Ok(image)
+    }
+
+    fn copy_step(&mut self,s:&Step,vars:&HashMap<String,String>,image:&mut Image,mut chain:String,stage:&Stage)->Result<String,String> {
+        let bad=|why:&str|format!("line {}: {}",s.line,why);
+        let mut from = String::new();
+        let mut r = Request::new("run");
+        r.add("internal", "copy");
+        let mut key = format!("{}\nCOPY-v3", chain);
+        let mut excludes=Vec::new();let mut checksum=String::new();let mut link=false;
+        let mut parents=false;
+        for f in &s.flags {
+            let (k, v) = match f.split_once('=') {
+                Some((a, b)) => (a.to_string(), expand(b, &vars)), None => (f.clone(), String::new())
+            };
+            match k.as_str() {
+                "--from" => {
+                    from = v;
+                } "--chown" => {
+                    r.add("own", v.as_str());
+                    key = format!("{} own {}", key, v);
+                } "--chmod" => {
+                    if v.is_empty() || !(v.len()<=4 && v.chars().all(|x|x>='0' && x<='7') || v.chars().all(|x|"ugoa+-=rwxXst,".contains(x))) {return Err(bad("invalid --chmod permissions"));}
+                    r.add("mode", v.as_str());
+                    key = format!("{} mode {}", key, v);
+                } "--link" if matches!(v.as_str(),""|"true"|"false") => {link=v!="false";}
+                "--parents" if s.word=="COPY" && matches!(v.as_str(),""|"true"|"false") => {parents=v!="false";}
+                "--exclude" if !v.is_empty() && !v.starts_with("!") => {excludes.push(v);}
+                "--checksum" if s.word=="ADD" && v.starts_with("sha256:") => {checksum=v;}
+                _ => {
+                    return Err(bad(format!("{} {} is not supported", s.word, f).as_str()));
+                }
+            }
+        }
+        let mut list = match exec_form(s.rest.as_str()) {
+            Some(v) => v, None => words(s.rest.as_str())
+        };
+        list = list.iter().map(|x| expand(x.as_str(), &vars)).collect::<Vec<String>>();
+        if list.len() < 2 {
+            return Err(bad("COPY needs a source and a target"));
+        }
+        let mut dst = list.pop().unwrap();
+        if !dst.starts_with("/") {
+            let folder = dst.ends_with("/") || dst == "." || dst == "./";
+            let rel = if dst == "." || dst == "./" {
+                String::new()
+            } else {
+                dst.trim_start_matches("./").trim_matches('/').to_string()
+            };
+            dst = format!("{}/{}{}", image.settings.cwd.trim_end_matches('/'), rel, if folder {
+                "/"
+            } else {
+                ""
+            }).replace("//", "/");
+        }
+        if list.len() > 1 && !dst.ends_with("/") {
+            return Err(bad("COPY of several files needs a folder ending in / as its target"));
+        }
+        if parents && !dst.ends_with("/") {dst.push('/');}
+        r.flag("parents",parents);
+        key=format!("{} link={} parents={} exclude={:?}",key,link,parents,excludes);
+        if !checksum.is_empty() && (list.len()!=1 || !(list[0].starts_with("https://") || list[0].starts_with("http://"))) {return Err(bad("--checksum needs one HTTP(S) URL"));}
+        if !from.is_empty() {for pattern in &excludes {r.add("exclude",pattern.as_str());}}
+        r.add("dst", dst.as_str());
+        let mut packed: Option<(String, Vec<Entry>)> = None;
+        let special = if from.is_empty() && list.len() == 1 { self.special_source(s, vars, list[0].as_str(), &mut r)? } else { None };
+        if let Some((file, hash)) = special {
+            if !checksum.is_empty() && format!("sha256:{}",hash)!=checksum {return Err(bad("ADD checksum mismatch"));}
+            if !excludes.is_empty() {return Err(bad("--exclude requires a local file or directory"));}
+            key = format!("{} {} {} {}", key, s.word, list[0], hash);
+            list[0] = file;
+        } else if from.is_empty() {
+            let keep=self.rules.len();
+            for pattern in excludes {self.rules.push(pattern);}
+            let (id, entries) = self.context_layer(&list).map_err(|e| format!("line {}: {}", s.line, e))?;
+            self.rules.truncate(keep);
+            key = format!("{} {}", key, id);
+            let name = format!("ctx-{}-{}", std::process::id(), util::random_id());
+            r.add("from", name.as_str());
+            packed = Some((name, entries));
+        } else {
+            let from_l = from.to_lowercase();
+            let source = match self.done.iter().find(|d| d.0.to_lowercase() == from_l) {
+                Some((_, i)) => i.clone(),
+                None => if self.o.pull {
+                    match oci::find(from.as_str(), stage.platform.as_str())? {
+                        Some(i) if i.built => i,
+                        _ => oci::pull(from.as_str(), stage.platform.as_str(), self.o.quiet)?,
+                    }
+                } else {
+                    match oci::find(from.as_str(), stage.platform.as_str())? {
+                        Some(i) => i,
+                        None => oci::pull(from.as_str(), stage.platform.as_str(), self.o.quiet)?,
+                    }
+                }
+            };
+            self.keep_layers(&source.layers);
+            for l in &source.layers {
+                r.add("from", l.as_str());
+            }
+            key = format!("{} {}", key, source.layers.join(" "));
+        }
+        for x in &list {
+            r.add("src", x.as_str());
+        }
+        key = format!("{} {:?} {}", key, list, dst);
+        if image.layers.is_empty() && s.flags.is_empty() && list.len()==1 {
+            if let Some((_,entries))=&packed {
+                if let Some(id)=self.direct_copy(entries,dst.as_str(),key.as_str())? {
+                    image.layers.push(id.clone()); return Ok(id);
+                }
+            }
+        }
+        let what=format!("line {}: COPY",s.line);
+        if link {
+            // Linked copies resolve the destination against scratch,
+            // never a symlink in the preceding image.
+            let mut fresh=Image::default();
+            chain=self.layer_step(&mut r,&mut fresh,key.as_str(),what.as_str(),packed)?;
+            for id in fresh.layers {image.layers.push(id);}
+        } else {chain=self.layer_step(&mut r,image,key.as_str(),what.as_str(),packed)?;}
+        Ok(chain)
     }
 
     /// One step that may add a layer, from the cache when it has run before on the same layers. Returns the key of the state after it.
@@ -1512,7 +1522,9 @@ pub fn build(o: &Options) -> Result<Image, String> {
     }
     image.built = true;
     image.created = util::now();
-    image.digest = format!("sha256:{}", std::crypto::sha256::str(format!("{} {}", image.layers.join(" "), serde_json::to_string(&image.settings).unwrap()).as_str()));
+    let mut identity=image.settings.clone();
+    for entry in &mut identity.history {if let Some(obj)=entry.as_object_mut(){obj.remove("created");}}
+    image.digest = format!("sha256:{}", std::crypto::sha256::str(format!("{} {}", image.layers.join(" "), serde_json::to_string(&identity).unwrap()).as_str()));
     for t in &tag_names {
         image.name = t.clone();
         oci::save(&image)?;

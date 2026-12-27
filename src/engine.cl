@@ -269,7 +269,7 @@ fn transfer(fd:i64,method:&str,path:&str,opts:&Value,size:i64,chunked:bool,work:
     archive(fd,method,name,text(&opts["path"]),file.as_str())
 }
 
-fn timestamp(seconds:i64)->String {
+pub fn timestamp(seconds:i64)->String {
     let out=Command::new("/bin/date").args(["-u","-r",format!("{}",seconds).as_str(),"+%Y-%m-%dT%H:%M:%SZ"]).output();
     match out {Ok(v)=>String::from_utf8_lossy(&v.stdout).to_string().trim().to_string(),Err(_)=>String::new()}
 }
@@ -509,6 +509,11 @@ fn route(fd:i64,store:Store)->Result<(),String> {
             let target=if tag.is_empty(){repo.to_string()}else{format!("{}:{}",repo,tag)};
             oci::tag(src.as_str(),target.as_str(),"")?;reply(fd,201,json!({}));return Ok(());
         }
+    }
+    if get && path.starts_with("images/") && path.ends_with("/history") && path.len()>15 {
+        let name=decode(&path[7..path.len()-8])?;
+        if let Some(image)=oci::find_any(name.as_str(),"")? {reply(fd,200,Value::Array(oci::history(&image)));}
+        else {reject(fd,404,"No such image");}return Ok(());
     }
     if get && path=="images/json" {
         let filters=filters_of(&opts)?;let refs=filter_values(&filters["reference"]);let mut list=Vec::new();

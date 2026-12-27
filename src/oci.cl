@@ -33,6 +33,7 @@ pub struct Healthcheck {
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct Settings {
+    pub history:Vec<Value>,
     pub env: Vec<String>,
     pub cmd: Vec<String>,
     pub entrypoint: Vec<String>,
@@ -861,6 +862,7 @@ fn texts(v: &Value) -> Vec<String> {
 pub fn settings_of(config: &Value) -> Settings {
     let c = &config["config"];
     let mut s = Settings {
+        history:config["history"].as_array().cloned().unwrap_or(Vec::new()),
         env: texts(&c["Env"]),
         cmd: texts(&c["Cmd"]),
         entrypoint: texts(&c["Entrypoint"]),
@@ -939,6 +941,7 @@ pub fn config_json_of(image: &Image, diff_ids: &Vec<String>) -> Value {
         cfg["Healthcheck"] = h;
     }
     json!({
+        "history":image.settings.history,
         "architecture": arch,
         "os": "linux",
         "config": cfg,
@@ -947,6 +950,30 @@ pub fn config_json_of(image: &Image, diff_ids: &Vec<String>) -> Value {
             "diff_ids": diff_ids
         }
     })
+}
+
+fn history_time(stamp:&str)->Option<u64> {
+    if !stamp.is_ascii() || stamp.len()<20 || !stamp.ends_with("Z") {return None;}
+    let year=stamp[..4].parse::<u64>().ok()?;let month=stamp[5..7].parse::<usize>().ok()?;let day=stamp[8..10].parse::<u64>().ok()?;
+    if year<1970 || month<1 || month>12 || day<1 || day>31 {return None;}
+    let mut days=0u64;
+    for y in 1970..=year {
+        let feb=if y%4==0 && (y%100!=0 || y%400==0){29}else{28};
+        if y!=year {days+=337+feb;continue;}
+        for n in [31,feb,31,30,31,30,31,31,30,31,30,31].iter().take(month-1){days+=*n;}
+    }
+    Some((days+day-1)*86400+stamp[11..13].parse::<u64>().ok()?*3600+stamp[14..16].parse::<u64>().ok()?*60+stamp[17..19].parse::<u64>().ok()?)
+}
+
+pub fn history(image:&Image)->Vec<Value> {
+    let mut rows=Vec::new();let mut layers=image.layers.iter().rev();
+    for entry in image.settings.history.iter().rev() {
+        let size=if entry["empty_layer"].as_bool()==Some(true) {0} else {layers.next().map(|l|util::size_of(util::layer_path(l.as_str()).as_str())).unwrap_or(0)};
+        let id=if rows.is_empty(){image.digest.as_str()}else{"<missing>"};
+        let created=entry["created"].as_str().and_then(|t|history_time(t)).unwrap_or(image.created);
+        rows.push(json!({"Id":id,"Created":created,"CreatedBy":entry["created_by"].as_str().unwrap_or(""),"Size":size,"Comment":entry["comment"].as_str().unwrap_or("")}));
+    }
+    rows
 }
 
 pub fn inspect_json(image: &Image) -> Value {
