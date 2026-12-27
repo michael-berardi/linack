@@ -10,8 +10,11 @@ fi
 DIR="${LINACK_E2E_DIR:-$(mktemp -d)}"
 export LINACK_CACHE_DIR="$DIR/cache" LINACK_DATA_DIR="$DIR/data" LINACK_CONFIG_DIR="$DIR/config" LINACK_NO_UPDATE_CHECK=1
 W="$(mktemp -d "${TMPDIR:-/tmp}/lk.XXXXXX")"
+# Keep process/thread assertions local even if other jobs use this build.
+cp -p "$L" "$W/linack" || exit 1
+L="$W/linack"
 passed=0; failed=0
-finish() { if [ -n "${api:-}" ]; then kill "$api" 2>/dev/null; fi; "$L" stop --all >/dev/null 2>&1; rm -rf "$W"; [ -n "${LINACK_E2E_DIR:-}" ] || rm -rf "$DIR"; }
+finish() { if [ -n "${bk_ssh_pid:-}" ]; then kill "$bk_ssh_pid" 2>/dev/null; fi; if [ -n "${api:-}" ]; then kill "$api" 2>/dev/null; wait "$api" 2>/dev/null; fi; "$L" stop --all >/dev/null 2>&1; rm -rf "$W"; [ -n "${LINACK_E2E_DIR:-}" ] || rm -rf "$DIR"; }
 trap finish EXIT
 is() { if [ "$2" = "$3" ]; then passed=$((passed + 1)); echo "ok   $1"; else failed=$((failed + 1)); printf 'FAIL %s\n  expected: %s\n  got:      %s\n' "$1" "$3" "$2"; fi; }
 has() { case "$2" in *"$3"*) is "$1" ok ok ;; *) is "$1" "$2" "*$3*" ;; esac; }
@@ -110,7 +113,7 @@ is "another container keeps it" "$("$L" ps -q)" long
 "$L" run -d --rm --name one $I sleep 1 >/dev/null; is "a command in the foreground keeps it" "$("$L" run --rm $I sh -c 'sleep 3; echo whole')" whole
 is "and it ends after the command" "$(stopped)" "default is stopped"
 "$L" run -d --rm --name one $I sleep 100 >/dev/null; "$L" run -d --rm --name two $I sleep 100 >/dev/null; sleep 1
-threads() { ps -M -p "$(ps -axo pid=,command= | awk -v l="$L" '$2 == l { print $1; exit }')" | wc -l; }
+threads() { ps -M -p "$(/usr/bin/plutil -extract pid raw -o - "$LINACK_DATA_DIR/profiles/default/state.json")" | wc -l; }
 before=$(threads); for _ in $(seq 20); do "$L" ps >/dev/null; done; sleep 0.5; after=$(threads)
 is "clients leave no thread behind ($((before)) to $((after)))" "$((after - before < 5))" 1
 "$L" rm -f one two >/dev/null; is "and both containers end it" "$(stopped)" "default is stopped"
@@ -145,7 +148,7 @@ is "gc rejects bad duration" "$("$L" gc --older-than nope >/dev/null 2>&1; echo 
 is "gc rejects bad size" "$("$L" gc --max-size nope >/dev/null 2>&1; echo $?)" 125
 is "nothing left after gc tests" "$(stopped)" "default is stopped"
 
-is "nothing keeps running" "$(ps -axo command | grep -c "^$L ")" 0
+is "nothing keeps running" "$(ps -axo command | awk -v l="$L" 'index($0,l" ")==1{n++}END{print n+0}')" 0
 
 # Local images must round-trip without a registry.
 "$L" tag "$I" saved:local; is "tag" $? 0
@@ -666,9 +669,15 @@ if command -v docker >/dev/null && [ -x /opt/homebrew/bin/docker-buildx ]; then
   fi
   dbk() { env -u DOCKER_CONTEXT -u DOCKER_BUILDKIT -u COMPOSE_BAKE DOCKER_CONFIG="$W/bk-docker" DOCKER_HOST="unix://$sock" docker "$@"; }
   printf 'FROM %s\nRUN echo bk-plain-ok >/msg\n' "$I" >"$W/bk-ctx/Dockerfile"
-  dbk build -q -t bk-e2e-plain:1 "$W/bk-ctx" >/dev/null; is 'BuildKit docker build (no env vars)' $? 0
+  dbk build --progress=plain -t bk-e2e-plain:1 "$W/bk-ctx" >"$W/bk-progress" 2>&1; is 'BuildKit docker build (no env vars)' $? 0
   is 'BuildKit docker build output' "$(dbk run --rm bk-e2e-plain:1 cat /msg)" bk-plain-ok
   has "BuildKit started on demand" "$("$L" ps)" _linack_buildkit
+  has "BuildKit reports load progress" "$(cat "$W/bk-progress")" "loading image bk-e2e-plain:1"
+  printf 'FROM bk-e2e-plain:1\nARG KEY\nRUN --mount=type=cache,target=/cache echo "$KEY" >>/cache/list && cp /cache/list /list\n' >"$W/bk-ctx/Dockerfile.cache"
+  for key in first second; do
+    dbk build -q -f "$W/bk-ctx/Dockerfile.cache" --build-arg KEY="$key" -t bk-e2e-cache:1 "$W/bk-ctx" >/dev/null; is "BuildKit build from local base ($key)" $? 0
+  done
+  is "BuildKit cache mount survives a rebuild" "$(dbk run --rm --pull never bk-e2e-cache:1 cat /list | xargs)" "first second"
   echo 'e2e-sec-99' >"$W/bk-sec.txt"
   eval "$(ssh-agent -s)" >/dev/null; bk_ssh_pid="$SSH_AGENT_PID"
   cat >"$W/bk-ctx/Dockerfile.adv" <<'DF'
@@ -696,10 +705,10 @@ DF
   is 'BuildKit buildx adv contents' "$(dbk run --rm bk-e2e-adv:1 sh -ec 'test ! -e /skip; echo "$(cat /s.out) $(cat /ssh.out) $(cat /c.out) $(cat /h.txt)"')" 'e2e-sec-99 ok cv heredoc-ok'
   dbk buildx build -q -f "$W/bk-ctx/Dockerfile.adv" --secret id=s,src="$W/bk-sec.txt" --ssh default --target mid --output "type=local,dest=$W/bk-out" "$W/bk-ctx" >/dev/null; is 'BuildKit buildx --output local' $? 0
   is 'BuildKit buildx --output file' "$(cat "$W/bk-out/h.txt")" heredoc-ok
-  kill "$bk_ssh_pid" 2>/dev/null || true
+  kill "$bk_ssh_pid" 2>/dev/null || true; bk_ssh_pid=
   printf 'FROM %s\nRUN uname -m >/arch\n' "$I" >"$W/bk-ctx/Dockerfile.mp"
   dbk buildx build -q -f "$W/bk-ctx/Dockerfile.mp" --platform linux/arm64,linux/amd64 --load -t bk-e2e-mp:1 "$W/bk-ctx" >/dev/null; is 'BuildKit multi-platform --load' $? 0
-  is 'BuildKit multi-platform arm64+amd64' "$(dbk run --rm --platform linux/arm64 bk-e2e-mp:1 cat /arch) $(dbk run --rm --platform linux/amd64 bk-e2e-mp:1 cat /arch)" 'aarch64 x86_64'
+  is 'BuildKit multi-platform arm64+amd64' "$(dbk run --pull never --rm --platform linux/arm64 bk-e2e-mp:1 cat /arch) $(dbk run --pull never --rm --platform linux/amd64 bk-e2e-mp:1 cat /arch)" 'aarch64 x86_64'
   printf 'FROM %s\nRUN echo bk-fail-msg >&2; exit 42\n' "$I" >"$W/bk-ctx/Dockerfile.err"
   bk_err=$(dbk build --progress=plain -f "$W/bk-ctx/Dockerfile.err" "$W/bk-ctx" 2>&1 || true)
   has 'BuildKit error text' "$bk_err" 'exit code: 42'
@@ -715,7 +724,7 @@ DF
     is 'BuildKit docker compose exec' "$(cd "$W/bk-comp" && dbk compose exec -T app cat /ok)" comp-bk-ok
     (cd "$W/bk-comp" && dbk compose down -v >/dev/null 2>&1)
   fi
-  dbk rmi bk-e2e-plain:1 bk-e2e-adv:1 bk-e2e-mp:1 bk-e2e-dc:1 >/dev/null 2>&1 || true
+  dbk rmi bk-e2e-cache:1 bk-e2e-plain:1 bk-e2e-adv:1 bk-e2e-mp:1 bk-e2e-dc:1 >/dev/null 2>&1 || true
   kill "$api" 2>/dev/null; wait "$api" 2>/dev/null; api=
   is "Engine removes owned BuildKit worker" "$("$L" ps -a 2>/dev/null | grep -c _linack_buildkit)" 0
   is "Engine releases registry staging files" "$(find "$LINACK_CACHE_DIR/run" -name "bkreg-*" | wc -l | tr -d " ")" 0
