@@ -1241,6 +1241,13 @@ static void __attribute__((noreturn)) run_child(int in, int out, int err, int fr
             tar_begin(1); char *b = rchr(p, '/');
             if (eq(p, "/")) { int fd = (int)open_("/", O_DIRECTORY, 0); tar_children(fd, "", 0); } else tar_node(AT_CWD, p, b ? b + 1 : p, 0);
             tar_end();
+        } else if (eq(q.internal,"pathstat")) {
+            struct st s; if (statat(AT_CWD,q.dst,&s,NOFOLLOW)) exit_(1);
+            u32 mode=s.mode&0777; char link[4097]={0};
+            if ((s.mode&S_IFMT)==S_IFDIR) mode|=1u<<31;
+            if ((s.mode&S_IFMT)==S_IFLNK) {mode|=1u<<27; if (SC(78,AT_CWD,q.dst,link,4096,0)<0) exit_(1);}
+            char *data=cat(str(mode)," ",str(s.size)," ",str(s.mtime),"\n",link,NULL);
+            write_all(1,data,strlen(data));
         } else if (eq(q.internal, "tarin")) {
             struct st s; int d; if (statat(AT_CWD, q.dst, &s, 0) || (s.mode & S_IFMT) != S_IFDIR) stop(cat(q.dst, ": no such folder in the container", NULL));
             d = (int)open_(q.dst, O_DIRECTORY, 0); tar_in(d);

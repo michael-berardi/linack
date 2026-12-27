@@ -139,26 +139,152 @@ fn relay(fd:i64,r:&client::Request,tty:bool,input:bool)->i64 {
     util::close_fd(sr);util::close_fd(guest); code
 }
 fn upgrade(fd:i64) {write(fd,"HTTP/1.1 101 UPGRADED\r\nContent-Type: application/vnd.docker.raw-stream\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n");}
+// Only one request per connection. Spool large build contexts to disk;
+// keep the tighter JSON limit, even for chunked requests.
+fn receive(fd:i64,size:i64,chunked:bool,dest:i64)->Result<Vec<u8>,String> {
+    let mut bytes=Vec::new();let mut buf=Vec::new();let mut total:i64=0;
+    loop {
+        let mut left=size;
+        if chunked {
+            let h=line(fd)?;let digits=h.split(';').next().unwrap_or("");
+            if digits.is_empty() || digits.len()>8 {return Err("invalid chunk size".to_string());}
+            left=0;
+            for c in digits.as_bytes() {
+                let value=match *c {48..=57=>*c-48,65..=70=>*c-55,97..=102=>*c-87,_=>return Err("invalid chunk size".to_string())};
+                left=16*left+value as i64;
+            }
+            if left==0 {break;}
+        }
+        total+=left;
+        if left<0 || total>if dest<0 {1048576} else {1073741824} {return Err("request too large".to_string());}
+        while left>0 {
+            let n=if left>65536 {65536} else {left};
+            if util::read_full(fd,&mut buf,n)!=n {return Err("incomplete request".to_string());}
+            if dest<0 {util::append(&mut bytes,&buf);}
+            else if !util::write_fd(dest,&buf) {return Err("cannot save upload".to_string());}
+            left-=n;
+        }
+        if !chunked {break;}
+        if !line(fd)?.is_empty() {return Err("bad chunk terminator".to_string());}
+    }
+    Ok(bytes)
+}
+
+fn build_context(fd:i64,opts:&Value,file:&str,work:&str)->Result<(),String> {
+    if text(&opts["version"])=="2" || !text(&opts["remote"]).is_empty() {return Err("use DOCKER_BUILDKIT=0 and a local build context".to_string());}
+    let dir=format!("{}/context",work);util::make_dir(dir.as_str())?;
+    crate::sys("/usr/bin/tar",&["-xf",file,"--no-same-owner","--no-same-permissions","--no-xattrs","-C",dir.as_str()])?;
+    let root=std::fs::canonicalize(dir.as_str()).map_err(|e|e.to_string())?.display().to_string();
+    let dockerfile=text(&opts["dockerfile"]);
+    let path=format!("{}/{}",root,if dockerfile.is_empty(){"Dockerfile"}else{dockerfile});
+    let source=std::fs::canonicalize(path.as_str()).map_err(|e|e.to_string())?.display().to_string();
+    if !source.starts_with(format!("{}/",root).as_str()) || !std::path::Path::new(source.as_str()).is_file() {return Err("invalid Dockerfile path".to_string());}
+    let mut args=crate::row(&["build","-q","-f",source.as_str()]);
+    for (key,opt) in [("platform","--platform"),("target","--target"),("networkmode","--network")] {
+        if !text(&opts[key]).is_empty() {append(&mut args,opt,text(&opts[key]));}
+    }
+    add_list(&mut args,"-t",&opts["tags"]);
+    for (key,opt) in [("nocache","--no-cache"),("pull","--pull")] {if matches!(text(&opts[key]),"1"|"true") {args.push(opt.to_string());}}
+    if !text(&opts["buildargs"]).is_empty() {
+        let values:Value=serde_json::from_str(text(&opts["buildargs"])).map_err(|_|"invalid build arguments".to_string())?;
+        if let Some(obj)=values.as_object() {for (k,v) in obj {if !v.is_null(){append(&mut args,"--build-arg",format!("{}={}",k,text(v)).as_str());}}}
+    }
+    args.push(root);
+    let result=cli(&args)?;let id=String::from_utf8_lossy(&result).to_string();
+    let body=format!("{}\r\n{}\r\n",json!({"stream":format!("Successfully built {}\n",id.trim())}),json!({"aux":{"ID":id.trim()}}));
+    response(fd,200,"application/json",body.as_str());Ok(())
+}
+
+fn archive(fd:i64,method:&str,name:&str,path:&str,file:&str)->Result<(),String> {
+    if !util::plain_name(name) || !path.starts_with("/") || path.contains('\0') {return Err("invalid copy path".to_string());}
+    let s=vm::Session{profile:"default".to_string()};
+    let ask=|action:&str| {
+        let mut r=client::Request::new("exec"); r.add("name",name); r.add("dst",path);r.add("internal",action);r
+    };
+    let stat=crate::simple(&s,&ask("pathstat"),true)?;
+    if stat.code!=0 {reject(fd,404,"no such container path");return Ok(());}
+    if method=="PUT" {
+        let f=std::fs::File::open(file).map_err(|e|e.to_string())?;
+        let g=s.open()?; ask("tarin").send(g);
+        let sender=std::thread::spawn(move || {
+            let mut buf=Vec::new();
+            while util::read_some(f.as_raw_fd() as i64,&mut buf,65536)>0 {if !util::send(g,b'I',&buf){break;}}
+            util::send(g,b'E',&Vec::new());0
+        });
+        let end=client::attend(g,&client::Streams{tar:-2,keep:true,..client::Streams::default()});
+        util::no_more(g);let _=sender.join();util::close_fd(g);
+        if end?.code!=0 {return Err("archive extraction failed".to_string());}
+        reply(fd,200,json!({}));return Ok(());
+    }
+    let desc=String::from_utf8_lossy(&stat.output).to_string();
+    let (fields,link)=desc.split_once('\n').unwrap_or((desc.as_str(),""));
+    let values:Vec<i64>=fields.split_whitespace().map(|f|f.parse::<i64>().unwrap_or(0)).collect();
+    if values.len()!=3 {return Err("invalid path metadata".to_string());}
+    let base=path.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+    let metadata=json!({"name":base,"mode":values[0],"size":values[1],"mtime":timestamp(values[2]),"linkTarget":link});
+    if method=="GET" {
+        let output=std::fs::File::create(file).map_err(|e|e.to_string())?;
+        let g=s.open()?;ask("tarout").send(g);let result=crate::receive_copy(g,&output,path);util::close_fd(g);result?;
+    }
+    write(fd,format!("HTTP/1.1 200 OK\r\nX-Docker-Container-Path-Stat: {}\r\nContent-Type: application/x-tar\r\nConnection: close\r\n\r\n",util::base64_encode(&metadata.to_string().into_bytes())).as_str());
+    if method=="GET" {
+        let f=std::fs::File::open(file).map_err(|e|e.to_string())?;let mut buf=Vec::new();
+        while util::read_some(f.as_raw_fd() as i64,&mut buf,65536)>0 {if !util::write_fd(fd,&buf) {break;}}
+    }
+    Ok(())
+}
+
+fn transfer(fd:i64,method:&str,path:&str,opts:&Value,size:i64,chunked:bool,work:&str)->Result<(),String> {
+    let file=format!("{}/payload.tar",work);
+    if method=="PUT" || method=="POST" {
+        let out=std::fs::File::create(file.as_str()).map_err(|e|e.to_string())?;
+        receive(fd,size,chunked,out.as_raw_fd() as i64)?;
+    }
+    if path=="build" {return build_context(fd,opts,file.as_str(),work);}
+    let name=path.split('/').nth(1).unwrap_or("");
+    archive(fd,method,name,text(&opts["path"]),file.as_str())
+}
+
+fn timestamp(seconds:i64)->String {
+    let out=Command::new("/bin/date").args(["-u","-r",format!("{}",seconds).as_str(),"+%Y-%m-%dT%H:%M:%SZ"]).output();
+    match out {Ok(v)=>String::from_utf8_lossy(&v.stdout).to_string().trim().to_string(),Err(_)=>String::new()}
+}
+
 fn route(fd:i64,store:Store)->Result<(),String> {
     let first=line(fd)?; let mut parts=first.split_whitespace();
     let method=parts.next().unwrap_or(""); let raw=parts.next().unwrap_or("");
     let (path,query)=raw.split_once('?').unwrap_or((raw,"")); let mut opts=json!({});
-    for part in query.split('&') {if let Some((k,v))=part.split_once('=') {opts[k]=json!(decode(v)?);}}
+    let mut tags=Vec::new();
+    for part in query.split('&') {if let Some((k,v))=part.split_once('=') {
+        if k=="t" {tags.push(decode(v)?);}
+        opts[k]=json!(decode(v)?);
+    }}
+    opts["tags"]=json!(tags);
     let path=path.trim_start_matches('/');
     let path=if path.starts_with("v1.") {path.split_once('/').map(|p|p.1).unwrap_or("")} else {path};
-    let mut size=0; let mut count=0;
+    let mut size=0; let mut count=0; let mut chunked=false; let mut expect=false;
     loop {
         let h=line(fd)?; if h.is_empty(){break;} count+=1;
         if count>100 {return Err("too many headers".to_string());}
         if let Some((k,v))=h.split_once(':') {
             if k.eq_ignore_ascii_case("content-length") {size=v.trim().parse::<i64>().unwrap_or(-1);}
-            if k.eq_ignore_ascii_case("transfer-encoding") {return Err("chunked requests unsupported".to_string());}
+            if k.eq_ignore_ascii_case("transfer-encoding") {
+                if !v.trim().eq_ignore_ascii_case("chunked") {return Err("unsupported encoding".to_string());}
+                chunked=true;
+            }
+            if k.eq_ignore_ascii_case("expect") {expect=true;}
         }
     }
-    if size<0 || size>1048576 {return Err("invalid body size".to_string());}
-    let mut bytes=Vec::new();
-    if size>0 && util::read_full(fd,&mut bytes,size)!=size {return Err("incomplete request".to_string());}
-    let body:Value=if size>0 {serde_json::from_str(String::from_utf8_lossy(&bytes).to_string().as_str()).map_err(|_|"invalid JSON".to_string())?} else {json!({})};
+    if size<0 || (size!=0 && chunked) {return Err("invalid body size".to_string());}
+    if expect {write(fd,"HTTP/1.1 100 Continue\r\n\r\n");}
+    if (path=="build" && method=="POST") || (path.starts_with("containers/") && path.ends_with("/archive") && matches!(method,"GET"|"HEAD"|"PUT")) {
+        let work=format!("{}/run/http-{}-{}",util::cache_dir(),std::process::id(),util::random_id());
+        util::make_dir(work.as_str())?;
+        let result=transfer(fd,method,path,&opts,size,chunked,work.as_str());
+        let _=std::fs::remove_dir_all(std::path::Path::new(work.as_str()));return result;
+    }
+    let bytes=receive(fd,size,chunked,-1)?;
+    let body:Value=if !bytes.is_empty() {serde_json::from_str(String::from_utf8_lossy(&bytes).to_string().as_str()).map_err(|_|"invalid JSON".to_string())?} else {json!({})};
     let get=method=="GET"; let post=method=="POST";
     let session=vm::Session{profile:"default".to_string()};
     if path=="_ping" {response(fd,200,"text/plain",if method=="HEAD" {""}else{"OK"});return Ok(());}
@@ -171,7 +297,7 @@ fn route(fd:i64,store:Store)->Result<(),String> {
     if get && path.starts_with("images/") && path.ends_with("/json") && path.len()>12 {
         let name=decode(&path[7..path.len()-5])?;
         if let Some(image)=oci::find_any(name.as_str(),"")? {
-            let mut obj=oci::inspect_json(&image); obj["Created"]=json!("1970-01-01T00:00:00Z");reply(fd,200,obj);
+            let mut obj=oci::inspect_json(&image); obj["Created"]=json!(timestamp(image.created as i64));reply(fd,200,obj);
         } else {reject(fd,404,"No such image");} return Ok(());
     }
     if post && path=="images/create" {
@@ -189,7 +315,7 @@ fn route(fd:i64,store:Store)->Result<(),String> {
         let mut db=store.lock().unwrap();
         if db.contains_key(&name) || crate::containers(&session)?.iter().any(|c|c[0]==name) {reject(fd,409,"name in use");return Ok(());}
         if db.len()>=512 {return Err("too many staged requests".to_string());}
-        db.insert(name.clone(),json!({"args":args,"config":body,"state":"created"}));
+        db.insert(name.clone(),json!({"args":args,"config":body,"state":"created","created":util::now()}));
         reply(fd,201,json!({"Id":name,"Warnings":[]}));return Ok(());
     }
     if get && path=="containers/json" {
@@ -276,7 +402,7 @@ fn route(fd:i64,store:Store)->Result<(),String> {
         let mut v=if !staged["args"].is_null() {json!({"Config":staged["config"],"HostConfig":staged["config"]["HostConfig"],"State":{"Status":"created","Running":false}})} else {
             match inspect(name) { Ok(v) if v["State"].is_object()=>v, _=>{reject(fd,404,"No such container");return Ok(());} }
         };
-        v["Id"]=json!(name);v["Name"]=json!(format!("/{}",name));v["Created"]=json!("1970-01-01T00:00:00Z");reply(fd,200,v);return Ok(());
+        v["Id"]=json!(name);v["Name"]=json!(format!("/{}",name));v["Created"]=json!(timestamp(v["Created"].as_i64().unwrap_or(staged["created"].as_i64().unwrap_or(0))));reply(fd,200,v);return Ok(());
     } else if action=="exec" && post {
         if body.to_string().contains("\\u0000") {return Err("invalid exec".to_string());}
         let id=util::random_id(); let mut db=store.lock().unwrap();

@@ -582,7 +582,7 @@ fn run(args: &[String]) -> Result<i32, String> {
     cfg["WorkingDir"] = json!(a.get("--workdir", "-w").unwrap_or(image.settings.cwd.clone()));
     cfg["Env"] = json!(env); cfg["Cmd"] = json!(cmd);
     if let Some(ep) = a.get("--entrypoint", "--entrypoint") { cfg["Entrypoint"] = json!([ep]); }
-    let mut meta = json!({"Id":util::random_id(), "Name":name, "Image":image.digest, "Config":cfg, "Mounts":mounts, "Architecture":image.platform.replace("linux/", ""), "Layers": image.layers,
+    let mut meta = json!({"Created":util::now(),"Id":util::random_id(), "Name":name, "Image":image.digest, "Config":cfg, "Mounts":mounts, "Architecture":image.platform.replace("linux/", ""), "Layers": image.layers,
         "NetworkSettings":{"Networks":netmap,"Ports":{}}, "RunArgs":restart, "HostConfig":{"RestartPolicy":{"Name":policy,"MaximumRetryCount":retries},"ReadonlyRootfs":a.has("--read-only", "--read-only")}});
     let profile = profile_of(&a);
     let named = a.get("--profile", "--profile").is_some();

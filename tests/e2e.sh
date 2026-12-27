@@ -370,6 +370,14 @@ for _ in $(seq 80); do curl -sf --unix-socket "$sock" http://localhost/_ping >/d
 is 'engine ping' "$(curl -s --unix-socket "$sock" http://localhost/_ping)" OK
 if command -v docker >/dev/null; then
   d() { env -u DOCKER_CONTEXT DOCKER_CONFIG="$W/docker" DOCKER_HOST="unix://$sock" docker "$@"; }
+  mkdir "$W/http-build"
+  printf 'FROM alpine:3.20\nARG X\nRUN echo "$X" >/built\n' >"$W/http-build/Dockerfile"
+  DOCKER_BUILDKIT=0 d build --build-arg X=real -t http-test "$W/http-build" >/dev/null; is 'Docker CLI legacy build' $? 0
+  d run -d --name http-test http-test sleep 90 >/dev/null
+  d cp http-test:/built "$W/copied"; is 'Docker CLI archive GET' "$(cat "$W/copied")" real
+  d cp "$W/copied" http-test:/new; is 'Docker CLI archive PUT' "$(d exec http-test cat /new)" real
+  d stop -t 0 http-test >/dev/null; d cp http-test:/new "$W/new"; is 'Docker CLI stopped copy' "$(cat "$W/new")" real
+  d rm http-test >/dev/null
   is 'Docker CLI run' "$(d run --rm "$I" echo hello)" hello
   d run -d --name api -p 9090 "$I" sh -c 'echo ready; sleep 60' >/dev/null; is 'Docker CLI detached run' $? 0
   has 'Docker CLI ps' "$(d ps)" api
