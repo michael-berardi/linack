@@ -231,7 +231,7 @@ static void pax_add(const char *key, const void *v, u64 n) {
     char *p = put_num((char *)pax + pax_n, (i64)len); *p++ = ' '; memcpy(p, key, strlen(key)); p += strlen(key); *p++ = '='; memcpy(p, v, n); p[n] = '\n';
     pax_n += len;
 }
-struct seen { u64 dev, ino; const char *path; struct seen *next; };
+struct seen { u64 dev, ino, dst_dev, dst_ino; const char *path; struct seen *next; };
 static struct seen *seen_list[1024];
 static struct seen *remember_link(const char *path) {
     u64 len = strlen(path) + 1, bytes = (sizeof(struct seen) + len + 15) & ~15ul;
@@ -244,31 +244,61 @@ static struct seen *remember_link(const char *path) {
 }
 
 // Writes what `dir`/`name` is under the archive name `as`. `layer`: overlay marks become the whiteouts of an image layer.
-static void tar_node(int dir, const char *name, const char *as, int layer);
-static void tar_children(int fd, const char *as, int layer) {
-    char *buf = alloc(4096); i64 n;
-    while ((n = SC(61, fd, buf, 4096, 0, 0)) > 0)
-        for (i64 at = 0; at < n;) {
-            struct dent *d = (struct dent *)(buf + at); at += d->len;
-            if (eq(d->name, ".") || eq(d->name, "..")) continue;
-            u64 mark = used;
-            const char *sub = *as ? cat(as, "/", d->name, NULL) : cat(d->name, NULL);
-            if (!layer || !(eq(sub, "etc/resolv.conf") || eq(sub, "etc/hosts") || eq(sub, "etc/hostname")))
-                tar_node(fd, d->name, sub, layer);
-            used = mark;
+// Reopen parents relative to a pinned root, without following symlinks.
+// A directory entry cookie is not a byte offset. Keep the unread part of
+// each getdents block and the post-block cookie while visiting a child.
+static int tar_entry(int dir,const char *name,const char *as,int layer);
+static void tar_children(int root,const char *prefix,int layer) {
+    struct level {struct level *up; u64 mark; i64 size,at,next; const char *path; char buf[4096];};
+    u64 start=used;
+    struct level *level=alloc(sizeof *level); int fd=root;
+    level->path="";level->up=NULL;level->at=level->size=0;
+    for (;;) {
+        if (level->at==level->size) {
+            level->size=SC(61,fd,level->buf,sizeof level->buf,0,0);level->at=0;
+            if (level->size<0) fatal("cannot read archive directory");
+            if (!level->size) {
+                if (!level->up) break;
+                close_(fd);used=level->mark;level=level->up;fd=root;
+                if (level->up) {
+                    u64 how[3]={O_DIRECTORY|O_CLOEXEC,0,12};
+                    fd=SC(437,root,level->path,how,24,0);
+                    if (fd<0 || SC(62,fd,level->next,0,0,0)<0) fatal("archive directory changed");
+                }
+                continue;
+            }
+            level->next=SC(62,fd,0,1,0,0);
         }
-    if (n < 0) fatal(cat("cannot read ", *as ? as : "/", ": ", reason(n), NULL));
+        struct dent *d=(void *)(level->buf+level->at);level->at+=d->len;
+        if (eq(d->name,".") || eq(d->name,"..")) continue;
+        u64 mark=used;
+        char *path=*level->path ? cat(level->path,"/",d->name,NULL) : cat(d->name,NULL);
+        const char *sub=*prefix ? cat(prefix,"/",path,NULL) : path;
+        u64 scratch=used;
+        int child=-1;
+        if (!layer || !(eq(sub,"etc/resolv.conf") || eq(sub,"etc/hosts") || eq(sub,"etc/hostname"))) child=tar_entry(fd,d->name,sub,layer);
+        if (child<0) {used=mark;continue;}
+        if (fd!=root) close_(fd);
+        fd=child; used=scratch;
+        struct level *down=alloc(sizeof *down);
+        down->up=level;down->path=path;down->mark=mark;down->at=down->size=0;level=down;
+    }
+    used=start;
 }
-static void tar_node(int dir, const char *name, const char *as, int layer) {
+static void tar_node(int dir,const char *name,const char *as,int layer) {
+    int fd=tar_entry(dir,name,as,layer);
+    if (fd>=0) {tar_children(fd,as,layer);close_(fd);}
+}
+static int tar_entry(int dir,const char *name,const char *as,int layer) {
     struct st s; i64 r = statat(dir, name, &s, NOFOLLOW);
     if (r < 0) fatal(cat("cannot read ", as, ": ", reason(r), NULL));
     u32 kind = s.mode & S_IFMT;
-    if (kind == S_IFSOCK) return;
+    if (kind == S_IFSOCK) return -1;
     if (layer && kind == S_IFCHR && s.rdev == 0) {
         const char *cut = rchr(as, '/'); char *w;
         if (cut) { char *base = cat(as, NULL); base[cut - as] = 0; w = cat(base, "/.wh.", cut + 1, NULL); } else w = cat(".wh.", as, NULL);
         if (strlen(w) > 100) { pax_n = 0; pax_add("path", w, strlen(w)); tar_head("pax", 'x', 0644, 0, 0, pax_n, 0, "", 0); tar_out(pax, pax_n); tar_pad(pax_n); }
-        tar_head(w, '0', 0, 0, 0, 0, s.mtime, "", 0); return;
+        tar_head(w, '0', 0, 0, 0, 0, s.mtime, "", 0); return -1;
     }
     char *link = ""; char type = '0'; int opaque = 0;
     if (kind == S_IFLNK) { link = alloc(4097); i64 n = SC(78, dir, name, link, 4096, 0); link[n < 0 ? 0 : n] = 0; type = '2'; }
@@ -312,9 +342,9 @@ static void tar_node(int dir, const char *name, const char *as, int layer) {
             if (strlen(opq) > 100) { pax_n = 0; pax_add("path", opq, strlen(opq)); tar_head("pax", 'x', 0644, 0, 0, pax_n, 0, "", 0); tar_out(pax, pax_n); tar_pad(pax_n); }
             tar_head(opq, '0', 0, 0, 0, 0, s.mtime, "", 0);
         }
-        tar_children(fd, as, layer);
+        return fd;
     }
-    close_(fd);
+    close_(fd); return -1;
 }
 static void tar_begin(int fd) { tar_fd = fd; tar_buf = alloc(FRAME); pax = alloc(FRAME * 4 + 64); tar_n = 0; }
 static void tar_end(void) { static const u8 zero[1024]; tar_out(zero, 1024); tar_flush(); limit = ARENA; memset(seen_list, 0, sizeof seen_list); }
@@ -445,14 +475,27 @@ static void tar_in(int dir) {
 // ---- Copying for COPY ----
 static u32 own_uid, own_gid; static i64 own_mode = -1;
 static void __attribute__((noreturn)) stop(const char *m) { say(cat("linack: ", m, NULL)); exit_(1); }
-static void copy_node(int from, const char *name, int to, const char *as);
-static void copy_children(int from, int to) {
+static void copy_node(int from, const char *name, int to, const char *as,const char *path);
+// Preserve application attributes only. Never import kernel-owned
+// overlay markers, security labels, capabilities or trusted attributes.
+static void copy_attrs(int src,int dst) {
+    static char names[65536],value[65536];
+    i64 n=SC(13,src,names,sizeof names,0,0);
+    if (n<0 && n!=-95) stop("cannot list source attributes");
+    for (i64 i=0;i<n;i+=strlen(names+i)+1) {
+        char *key=names+i;
+        if (!after(key,"user.") || after(key,"user.overlay.")) continue;
+        i64 size=SC(10,src,key,value,sizeof value,0);
+        if (size<0 || SC(7,dst,key,value,size,0)) stop("cannot copy user attribute");
+    }
+}
+static void copy_children(int from, int to,const char *path) {
     char *buf = alloc(4096); i64 n;
     while ((n = SC(61, from, buf, 4096, 0, 0)) > 0)
-        for (i64 at = 0; at < n;) { struct dent *d = (struct dent *)(buf + at); at += d->len; if (!eq(d->name, ".") && !eq(d->name, "..")) copy_node(from, d->name, to, d->name); }
+        for (i64 at = 0; at < n;) { struct dent *d = (struct dent *)(buf + at); at += d->len; if (!eq(d->name, ".") && !eq(d->name, "..")) {u64 mark=used;copy_node(from,d->name,to,d->name,cat(path,"/",d->name,NULL));used=mark;} }
     if (n < 0) stop(cat("cannot read a source folder: ", reason(n), NULL));
 }
-static void copy_node(int from, const char *name, int to, const char *as) {
+static void copy_node(int from, const char *name, int to, const char *as,const char *path) {
     u64 mark = used; struct st s, t; i64 r = statat(from, name, &s, NOFOLLOW); if (r < 0) stop(cat(name, ": ", reason(r), NULL));
     u32 kind = s.mode & S_IFMT, mode = own_mode >= 0 ? (u32)own_mode : s.mode & 07777;
     struct ts times[2] = {{s.mtime, 0}, {s.mtime, 0}};
@@ -461,17 +504,30 @@ static void copy_node(int from, const char *name, int to, const char *as) {
         int f = (int)openat_(from, name, O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW, 0), g = (int)openat_(to, as, O_DIRECTORY | O_CLOEXEC, 0);
         if (f < 0 || g < 0) stop(cat("cannot open ", as, ": ", reason(f < 0 ? f : g), NULL));
         if (r == 0) { SC(55, g, own_uid, own_gid, 0, 0); SC(52, g, mode, 0, 0, 0); }
-        copy_children(f, g); if (r == 0) SC(88, g, NULL, times, 0, 0);
+        copy_attrs(f,g);copy_children(f, g,path); if (r == 0) SC(88, g, NULL, times, 0, 0);
         close_(f); close_(g);
     } else {
         if (statat(to, as, &t, NOFOLLOW) == 0) { if ((t.mode & S_IFMT) == S_IFDIR) stop(cat("cannot replace the folder ", as, " with a file", NULL)); SC(35, to, as, 0, 0, 0); }
         if (kind == S_IFLNK) { char *l = alloc(4097); i64 n = SC(78, from, name, l, 4096, 0); l[n < 0 ? 0 : n] = 0; r = SC(36, l, to, as, 0, 0); }
         else if (kind == S_IFREG) {
+            struct seen **bucket=&seen_list[(s.ino^s.dev)&1023];
+            if (s.nlink>1) for (struct seen *x=*bucket;x;x=x->next) {
+                if (x->ino!=s.ino || x->dev!=s.dev) continue;
+                if (!statat(AT_CWD,x->path,&t,NOFOLLOW) && t.ino==x->dst_ino && t.dev==x->dst_dev) {
+                    if (SC(37,AT_CWD,x->path,to,as,0)) stop("cannot preserve COPY hard link");
+                    used=mark;return;
+                }
+            }
             int f = (int)openat_(from, name, O_CLOEXEC | O_NOFOLLOW, 0), g = (int)openat_(to, as, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
             if (f < 0 || g < 0) stop(cat("cannot copy ", as, ": ", reason(f < 0 ? f : g), NULL));
             static u8 b[FRAME]; i64 n; r = 0;
             while ((n = read_(f, b, FRAME)) > 0 && (r = write_all(g, b, n)) == 0) {}
             if (n < 0) r = n;
+            copy_attrs(f,g);
+            if (s.nlink>1 && !statat(g,"",&t,EMPTY_PATH)) {
+                struct seen *x=remember_link(path);
+                x->dev=s.dev;x->ino=s.ino;x->dst_dev=t.dev;x->dst_ino=t.ino;x->next=*bucket;*bucket=x;
+            }
             SC(55, g, own_uid, own_gid, 0, 0); SC(52, g, mode, 0, 0, 0); SC(88, g, NULL, times, 0, 0);
             close_(f); close_(g);
         } else r = SC(33, to, as, s.mode, s.rdev, 0);
@@ -582,7 +638,25 @@ static const char *mount_layer(const char *id) {
     return at;
 }
 static void lock_run(const char *file, int *fd) { *fd = (int)open_(file, O_RDWR | O_CREAT, 0600); SC(32, *fd, 2, 0, 0, 0); }
+static int layer_gate;
+static void trim_layers(void) {
+    int gate,lock;lock_run("/run/layer-gate",&gate); lock_run("/run/layers.lock",&lock);
+    if (gate<0 || lock<0) fatal("cannot lock mount cache");
+    int d=open_("/run/l",O_DIRECTORY,0); char buf[8192]; i64 n;
+    u64 mark=used;
+    while (d>=0 && (n=SC(61,d,buf,sizeof buf,0,0))>0) for (int i=0;i<n;) {
+        struct dent *e=(void *)(buf+i);i+=e->len;
+        if (!plain_name(e->name)) continue;
+        used=mark;
+        // Leave the empty mount point: a private namespace may still be
+        // using the mount attached to that dentry.
+        SC(39,cat("/run/l/",e->name,NULL),2,0,0,0);
+    }
+    close_(d);close_(lock);close_(gate);frame_exit(0);leave();
+}
 static void mount_layers(void) {
+    layer_gate=open_("/run/layer-gate",O_RDWR|O_CREAT,0600);
+    if (layer_gate<0 || SC(32,layer_gate,1,0,0,0)) fatal("cannot lock layer cache");
     int l=-1; struct st st,dir; statat(AT_CWD,"/run/l",&dir,0);
     for (int i=0; i<q.nl+q.nf; i++) {
         const char *id=i<q.nl ? q.layers[i] : q.from[i-q.nl];
@@ -1174,7 +1248,7 @@ static void do_copy(int from) {
         if ((s.mode & S_IFMT) == S_IFDIR) {
             i64 r = mkdirs_own(dst, 0755, has_own, own_uid, own_gid); if (r < 0) stop(cat("cannot make ", dst, ": ", reason(r), NULL));
             int a = open_in(from, list[i], O_DIRECTORY), b = (int)open_(dst, O_DIRECTORY, 0); if (a < 0 || b < 0) stop(cat("cannot open ", list[i], NULL));
-            copy_children(a, b); close_(a); close_(b);
+            copy_children(a, b,dst); close_(a); close_(b);
         } else {
             const char *b = rchr(list[i], '/'); b = b ? b + 1 : list[i]; const char *to = is_dir && !q.parents ? cat(dst, "/", b, NULL) : dst;
             char *up = cat(to, NULL), *cut = rchr(up, '/'); if (cut && cut != up) { *cut = 0; i64 r = mkdirs_own(up, 0755, has_own, own_uid, own_gid); if (r < 0) stop(cat("cannot make ", up, ": ", reason(r), NULL)); }
@@ -1191,7 +1265,7 @@ static void do_copy(int from) {
                     i64 r = mkdirs_own(to, 0755, has_own, own_uid, own_gid); if (r < 0) stop(cat("cannot make ", to, ": ", reason(r), NULL));
                     int a = open_in(from, list[i], O_DIRECTORY), dstfd = (int)open_(to, O_DIRECTORY, 0);
                     if (a < 0 || dstfd < 0) stop(cat("cannot open ", list[i], NULL));
-                    copy_children(a, dstfd); close_(a); close_(dstfd);
+                    copy_children(a, dstfd,to); close_(a); close_(dstfd);
                 } else {
                     if (statat(d, tail, &ls, NOFOLLOW) == 0) SC(35, d, tail, 0, 0, 0);
                     int out = (int)openat_(d, tail, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600); static u8 bb[FRAME]; i64 k;
@@ -1201,7 +1275,7 @@ static void do_copy(int from) {
                     SC(55, out, own_uid, own_gid, 0, 0); SC(52, out, own_mode >= 0 ? (u32)own_mode : ts.mode & 07777, 0, 0, 0);
                     close_(in); close_(out);
                 }
-            } else copy_node(sd, b, d, tail);
+            } else copy_node(sd, b, d, tail,to);
             if (sc) close_(sd);
             close_(d);
         }
@@ -1447,15 +1521,40 @@ static int supervise(i64 pid, int in, int out, int err) {
     close_(pidfd);
     return (status & 127) ? 128 + (status & 127) : (status >> 8) & 255;
 }
-static void discard_children(int fd) {
-    char buf[4096]; i64 n;
-    while ((n=SC(61,fd,buf,sizeof buf,0,0))>0) for (int i=0; i<n;) {
-        struct dent *e=(void *)(buf+i); i+=e->len;
+// Iterative postorder. Reopen parents below the pinned root, not via ..
+// (a concurrent rename must not redirect deletion outside the upper).
+static void discard_children(int root) {
+    struct level {struct level *up; u64 mark; i64 size,at,next; const char *path,*name; char buf[4096];};
+    u64 start=used;
+    struct level *level=alloc(sizeof *level); int fd=root;
+    level->path="";level->up=NULL;level->at=level->size=0;
+    for (;;) {
+        if (level->at==level->size) {
+            level->size=SC(61,fd,level->buf,sizeof level->buf,0,0);level->at=0;
+            if (level->size<=0) {
+                if (!level->up) break;
+                const char *leaf=level->name;
+                close_(fd);used=level->mark;level=level->up;fd=root;
+                if (level->up) {
+                    u64 how[3]={O_DIRECTORY|O_CLOEXEC,0,12};
+                    fd=SC(437,root,level->path,how,24,0);
+                    if (fd<0 || SC(62,fd,level->next,0,0,0)<0) {close_(fd);break;}
+                }
+                SC(35,fd,leaf,0x200,0,0);continue;
+            }
+            level->next=SC(62,fd,0,1,0,0);
+        }
+        struct dent *e=(void *)(level->buf+level->at);level->at+=e->len;
         if (eq(e->name,".") || eq(e->name,"..")) continue;
         int child=openat_(fd,e->name,O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC,0);
-        if (child>=0) { discard_children(child); close_(child); }
-        SC(35,fd,e->name,child>=0 ? 0x200 : 0,0,0);
+        if (child<0) {SC(35,fd,e->name,0,0,0);continue;}
+        if (fd!=root) close_(fd);
+        fd=child; u64 mark=used;
+        struct level *down=alloc(sizeof *down);
+        down->up=level;down->path=*level->path ? cat(level->path,"/",e->name,NULL) : cat(e->name,NULL);
+        down->name=e->name;down->mark=mark;down->at=down->size=0;level=down;
     }
+    used=start;
 }
 static void forget(const char *dir) {
     int rw=open_(cat(dir,"/rw",NULL),O_DIRECTORY|O_NOFOLLOW,0);
@@ -1745,7 +1844,8 @@ static void op_run(int inside) {
         spill(cat(dir, "/defaults", NULL), d, p - d); spill_text(cat(dir, "/info", NULL), q.info ? q.info : "");
         u64 flags = NEWNS | NEWUTS | NEWIPC | (q.net && eq(q.net, "nat") ? 0 : NEWNET);
         if ((r = SC(97, flags, 0, 0, 0, 0)) < 0) fatal(cat("cannot make namespaces: ", reason(r), NULL));
-        mount_(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL);
+        if (mount_(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL)) fatal("cannot privatize layer mounts");
+        close_(layer_gate);
         int user = q.net && eq(q.net, "user"); if (user) { register_ip(dir); const char *bad = net_user(); if (bad) fatal(cat("cannot set up the network: ", bad, NULL)); } else if (flags & NEWNET) net_up("lo");
         SC(161, host, strlen(host), 0, 0, 0);
         char *rw = cat(dir, "/rw", NULL); root = cat(dir, "/root", NULL); upper = cat(rw, "/up", NULL); char *work = cat(rw, "/work", NULL);
@@ -2078,6 +2178,7 @@ static void serve(void) {
     b[n] = 0; q.rows = 24; q.cols = 80; parse(b, n); if (!q.op) fatal("the request names no operation");
     // The clock stops while the Mac sleeps.
     if (q.time) { i64 d = q.time - now_s(); if (d > 1 || d < -1) { struct ts t = {q.time, 0}; SC(112, 0, &t, 0, 0, 0); } }
+    if (eq(q.op,"trim")) trim_layers();
     if (eq(q.op,"shutdown")) {
         spill_text("/run/shutdown","");
         for (int i=0; i<400 && sweep(0,i==0 ? 15 : i>=100 ? SIGKILL : 0); i++) sleep_ms(10);

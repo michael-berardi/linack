@@ -124,6 +124,8 @@ printf 'orphan2' >"$LINACK_CACHE_DIR/oci/rootfs/deadbeef0001.sqfs"
 is "build sweeps orphaned layers" "$(test -e "$LINACK_CACHE_DIR/oci/rootfs/deadbeef0001.sqfs" && echo yes || echo no)" no
 "$L" run -d --name holdimg $I sleep 100 >/dev/null
 "$L" gc --max-size 1K >/dev/null; is "gc --max-size succeeds while container runs" $? 0
+is 'guest mount cache trimmed by gc' "$("$L" exec --vm sh -c 'grep -c " /run/l/" /proc/mounts')" 0
+is 'live namespace pins trimmed layers' "$("$L" exec holdimg echo pinned)" pinned
 has "gc --max-size never deletes running container image" "$("$L" images -q)" "$I"
 is "gc --max-size evicts unused images" "$( "$L" images -q | grep -c '^many:' || true )" 0
 "$L" rm -f holdimg >/dev/null
@@ -323,6 +325,10 @@ is 'logs since future' "$("$L" logs --since 2100-01-01T00:00:00Z kept)" ''
 is 'snapshot contents' "$("$L" run --rm snapshot:local cat /count | xargs)" 'run run'
 "$L" rm missing kept >/dev/null 2>&1; is 'rm reports partial failure' $? 125
 is 'rm continues after error' "$("$L" ps -aq)" ''
+"$L" run -d --name deep "$I" sleep 120 >/dev/null
+"$L" exec deep sh -ec 'i=0; while [ $i -lt 1100 ]; do mkdir d; cd d; i=$((i+1)); done; echo leaf >x'
+"$L" commit deep deep-test >/dev/null; is 'iterative deep export' $? 0
+"$L" rm -f deep >/dev/null; is 'iterative deep cleanup' $? 0
 mkdir -p "$W/flags/src"
 echo keep >"$W/flags/src/a1"; echo skip >"$W/flags/src/a2"; echo skip >"$W/flags/src/tmp"
 printf '\357\273\277src/[a-z][2-9]\n' >"$W/flags/.dockerignore"
@@ -341,13 +347,14 @@ printf 'FROM alpine:3.20\nCOPY src/a2 /a2\n' >"$W/flags/Dockerfile"
 mkdir "$W/stages"
 cat >"$W/stages/Dockerfile" <<'D'
 FROM alpine:3.20 AS Compile
-RUN --network=none mkdir -p /a/dir && echo file >/a/dir/file && ln -s dir /a/link && ! wget -T 1 http://10.0.2.2:1
+RUN --network=none mkdir -p /a/dir && echo file >/a/dir/file && ln /a/dir/file /a/hard && ln -s dir /a/link && ! wget -T 1 http://10.0.2.2:1
 FROM alpine:3.20
 ARG STAGE=compile
 WORKDIR /app
 COPY --from=${STAGE} /a/*/file /out/
 COPY --from=COMPILE /a/link relative.
-RUN test -f relative./file
+COPY --from=compile /a /linked
+RUN test -f relative./file && test /linked/dir/file -ef /linked/hard
 D
 "$L" build --progress plain --iidfile "$W/iid" -q -t stage1 -t stage2 "$W/stages" >"$W/id"; is 'stage glob, symlink, ARG, trailing dot' $? 0
 is 'image id file' "$(cat "$W/iid")" "$(cat "$W/id")"

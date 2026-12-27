@@ -1876,6 +1876,9 @@ fn command(name: &str, rest: &[String]) -> Result<i32, String> {
                 older_than: older_than,
                 max_size: max_size,
             })?;
+            for p in vm::profiles() {
+                if vm::running(p.as_str()).is_some() {simple(&Session{profile:p},&Request::new("trim"),true)?;}
+            }
             println!("freed {}", util::human(freed));
             Ok(0)
         }
