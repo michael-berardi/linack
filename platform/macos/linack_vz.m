@@ -13,11 +13,15 @@
 @end
 static NSMutableArray<NSNumber *> *waiting;
 static dispatch_semaphore_t arrived;
+static volatile int vm_stopped;
 @implementation LinackDoor
 - (BOOL)listener:(VZVirtioSocketListener *)l shouldAcceptNewConnection:(VZVirtioSocketConnection *)x fromSocketDevice:(VZVirtioSocketDevice *)d {
     (void)l; (void)d;
     int fd = fcntl(x.fileDescriptor, F_DUPFD_CLOEXEC, 3); if (fd < 0) return NO;
-    @synchronized(waiting) { [waiting addObject:@(fd)]; }
+    @synchronized(waiting) {
+        if (vm_stopped) { close(fd); return NO; }
+        [waiting addObject:@(fd)];
+    }
     dispatch_semaphore_signal(arrived);
     return YES;
 }
@@ -27,6 +31,7 @@ static VZVirtioSocketListener *listener;
 
 static VZVirtualMachine *vm;
 static dispatch_queue_t queue;
+static NSMutableDictionary<NSString *, VZSharedDirectory *> *vol_dirs;
 
 static ClackString text(NSString *s) { return clack_str_from_cstr(s.UTF8String ?: ""); }
 static ClackString problem(NSString *what, NSError *e) {
@@ -101,11 +106,17 @@ ClackString lk_vm_start(ClackString config) {
             [dirs addObject:fs(@"rosetta", r)];
         }
 #endif
-        for (NSDictionary *v in o[@"volumes"]) [dirs addObject:fs(v[@"tag"], share_of(v[@"path"], [v[@"ro"] boolValue]))];
-        for (int i = 0; i < [o[@"slots"] intValue]; i++) [dirs addObject:fs([NSString stringWithFormat:@"slot%d", i], nil)];
+        vol_dirs = [NSMutableDictionary new];
+        for (NSDictionary *v in o[@"volumes"]) {
+            vol_dirs[v[@"tag"]] = [[VZSharedDirectory alloc] initWithURL:file(v[@"path"]) readOnly:[v[@"ro"] boolValue]];
+        }
+        if ([o[@"vols"] boolValue] || vol_dirs.count > 0) {
+            [dirs addObject:fs(@"vols", [[VZMultipleDirectoryShare alloc] initWithDirectories:vol_dirs])];
+        }
         c.directorySharingDevices = dirs;
         if (![c validateWithError:&e]) return problem(@"the microVM settings were refused", e);
 
+        vm_stopped = 0;
         queue = dispatch_queue_create("linack.vm", DISPATCH_QUEUE_SERIAL);
         dispatch_semaphore_t done = dispatch_semaphore_create(0);
         __block NSError *failed = nil;
@@ -125,6 +136,7 @@ ClackString lk_vm_start(ClackString config) {
 
 int64_t lk_vm_connect(int64_t to) {
     @autoreleasepool {
+        if (!queue) return -1;
         dispatch_semaphore_t done = dispatch_semaphore_create(0);
         __block int fd = -1;
         dispatch_async(queue, ^{
@@ -141,22 +153,43 @@ int64_t lk_vm_connect(int64_t to) {
 }
 
 int64_t lk_vm_accept(void) {
-    dispatch_semaphore_wait(arrived, DISPATCH_TIME_FOREVER);
-    @autoreleasepool { @synchronized(waiting) { int fd = waiting.firstObject.intValue; [waiting removeObjectAtIndex:0]; return fd; } }
+    for (;;) {
+        dispatch_semaphore_wait(arrived, DISPATCH_TIME_FOREVER);
+        @autoreleasepool {
+            @synchronized(waiting) {
+                if (waiting.count > 0) {
+                    int fd = waiting.firstObject.intValue;
+                    [waiting removeObjectAtIndex:0];
+                    return fd;
+                }
+                if (vm_stopped) return -1;
+            }
+        }
+    }
 }
 
 ClackString lk_vm_share(ClackString tag, ClackString path, int64_t ro) {
     @autoreleasepool {
+        if (!queue) return clack_str_from_cstr("the microVM is not running");
         NSString *t = [[NSString alloc] initWithBytes:tag.data length:tag.len encoding:NSUTF8StringEncoding];
         NSString *p = [[NSString alloc] initWithBytes:path.data length:path.len encoding:NSUTF8StringEncoding];
         __block BOOL found = NO;
         dispatch_sync(queue, ^{
             for (VZDirectorySharingDevice *d in vm.directorySharingDevices) {
                 VZVirtioFileSystemDevice *f = (VZVirtioFileSystemDevice *)d;
-                if ([f.tag isEqualToString:t]) { f.share = p.length ? share_of(p, ro != 0) : nil; found = YES; }
+                if ([f.tag isEqualToString:@"vols"]) {
+                    if (p.length) {
+                        vol_dirs[t] = [[VZSharedDirectory alloc] initWithURL:file(p) readOnly:ro != 0];
+                    } else {
+                        [vol_dirs removeObjectForKey:t];
+                    }
+                    f.share = [[VZMultipleDirectoryShare alloc] initWithDirectories:vol_dirs];
+                    found = YES;
+                    break;
+                }
             }
         });
-        return clack_str_from_cstr(found ? "" : "the microVM has no such slot for a folder");
+        return clack_str_from_cstr(found ? "" : "the microVM has no shared folder device");
     }
 }
 
@@ -169,6 +202,12 @@ int64_t lk_vm_running(void) {
 
 void lk_vm_stop(void) {
     if (!queue) return;
+    @synchronized(waiting) {
+        vm_stopped = 1;
+        for (NSNumber *n in waiting) close(n.intValue);
+        [waiting removeAllObjects];
+    }
+    if (arrived) dispatch_semaphore_signal(arrived);
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
     dispatch_async(queue, ^{
         if (!vm.canStop) { dispatch_semaphore_signal(done); return; }

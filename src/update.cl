@@ -248,14 +248,29 @@ pub fn verify_download(downloaded: &str, sums: &str, name: &str) -> Result<(), S
 
 /// Swaps `fresh` over `target`, keeping the old file as `<target>.previous`.
 pub fn swap_in(fresh: &str, target: &str) -> Result<(), String> {
-    // Staged next to the target so the final rename is atomic.
-    let staged = format!("{}.new", target);
+    // Staged next to the target with unique names so concurrent runs never collide and final renames are atomic.
+    // Reading and rewriting the old binary also sets a fresh mtime on `.previous` so drop_old_rollback measures time since upgrade.
+    let staged = crate::util::partial(target);
     let previous = format!("{}.previous", target);
-    let swapped = std::fs::copy(fresh, staged.as_str()).is_ok()
-    && std::fs::set_permissions(staged.as_str(), std::fs::Permissions::from_mode(0o755)).is_ok()
-    && std::fs::copy(target, previous.as_str()).is_ok()
-    && std::fs::rename(staged.as_str(), target).is_ok();
-    if swapped {
+    let prev_tmp = crate::util::partial(previous.as_str());
+    let staged_ok = std::fs::copy(fresh, staged.as_str()).is_ok()
+        && std::fs::set_permissions(staged.as_str(), std::fs::Permissions::from_mode(0o755)).is_ok();
+    if !staged_ok {
+        let _ = std::fs::remove_file(staged.as_str());
+        return Err(format!("cannot replace {}", target));
+    }
+    let prev_ok = match std::fs::read(target) {
+        Ok(old) => std::fs::write(prev_tmp.as_str(), &old).is_ok()
+            && std::fs::set_permissions(prev_tmp.as_str(), std::fs::Permissions::from_mode(0o755)).is_ok()
+            && std::fs::rename(prev_tmp.as_str(), previous.as_str()).is_ok(),
+        Err(_) => false,
+    };
+    if !prev_ok {
+        let _ = std::fs::remove_file(prev_tmp.as_str());
+        let _ = std::fs::remove_file(staged.as_str());
+        return Err(format!("cannot replace {}", target));
+    }
+    if std::fs::rename(staged.as_str(), target).is_ok() {
         Ok(())
     } else {
         let _ = std::fs::remove_file(staged.as_str());
@@ -398,6 +413,14 @@ pub fn run_update_cli(args: &[String]) -> i32 {
     if !first.is_empty() && first != "--check" && first != "--skip" && first != "--cached" {
         eprintln!("usage: linack update [--check | --skip | --auto on|off|status | --rollback]");
         return 2;
+    }
+    if first == "--check-bg" {
+        let config = load_config(config_path().as_str());
+        let state = check_now(3);
+        if config.auto && is_newer(state.latest.as_str(), VERSION) && state.skipped != state.latest {
+            start_auto_update();
+        }
+        return 0;
     }
     let cached = load_state(state_path().as_str());
     let mut state = if first == "--cached" && fresh_check(&cached, now()) {
@@ -551,10 +574,12 @@ pub fn maybe_print_notice() {
     }
     let mut state = load_state(state_path().as_str());
     if now() >= state.checked_at + DAY {
-        state = check_now(3);
-        if config.auto && is_newer(state.latest.as_str(), VERSION) && state.skipped != state.latest {
-            start_auto_update();
-            return;
+        state.checked_at = now();
+        save_state(state_path().as_str(), &state);
+        if let Ok(exe) = current_exe() {
+            let mut cmd = Command::new(exe.as_str());
+            cmd.arg("update").arg("--check-bg").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).process_group(0);
+            let _ = cmd.spawn();
         }
     }
     if let Some(text) = notice_for(&state, VERSION, now()) {

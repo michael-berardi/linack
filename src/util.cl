@@ -12,6 +12,8 @@ extern "C" {
     #[axiom]
     fn lk_write(fd: i64, data: &Vec<u8>) -> i64;
     #[axiom]
+    fn lk_send_dgram(fd: i64, data: &Vec<u8>) -> i64;
+    #[axiom]
     fn lk_frame(fd: i64, kind: i64, data: &Vec<u8>) -> i64;
     #[axiom]
     fn lk_append(to: &mut Vec<u8>, from: &Vec<u8>);
@@ -22,9 +24,15 @@ extern "C" {
     #[axiom]
     fn lk_no_more(fd: i64);
     #[axiom]
+    fn lk_pipe_open() -> i64;
+    #[axiom]
+    fn lk_poll_read(fd: i64, stop_fd: i64, out: &mut Vec<u8>, max: i64) -> i64;
+    #[axiom]
     fn lk_keep(fd: i64) -> i64;
     #[axiom]
     fn lk_udp(host: String, port: String) -> i64;
+    #[axiom]
+    fn lk_udp_timeout(host: String, port: String, timeout_ms: i64) -> i64;
     #[axiom]
     fn lk_quiet_pipes();
     #[axiom]
@@ -32,11 +40,21 @@ extern "C" {
     #[axiom]
     fn lk_kill(pid: i64, sig: i64) -> i64;
     #[axiom]
+    fn lk_redirect_stderr(path: String) -> i64;
+    #[axiom]
     fn lk_tty_raw(on: i64) -> i64;
     #[axiom]
     fn lk_tty_size() -> i64;
     #[axiom]
+    fn lk_sig_watch(tty: i64) -> i64;
+    #[axiom]
+    fn lk_sig_unwatch();
+    #[axiom]
+    fn lk_poll_event(sig_fd: i64, stop_fd: i64, ms: i64) -> i64;
+    #[axiom]
     fn lk_agent_bytes(out: &mut Vec<u8>);
+    #[axiom]
+    fn lk_agent_sha() -> String;
 }
 
 pub fn read_some(fd: i64, out: &mut Vec<u8>, max: i64) -> i64 {
@@ -134,11 +152,63 @@ pub fn tty_size() -> (i64, i64) {
     (s >> 16, s & 65535)
 }
 
+pub fn send_dgram(fd: i64, data: &Vec<u8>) -> bool {
+    unsafe { lk_send_dgram(fd, data) == 0 }
+}
+
+pub fn pipe_open() -> Option<(i64, i64)> {
+    let v = unsafe { lk_pipe_open() };
+    if v < 0 { None } else { Some(((v >> 32) & 4294967295, v & 4294967295)) }
+}
+
+pub fn poll_read(fd: i64, stop_fd: i64, out: &mut Vec<u8>, max: i64) -> i64 {
+    unsafe { lk_poll_read(fd, stop_fd, out, max) }
+}
+
+pub fn udp_timeout(host: &str, port: &str, timeout_ms: i64) -> i64 {
+    unsafe { lk_udp_timeout(host.to_string(), port.to_string(), timeout_ms) }
+}
+
+pub fn redirect_stderr(path: &str) -> bool {
+    unsafe { lk_redirect_stderr(path.to_string()) == 0 }
+}
+
+pub fn sig_watch(tty: bool) -> i64 {
+    unsafe { lk_sig_watch(if tty { 1 } else { 0 }) }
+}
+
+pub fn sig_unwatch() {
+    unsafe { lk_sig_unwatch(); }
+}
+
+pub fn poll_event(sig_fd: i64, stop_fd: i64, ms: i64) -> i64 {
+    unsafe { lk_poll_event(sig_fd, stop_fd, ms) }
+}
+
 pub fn agent() -> Vec<u8> {
     let mut v: Vec<u8> = Vec::new();
     unsafe {
         lk_agent_bytes(&mut v);
     } v
+}
+
+pub fn agent_sha256() -> String {
+    unsafe { lk_agent_sha() }
+}
+
+/// Formats HTTP headers as a curl `-K -` stdin config so tokens never appear in process arguments.
+pub fn curl_headers_config(headers: &Vec<String>) -> Vec<u8> {
+    let mut cfg = String::new();
+    for h in headers {
+        let mut clean = String::new();
+        for ch in h.chars() {
+            if ch == '\r' || ch == '\n' { continue; }
+            if ch == '\\' || ch == '"' { clean.push('\\'); }
+            clean.push(ch);
+        }
+        cfg.push_str(format!("header = \"{}\"\n", clean).as_str());
+    }
+    cfg.into_bytes()
 }
 
 pub fn home() -> String {

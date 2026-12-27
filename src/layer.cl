@@ -59,6 +59,7 @@ pub struct Layer {
     nodes: Vec<Node>,
     names: HashMap<String, usize>,
     pub entries: i64,
+    pub tar_bytes: u64,
 }
 
 fn p16(b: &mut Vec<u8>, v: i64) {
@@ -141,7 +142,7 @@ impl Layer {
         let mut names: HashMap<String, usize> = HashMap::new();
         names.insert(String::new(), 0);
         Ok(Layer {
-            out: out, tmp: tmp, path: path.to_string(), at: 96, nodes: vec![blank("", DIR, 0o755)], names: names, entries: 0
+            out: out, tmp: tmp, path: path.to_string(), at: 96, nodes: vec![blank("", DIR, 0o755)], names: names, entries: 0, tar_bytes: 0
         })
     }
 
@@ -157,9 +158,17 @@ impl Layer {
         let below = format!("{}/", path);
         let gone: Vec<String> = self.names.keys().filter(|k| k.starts_with(below.as_str())).map(|k| k.clone()).collect::<Vec<String>>();
         for k in &gone {
-            self.names.remove(k);
+            if let Some(i) = self.names.remove(k) {
+                if self.nodes[i].links > 0 {
+                    self.nodes[i].links -= 1;
+                }
+            }
         }
-        self.names.remove(path);
+        if let Some(i) = self.names.remove(path) {
+            if self.nodes[i].links > 0 {
+                self.nodes[i].links -= 1;
+            }
+        }
     }
 
     fn parents(&mut self, path: &str) -> Result<(), String> {
@@ -205,14 +214,13 @@ impl Layer {
                 }
                 return Ok(());
             }
-            if node.kind == DIR && hides {
+            if node.kind == DIR && hides && !node.attributes.iter().any(|a| a.0 == "trusted.overlay.opaque") {
                 node.attributes.push(("trusted.overlay.opaque".to_string(), vec![121u8]));
             }
             if node.kind == DIR && self.nodes[i].kind == DIR {
                 self.nodes[i] = node;
                 return Ok(());
             }
-            self.nodes[i].links -= 1;
             self.drop_tree(path.as_str());
         }
         self.names.insert(path, self.nodes.len());
@@ -267,6 +275,7 @@ impl Layer {
         let mut waste: Vec<u8> = Vec::new();
         let mut long_name = String::new();
         let mut long_link = String::new();
+        let mut global_pax: Vec<(String, Vec<u8>)> = Vec::new();
         let mut pax: Vec<(String, Vec<u8>)> = Vec::new();
         loop {
             let got = read_full(fd, &mut h, 512);
@@ -276,7 +285,8 @@ impl Layer {
             if got != 512 {
                 return Err("the archive ended early".to_string());
             }
-            if h[0] == 0 && h[156] == 0 {
+            self.tar_bytes += 512;
+            if h.iter().all(|b| *b == 0) {
                 continue;
             }
             check_sum(&h)?;
@@ -287,11 +297,21 @@ impl Layer {
                     return Err("a header of the archive is too large".to_string());
                 }
                 let mut b: Vec<u8> = Vec::new();
-                if read_full(fd, &mut b, ((size + 511) / 512 * 512) as i64) as u64 != (size + 511) / 512 * 512 {
+                let padded = (size + 511) / 512 * 512;
+                if read_full(fd, &mut b, padded as i64) as u64 != padded {
                     return Err("the archive ended early".to_string());
                 }
+                self.tar_bytes += padded;
                 if kind == b'x' {
                     pax = pax_records(&b, size as usize)?;
+                }
+                if kind == b'g' {
+                    for (gk, gv) in pax_records(&b, size as usize)? {
+                        global_pax.retain(|x| x.0 != gk);
+                        if !gv.is_empty() {
+                            global_pax.push((gk, gv));
+                        }
+                    }
                 }
                 if kind == b'L' {
                     long_name = text(&b, 0, size as usize);
@@ -323,7 +343,11 @@ impl Layer {
             n.uid = number(&h, 108, 8);
             n.gid = number(&h, 116, 8);
             n.mtime = number(&h, 136, 12);
-            for (k, v) in &pax {
+            let mut combined: Vec<(String, Vec<u8>)> = global_pax.clone();
+            for kv in &pax {
+                combined.push(kv.clone());
+            }
+            for (k, v) in &combined {
                 if k == "path" {
                     name = String::from_utf8_lossy(v).to_string();
                 }
@@ -345,6 +369,7 @@ impl Layer {
                 else if k.starts_with("SCHILY.xattr.") {
                     let key = k["SCHILY.xattr.".len()..].to_string();
                     if key.starts_with("user.") || key.starts_with("security.") || (key.starts_with("trusted.") && !key.starts_with("trusted.overlay.")) {
+                        n.attributes.retain(|a| a.0 != key);
                         n.attributes.push((key, v.clone()));
                     }
                 }
@@ -359,21 +384,28 @@ impl Layer {
             let base = name_of(n.path.as_str());
             if base.starts_with(".wh.") && data {
                 skip(fd, size, &mut waste)?;
+                self.tar_bytes += (size + 511) / 512 * 512;
                 self.white_out(n.path.as_str(), base.as_str(), n.mtime)?;
                 continue;
             }
             if is_dir {
                 n.kind = DIR;
                 skip(fd, size, &mut waste)?;
+                self.tar_bytes += (size + 511) / 512 * 512;
             }
             else if data {
                 self.take_data(&mut n, fd, size)?;
-                if size % 512 != 0 && read_full(fd, &mut waste, (512 - size % 512) as i64) <= 0 {
-                    return Err("the archive ended early".to_string());
+                self.tar_bytes += (size + 511) / 512 * 512;
+                if size % 512 != 0 {
+                    let pad = (512 - size % 512) as i64;
+                    if read_full(fd, &mut waste, pad) != pad {
+                        return Err("the archive ended early".to_string());
+                    }
                 }
             }
             else if kind == b'1' {
                 skip(fd, size, &mut waste)?;
+                self.tar_bytes += (size + 511) / 512 * 512;
                 let to = clean_path(target.as_str())?;
                 let Some(found) = self.names.get(&to) else {
                     return Err(format!("{} is a hard link to {}, which is not in the layer", n.path, to));
@@ -918,4 +950,30 @@ fn tar_numbers_and_records() {
     assert_eq!(v.len(), 2);
     assert_eq!(v[1].0, "uid".to_string());
     assert!(pax_records(&"99 path=a\n".to_string().into_bytes(), 10).is_err());
+}
+
+#[test]
+fn hardlink_nlink_and_opaque_dedup() {
+    let dir = format!("{}/linack-layer-test-{}", std::env::temp_dir().display(), crate::util::random_id());
+    std::fs::create_dir_all(dir.as_str()).unwrap();
+    let out = format!("{}/out.sqfs", dir);
+    let mut l = Layer::create(out.as_str()).unwrap();
+    l.add_dir("d", 0o755, 0).unwrap();
+    l.white_out("d/.wh..wh..opq", ".wh..wh..opq", 0).unwrap();
+    let mut d2 = blank("d", DIR, 0o755);
+    d2.attributes.push(("trusted.overlay.opaque".to_string(), vec![121u8]));
+    l.add(d2).unwrap();
+    let di = *l.names.get("d").unwrap();
+    let opq_count = l.nodes[di].attributes.iter().filter(|a| a.0 == "trusted.overlay.opaque").count();
+    assert_eq!(opq_count, 1);
+    let mut f = blank("d/a", FILE, 0o644);
+    l.add(f).unwrap();
+    let fi = *l.names.get("d/a").unwrap();
+    l.nodes[fi].links += 1;
+    l.names.insert("d/b".to_string(), fi);
+    assert_eq!(l.nodes[fi].links, 2);
+    l.drop_tree("d/b");
+    assert_eq!(l.nodes[fi].links, 1);
+    l.abandon();
+    let _ = std::fs::remove_dir_all(std::path::Path::new(dir.as_str()));
 }

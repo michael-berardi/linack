@@ -4,6 +4,9 @@
 set -uo pipefail
 cd "$(dirname "$0")/.."
 L="${1:-$PWD/.clack-out/linack}"
+if [ "$(uname -s)" = Darwin ]; then
+  codesign --display --entitlements - "$L" 2>/dev/null | grep -q com.apple.security.virtualization || sh scripts/sign_local.sh "$L"
+fi
 DIR="${LINACK_E2E_DIR:-$(mktemp -d)}"
 export LINACK_CACHE_DIR="$DIR/cache" LINACK_DATA_DIR="$DIR/data" LINACK_CONFIG_DIR="$DIR/config" LINACK_NO_UPDATE_CHECK=1
 W="$(mktemp -d)"
@@ -66,18 +69,26 @@ is "large layer count and cross-folder hard link" "$("$L" run --rm many sh -c 't
 cd - >/dev/null
 
 "$L" start >/dev/null; is "warm start" $? 0
-is "exec in the microVM" "$("$L" exec uname -m)" aarch64
+is "exec in the microVM" "$("$L" exec --vm uname -m)" aarch64
+"$L" exec nonexistent ls 2>/dev/null; is "exec on missing container errors" $? 125
 is "warm container" "$("$L" run --rm $I echo warm)" warm
 is "40 at once" "$(for i in $(seq 40); do "$L" run --rm $I echo "$i" & done | sort -u | wc -l | tr -d ' ')" 40
 "$L" run -d --name box -p 127.0.0.1:18473:80 $I sh -c 'while :; do printf "HTTP/1.0 200 OK\r\n\r\nserved\n" | nc -l -p 80 >/dev/null; done' >/dev/null
 sleep 0.3
 is "published port" "$(curl -s -m 5 --http1.0 http://127.0.0.1:18473/)" served
 is "exec in a container" "$("$L" exec box sh -c 'echo x >/made; cat /made')" x
+is "exec sets HOSTNAME" "$("$L" exec box sh -c 'echo $HOSTNAME')" box
 "$L" cp box:/made "$W/made"; is "copy out" "$(cat "$W/made")" x
 "$L" cp "$W/v/f" box:/in; is "copy in" "$("$L" exec box cat /in)" host
 has "list" "$("$L" ps)" box
 "$L" rm -f box >/dev/null; is "remove" "$("$L" ps -q)" ""
 curl -s -m 2 http://127.0.0.1:18473/ >/dev/null; is "the port is closed" $? 7
+for i in $(seq 1 10); do mkdir -p "$W/mv$i"; echo "v$i" >"$W/mv$i/f"; "$L" run -d --rm --name "mv$i" -v "$W/mv$i:/m" $I sh -c "cat /m/f >/m/o" >/dev/null; done
+sleep 1; mvok=0; for i in $(seq 1 10); do [ "$(cat "$W/mv$i/o" 2>/dev/null)" = "v$i" ] && mvok=$((mvok + 1)); done
+is "more than 8 detached volume mounts" "$mvok" 10
+"$L" run --rm $I sh -c 'trap "echo got_term; exit 42" TERM; echo ready; sleep 10 & wait $!' >"$W/sig" &
+spid=$!; for _ in $(seq 40); do grep -q ready "$W/sig" 2>/dev/null && break; sleep 0.05; done
+kill -TERM "$spid" 2>/dev/null; wait "$spid"; is "SIGTERM forwarded via K frame" $? 42
 "$L" stop >/dev/null; is "stop" "$("$L" status)" "default is stopped"
 "$L" run -d --name auto $I sleep 100 >/dev/null; "$L" rm -f auto >/dev/null; is "a microVM for one container ends with it" "$("$L" status)" "default is stopped"
 stopped() { for _ in $(seq 60); do [ "$("$L" status)" = "default is stopped" ] && break; sleep 0.1; done; "$L" status; }

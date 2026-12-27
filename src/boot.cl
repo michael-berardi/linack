@@ -2,11 +2,12 @@
 // What the microVM starts from: Alpine's kernel, its module disk and a small first file system with the guest agent.
 // The files belong to one fixed Alpine release, are fetched once over HTTPS and must have the SHA-256 written here.
 
+use std::os::fd::AsRawFd;
 use std::process:: {
     Command, Stdio
 };
 use crate::util:: {
-    agent, append, boot_dir, exists, make_dir, partial, size_of, write_file
+    agent, agent_sha256, append, boot_dir, curl_headers_config, exists, make_dir, partial, size_of, write_fd, write_file
 };
 
 const BASE: &str = "https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/aarch64";
@@ -55,7 +56,7 @@ pub fn modules() -> String {
 }
 
 fn stamp() -> String {
-    let mut all = std::crypto::sha256::str(format!("{:?}", agent()).as_str());
+    let mut all = agent_sha256();
     for a in assets() {
         all.push_str(a.sum);
     }
@@ -71,11 +72,27 @@ pub fn fetch(url: &str, headers: &Vec<String>, sum: &str, to: &str) -> Result<()
     let tmp = partial(to);
     let mut c = Command::new("curl");
     c.args(["--fail", "--silent", "--show-error", "--location", "--proto", "=https", "--proto-redir", "=https", "--tlsv1.2", "--retry", "3", "--connect-timeout", "20", "--speed-limit", "1000", "--speed-time", "60"]);
-    for h in headers {
-        c.arg("--header").arg(h.as_str());
+    if !headers.is_empty() {
+        c.args(["-K", "-"]);
     }
     c.arg("--output").arg(tmp.as_str()).arg(url);
-    let result = match c.output() {
+    let out = if headers.is_empty() {
+        c.output()
+    } else {
+        c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        match c.spawn() {
+            Ok(mut child) => {
+                if let Some(sin) = child.stdin.take() {
+                    let cfg = curl_headers_config(headers);
+                    let _ = write_fd(sin.as_raw_fd() as i64, &cfg);
+                    drop(sin);
+                }
+                child.wait_with_output()
+            }
+            Err(e) => Err(e),
+        }
+    };
+    let result = match out {
         Ok(o) => if o.status.success() {
             Ok(())
         } else {
@@ -93,7 +110,10 @@ pub fn fetch(url: &str, headers: &Vec<String>, sum: &str, to: &str) -> Result<()
         return Err(e);
     }
     match std::fs::rename(tmp.as_str(), to) {
-        Ok(_) => Ok(()), Err(e) => Err(format!("cannot write {}: {}", to, e))
+        Ok(_) => Ok(()), Err(e) => {
+            let _ = std::fs::remove_file(tmp.as_str());
+            Err(format!("cannot write {}: {}", to, e))
+        }
     }
 }
 
@@ -128,9 +148,15 @@ fn unpack_kernel(from: &str, to: &str) -> Result<(), String> {
     }
     let result = run_to(Command::new("gzip").arg("-dc").arg(packed.as_str()), tmp.as_str());
     let _ = std::fs::remove_file(packed.as_str());
-    result?;
+    if let Err(e) = result {
+        let _ = std::fs::remove_file(tmp.as_str());
+        return Err(e);
+    }
     match std::fs::rename(tmp.as_str(), to) {
-        Ok(_) => Ok(()), Err(e) => Err(format!("cannot write {}: {}", to, e))
+        Ok(_) => Ok(()), Err(e) => {
+            let _ = std::fs::remove_file(tmp.as_str());
+            Err(format!("cannot write {}: {}", to, e))
+        }
     }
 }
 
@@ -210,7 +236,10 @@ fn build_initrd(dir: &str, to: &str) -> Result<(), String> {
         return Err(format!("cannot write {}: {}", to, e));
     }
     match std::fs::rename(tmp.as_str(), to) {
-        Ok(_) => Ok(()), Err(e) => Err(format!("cannot write {}: {}", to, e))
+        Ok(_) => Ok(()), Err(e) => {
+            let _ = std::fs::remove_file(tmp.as_str());
+            Err(format!("cannot write {}: {}", to, e))
+        }
     }
 }
 
@@ -221,6 +250,15 @@ pub fn prepare(force: bool) -> Result<(), String> {
     }
     let dir = boot_dir();
     make_dir(dir.as_str())?;
+    let lock = match std::fs::File::create(format!("{}/prepare.lock", dir)) {
+        Ok(f) => f, Err(e) => return Err(format!("cannot lock boot directory: {}", e))
+    };
+    if let Err(e) = lock.lock() {
+        return Err(format!("cannot lock boot directory: {}", e));
+    }
+    if !force && ready() {
+        return Ok(());
+    }
     let have_kernel = exists(kernel().as_str()) && !force;
     for a in assets() {
         let to = format!("{}/{}", dir, a.name);

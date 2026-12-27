@@ -33,7 +33,7 @@ usage: linack COMMAND [OPTIONS]
 
 Containers
   run [OPTIONS] IMAGE [COMMAND...]     run a command in a new container
-  exec [OPTIONS] NAME COMMAND...       run a command in a running container, or in the warm microVM
+  exec [OPTIONS] NAME COMMAND...       run a command in a running container (--vm: in the warm microVM)
   shell [IMAGE]                        open a shell
   ps [-a]                              list containers
   logs NAME                            show the output of a detached container
@@ -288,7 +288,7 @@ fn terminal(r: &mut Request, a: &Args) -> Result<Streams, String> {
         r.add("env", format!("TERM={}", std::env::var("TERM").unwrap_or("xterm".to_string())).as_str());
     }
     Ok(Streams {
-        input: tty || a.has("--interactive", "-i"), tty: tty, tar: -1, keep: false
+        input: tty || a.has("--interactive", "-i"), tty: tty, tar: -1, keep: false, signals: true
     })
 }
 
@@ -315,7 +315,7 @@ fn simple(s: &Session, r: &Request, keep: bool) -> Result<Ended, String> {
     let fd = s.open()?;
     r.send(fd);
     let e = attend(fd, &Streams {
-        input: false, tty: false, tar: -1, keep: keep
+        input: false, tty: false, tar: -1, keep: keep, signals: false
     });
     util::close_fd(fd);
     e
@@ -437,27 +437,57 @@ fn run(args: &[String]) -> Result<i32, String> {
     let fd = if held >= 0 {
         held
     } else {
-        session.open()?
+        match session.open() {
+            Ok(f) => f,
+            Err(e) => {
+                session.end();
+                return Err(e);
+            }
+        }
     };
+    let mut setup_err = String::new();
     for (i, v) in volumes.iter().enumerate() {
-        let tag = session.attach(fd, i, v)?;
-        r.add("vol", format!("{}|{}|{}|{}", tag, v.name, v.guest, if v.ro {
-            "ro"
-        } else {
-            "rw"
-        }).as_str());
+        match session.attach(fd, i, v) {
+            Ok(tag) => {
+                let sub = if v.name.is_empty() {
+                    tag
+                } else {
+                    format!("{}/{}", tag, v.name)
+                };
+                r.add("vol", format!("vols|{}|{}|{}", sub, v.guest, if v.ro {
+                    "ro"
+                } else {
+                    "rw"
+                }).as_str());
+            }
+            Err(e) => {
+                setup_err = e;
+                break;
+            }
+        }
     }
-    for p in &ports {
-        session.publish(fd, name.as_str(), p)?;
+    if setup_err.is_empty() {
+        for p in &ports {
+            if let Err(e) = session.publish(fd, name.as_str(), p) {
+                setup_err = e;
+                break;
+            }
+        }
+    }
+    if !setup_err.is_empty() {
+        util::close_fd(fd);
+        session.end();
+        return Err(setup_err);
     }
     r.send(fd);
     let ended = attend(fd, &if detach {
         Streams {
-            input: false, tty: false, tar: -1, keep: true
+            input: false, tty: false, tar: -1, keep: true, signals: false
         }
     } else {
         streams
     });
+    util::close_fd(fd);
     session.end();
     let code = ended?.code;
     if detach && code == 0 {
@@ -467,17 +497,27 @@ fn run(args: &[String]) -> Result<i32, String> {
 }
 
 fn exec(args: &[String]) -> Result<i32, String> {
-    let a = Args::parse(args, &["-i", "--interactive", "-t", "--tty"], &["-e", "--env", "--env-file", "-w", "--workdir", "-u", "--user", "--profile"], false)?;
-    if a.rest.is_empty() {
-        return Err("exec needs a container and a command, or only a command for the warm microVM".to_string());
+    let a = Args::parse(args, &["-i", "--interactive", "-t", "--tty", "--vm"], &["-e", "--env", "--env-file", "-w", "--workdir", "-u", "--user", "--profile"], false)?;
+    let in_vm = a.has("--vm", "--vm");
+    if in_vm {
+        if a.rest.is_empty() {
+            return Err("exec --vm needs a command to run in the warm microVM".to_string());
+        }
+    } else if a.rest.len() < 2 {
+        return Err("exec needs a container and a command (or --vm COMMAND for the warm microVM)".to_string());
     }
     let s = session_of(profile_of(&a).as_str())?;
-    let mut r = Request::new("exec");
+    let mut r = Request::new(if in_vm { "run" } else { "exec" });
     let streams = terminal(&mut r, &a)?;
-    r.add("name", a.rest[0].as_str());
-    r.add("loose", "1");
-    for x in &a.rest[1..] {
-        r.add("arg", x.as_str());
+    if in_vm {
+        for x in &a.rest {
+            r.add("arg", x.as_str());
+        }
+    } else {
+        r.add("name", a.rest[0].as_str());
+        for x in &a.rest[1..] {
+            r.add("arg", x.as_str());
+        }
     }
     for e in environment(&a)? {
         r.add("env", e.as_str());
@@ -490,7 +530,9 @@ fn exec(args: &[String]) -> Result<i32, String> {
     }
     let fd = s.open()?;
     r.send(fd);
-    Ok(attend(fd, &streams)?.code)
+    let e = attend(fd, &streams);
+    util::close_fd(fd);
+    Ok(e?.code)
 }
 
 fn shell(args: &[String]) -> Result<i32, String> {
@@ -509,6 +551,7 @@ fn shell(args: &[String]) -> Result<i32, String> {
         return run(&list);
     }
     if vm::running(profile_of(&a).as_str()).is_some() {
+        list.push("--vm".to_string());
         list.push("/bin/sh".to_string());
         return exec(&list);
     }
@@ -517,9 +560,13 @@ fn shell(args: &[String]) -> Result<i32, String> {
     let t = Args::parse(&["-it".to_string()], &["-i", "-t"], &[], false)?;
     let streams = terminal(&mut r, &t)?;
     r.add("arg", "/bin/sh");
-    let fd = s.open()?;
+    let fd = match s.open() {
+        Ok(f) => f,
+        Err(e) => { s.end(); return Err(e); }
+    };
     r.send(fd);
     let e = attend(fd, &streams);
+    util::close_fd(fd);
     s.end();
     Ok(e?.code)
 }
@@ -790,7 +837,7 @@ fn copy_in(s: &Session, r: &Request, from: &str, name: &str, work: &str) -> Resu
     if !name.is_empty() && name != base {
         top = format!("{}/x", work);
         item = name.to_string();
-        sys("cp", &["-cRPp", full.as_str(), format!("{}/{}", top, item).as_str()])?;
+        sys("cp", &["-RPp", full.as_str(), format!("{}/{}", top, item).as_str()])?;
     }
     if top.is_empty() {
         top = "/".to_string();
@@ -814,8 +861,10 @@ fn copy_in(s: &Session, r: &Request, from: &str, name: &str, work: &str) -> Resu
         Ok(x) => x.success(), Err(_) => false
     };
     let e = attend(fd, &Streams {
-        input: false, tty: false, tar: -1, keep: false
-    })?;
+        input: false, tty: false, tar: -1, keep: false, signals: false
+    });
+    util::close_fd(fd);
+    let e = e?;
     if e.code != 0 || !packed {
         return Err(format!("cannot copy {}", from));
     }
@@ -841,10 +890,13 @@ fn build(args: &[String]) -> Result<i32, String> {
     if platform == "linux/amd64" && !vm::has_rosetta() {
         return Err("linux/amd64 needs Rosetta; install it with: softwareupdate --install-rosetta --agree-to-license".to_string());
     }
+    let quiet = a.has("--quiet", "-q");
     let image = builder::build(&builder::Options {
-        context: context, file: file, tag: a.get("--tag", "-t").unwrap_or(String::new()), platform: platform, target: a.get("--target", "--target").unwrap_or(String::new()), args: a.all("--build-arg", "--build-arg"), no_cache: a.has("--no-cache", "--no-cache"), shape: shape
+        context: context, file: file, tags: a.all("--tag", "-t"), platform: platform, target: a.get("--target", "--target").unwrap_or(String::new()), args: a.all("--build-arg", "--build-arg"), no_cache: a.has("--no-cache", "--no-cache"), pull: a.has("--pull", "--pull"), quiet: quiet, shape: shape
     })?;
-    eprintln!("linack: built {} in {:.1} s", oci::short(image.name.as_str()), since.elapsed().as_millis() as f64 / 1000.0);
+    if !quiet {
+        eprintln!("linack: built {} in {:.1} s", oci::short(image.name.as_str()), since.elapsed().as_millis() as f64 / 1000.0);
+    }
     println!("{}", image.digest);
     Ok(0)
 }
@@ -864,7 +916,8 @@ fn images(args: &[String]) -> Result<i32, String> {
         list.push(json!( {
             "name": oci::short(i.name.as_str()), "platform": i.platform.clone(), "digest": i.digest.clone(), "bytes": size as i64, "created": i.created as i64, "built": i.built
         }));
-        rows.push(vec![oci::short(i.name.as_str()), i.platform.clone(), util::human(size), util::ago(util::now() - i.created)]);
+        let age = if util::now() >= i.created { util::now() - i.created } else { 0 };
+        rows.push(vec![oci::short(i.name.as_str()), i.platform.clone(), util::human(size), util::ago(age)]);
     }
     if a.has("--json", "--json") {
         println!("{}", Value::Array(list).to_string());
@@ -956,8 +1009,9 @@ fn describe(name: &str) -> Value {
             let n = match containers(&s) {
                 Ok(c) => c.iter().filter(|x| x[1] == "running").count(), Err(_) => 0
             };
+            let up_secs = if util::now() >= p.started { util::now() - p.started } else { 0 };
             json!( {
-                "name": name, "state": "running", "pid": p.pid, "cpus": p.shape.cpus, "memory_mib": p.shape.memory, "rosetta": p.shape.rosetta, "network": p.shape.net.clone(), "address": said.split('\t').nth(1).unwrap_or(String::new()), "containers": n as i64, "seconds": (util::now() - p.started) as i64
+                "name": name, "state": "running", "pid": p.pid, "cpus": p.shape.cpus, "memory_mib": p.shape.memory, "rosetta": p.shape.rosetta, "network": p.shape.net.clone(), "address": said.split('\t').nth(1).unwrap_or(String::new()), "containers": n as i64, "seconds": up_secs as i64
             })
         }
     }

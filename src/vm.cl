@@ -42,7 +42,6 @@ extern "C" {
 }
 
 const PORT: i64 = 5555;
-const SLOTS: usize = 8; // each one makes the start about 25 ms longer
 const SCRATCH: u64 = 17179869184;
 const BUSY: i32 = 75; // another process of this profile is starting or stopping
 
@@ -91,7 +90,7 @@ pub fn default_shape() -> Shape {
     }
 }
 
-fn start(shape: &Shape, volumes: &Vec<Volume>, slots: usize) -> Result<(), String> {
+fn start(shape: &Shape, volumes: &Vec<Volume>, warm_vols: bool) -> Result<(), String> {
     boot::prepare(false)?;
     util::make_dir(util::store_dir().as_str())?;
     let dir = format!("{}/run", util::cache_dir());
@@ -101,6 +100,7 @@ fn start(shape: &Shape, volumes: &Vec<Volume>, slots: usize) -> Result<(), Strin
     let console = format!("{}/{}.log", dir, id);
     let made = std::fs::File::create(swap.as_str()).and_then(|f| f.set_len(SCRATCH));
     if let Err(e) = made {
+        let _ = std::fs::remove_file(swap.as_str());
         return Err(format!("cannot create {}: {}", swap, e));
     }
     let mut shares: Vec<Value> = Vec::new();
@@ -126,7 +126,7 @@ fn start(shape: &Shape, volumes: &Vec<Volume>, slots: usize) -> Result<(), Strin
             net::PORT
         } else {
             0
-        }, "rosetta": shape.rosetta, "volumes": Value::Array(shares), "slots": slots as i64
+        }, "rosetta": shape.rosetta, "volumes": Value::Array(shares), "vols": warm_vols
     });
     let failed = unsafe {
         lk_vm_start(config.to_string())
@@ -147,7 +147,11 @@ fn start(shape: &Shape, volumes: &Vec<Volume>, slots: usize) -> Result<(), Strin
                 loop {
                     let fd = unsafe {
                         lk_vm_accept()
-                    }; let _one = std::thread::spawn(move || {
+                    };
+                    if fd < 0 {
+                        break;
+                    }
+                    let _one = std::thread::spawn(move || {
                         net::carry(fd);
                     });
                 }
@@ -185,7 +189,7 @@ fn start(shape: &Shape, volumes: &Vec<Volume>, slots: usize) -> Result<(), Strin
 }
 
 pub fn cold(shape: &Shape, volumes: &Vec<Volume>) -> Result<Session, String> {
-    start(shape, volumes, 0)?;
+    start(shape, volumes, false)?;
     Ok(Session {
         profile: String::new()
     })
@@ -388,17 +392,16 @@ pub fn start_warm(name: &str, shape: &Shape, on_demand: bool) -> Result<Session,
             return Err(format!("cannot find this program: {}", e));
         }
     };
-    let log = match std::fs::File::create(log_path(name).as_str()) {
-        Ok(f) => f, Err(e) => {
-            return Err(format!("cannot write the log: {}", e));
-        }
-    };
     let p = Profile {
         name: name.to_string(), pid: 0, shape: shape.clone(), started: 0, on_demand: on_demand, holds: false
     };
-    let mut c = Command::new(exe.as_str());
-    c.arg("_vm-host").arg(serde_json::to_string(&p).unwrap()).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::from(log)).process_group(0);
-    let mut child = match c.spawn() {
+    let payload = serde_json::to_string(&p).unwrap();
+    let spawn_one = |exe: &str, payload: &str| {
+        let mut c = Command::new(exe);
+        c.arg("_vm-host").arg(payload).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).process_group(0);
+        c.spawn()
+    };
+    let mut child = match spawn_one(exe.as_str(), payload.as_str()) {
         Ok(x) => x, Err(e) => {
             return Err(format!("cannot start the microVM: {}", e));
         }
@@ -411,22 +414,29 @@ pub fn start_warm(name: &str, shape: &Shape, on_demand: bool) -> Result<Session,
             });
         }
         if let Ok(Some(status)) = child.try_wait() {
-            // Another start may have been faster, or the one before is still ending.
+            // Another start may have been faster, or an on-demand microVM started, served another command and ended cleanly,
+            // or the one before is still stopping.
             if up(name, on_demand) {
                 return Ok(Session {
                     profile: name.to_string()
                 });
             }
-            if status.code() == Some(BUSY) {
+            if status.code() == Some(BUSY) || status.code() == Some(0) {
                 std::time::sleep_ms(20);
-                child = match c.spawn() {
+                if up(name, on_demand) {
+                    return Ok(Session {
+                        profile: name.to_string()
+                    });
+                }
+                child = match spawn_one(exe.as_str(), payload.as_str()) {
                     Ok(x) => x, Err(e) => {
                         return Err(format!("cannot start the microVM: {}", e));
                     }
                 };
                 continue;
             }
-            return Err(std::fs::read_to_string(log_path(name).as_str()).unwrap_or(String::new()).trim().trim_start_matches("linack: ").to_string());
+            let msg = std::fs::read_to_string(log_path(name).as_str()).unwrap_or(String::new()).trim().trim_start_matches("linack: ").to_string();
+            return Err(if msg.is_empty() { "the microVM ended before it was ready".to_string() } else { msg });
         }
         std::time::sleep_ms(5);
     }
@@ -533,7 +543,7 @@ fn left() -> Left {
     }
     client::Request::new("list").send(vm);
     let said = client::attend(vm, &client::Streams {
-        input: false, tty: false, tar: -1, keep: true
+        input: false, tty: false, tar: -1, keep: true, signals: false
     });
     util::close_fd(vm);
     match said {
@@ -587,43 +597,51 @@ fn end_if_unused(gate: &Arc<Mutex<Gate>>, own: i64, socket: &str) -> Left {
     }
 }
 
-struct Slot {
-    key: String, users: i64, pinned: bool
+struct Share {
+    tag: String, key: String, users: i64
 }
 
-fn take_slot(slots: &mut Vec<Slot>, path: &str, ro: bool) -> Result<usize, String> {
-    let key = format!("{}{}", if ro {
-        "r"
-    } else {
-        "w"
-    }, path);
+struct Shares {
+    next: usize, list: Vec<Share>
+}
+
+fn take_share(shares: &mut Shares, path: &str, ro: bool) -> Result<String, String> {
+    let key = format!("{}{}", if ro { "r" } else { "w" }, path);
     let mut i: usize = 0;
-    while i < slots.len() {
-        if slots[i].key == key {
-            slots[i].users += 1;
-            return Ok(i);
-        } i += 1;
-    }
-    i = 0;
-    while i < slots.len() {
-        if slots[i].users == 0 && !slots[i].pinned {
-            let failed = unsafe {
-                lk_vm_share(format!("slot{}", i), path.to_string(), if ro {
-                    1
-                } else {
-                    0
-                })
-            };
-            if !failed.is_empty() {
-                return Err(failed);
-            }
-            slots[i].key = key;
-            slots[i].users = 1;
-            return Ok(i);
+    while i < shares.list.len() {
+        if shares.list[i].key == key {
+            shares.list[i].users += 1;
+            return Ok(shares.list[i].tag.clone());
         }
         i += 1;
     }
-    Err(format!("this microVM shares {} folders already; use another one: linack start NAME, then run with --profile NAME", SLOTS))
+    let tag = format!("s{}", shares.next);
+    shares.next += 1;
+    let failed = unsafe {
+        lk_vm_share(tag.clone(), path.to_string(), if ro { 1 } else { 0 })
+    };
+    if !failed.is_empty() {
+        return Err(failed);
+    }
+    shares.list.push(Share { tag: tag.clone(), key: key, users: 1 });
+    Ok(tag)
+}
+
+fn release_shares(shares: &mut Shares, held: &Vec<String>) {
+    for tag in held {
+        let mut i: usize = 0;
+        while i < shares.list.len() {
+            if shares.list[i].tag == *tag {
+                shares.list[i].users -= 1;
+                if shares.list[i].users <= 0 {
+                    let _ = unsafe { lk_vm_share(tag.clone(), String::new(), 0) };
+                    shares.list.remove(i);
+                }
+                break;
+            }
+            i += 1;
+        }
+    }
 }
 
 /// Passes frames of the client on. When the guest has ended already, what it said must still reach the client, so this only stops.
@@ -648,7 +666,7 @@ fn pump_out(vm: i64, client_fd: i64) {
     util::hang_up(vm);
 }
 
-fn serve(client_fd: i64, slots: Arc<Mutex<Vec<Slot>>>, gate: Arc<Mutex<Gate>>, socket: String) {
+fn serve(client_fd: i64, shares: Arc<Mutex<Shares>>, gate: Arc<Mutex<Gate>>, socket: String) {
     let entered = {
         let mut g = gate.lock().unwrap();
         g.enter()
@@ -657,7 +675,7 @@ fn serve(client_fd: i64, slots: Arc<Mutex<Vec<Slot>>>, gate: Arc<Mutex<Gate>>, s
         util::close_fd(client_fd);
         return;
     }
-    carry(client_fd, slots, &gate, socket.as_str());
+    carry(client_fd, shares, &gate, socket.as_str());
     let last = {
         let mut g = gate.lock().unwrap();
         g.leave() && g.watch()
@@ -667,8 +685,8 @@ fn serve(client_fd: i64, slots: Arc<Mutex<Vec<Slot>>>, gate: Arc<Mutex<Gate>>, s
     }
 }
 
-fn carry(client_fd: i64, slots: Arc<Mutex<Vec<Slot>>>, gate: &Arc<Mutex<Gate>>, socket: &str) {
-    let mut held: Vec<usize> = Vec::new();
+fn carry(client_fd: i64, shares: Arc<Mutex<Shares>>, gate: &Arc<Mutex<Gate>>, socket: &str) {
+    let mut held: Vec<String> = Vec::new();
     let mut open: Vec<net::Listener> = Vec::new();
     let mut name = String::new();
     let mut detached = false;
@@ -717,13 +735,13 @@ fn carry(client_fd: i64, slots: Arc<Mutex<Vec<Slot>>>, gate: &Arc<Mutex<Gate>>, 
         if kind == b'V' {
             let v: Value = serde_json::from_str(String::from_utf8_lossy(&body).to_string().as_str()).unwrap_or(json!( {}));
             let got = {
-                let mut s = slots.lock().unwrap();
-                take_slot(&mut s, v["path"].as_str().unwrap_or(""), v["ro"].as_bool().unwrap_or(true))
+                let mut s = shares.lock().unwrap();
+                take_share(&mut s, v["path"].as_str().unwrap_or(""), v["ro"].as_bool().unwrap_or(true))
             };
             match got {
-                Ok(i) => {
-                    held.push(i);
-                    util::send(client_fd, b'V', &format!("slot{}", i).into_bytes());
+                Ok(tag) => {
+                    held.push(tag.clone());
+                    util::send(client_fd, b'V', &tag.into_bytes());
                 }
                 Err(e) => {
                     util::send(client_fd, b'M', &e.into_bytes());
@@ -760,7 +778,11 @@ fn carry(client_fd: i64, slots: Arc<Mutex<Vec<Slot>>>, gate: &Arc<Mutex<Gate>>, 
                 util::send(client_fd, b'M', &"the microVM does not answer".to_string().into_bytes());
                 break;
             }
-            util::send(vm, b'R', &body);
+            if !util::send(vm, b'R', &body) {
+                util::send(client_fd, b'M', &"cannot reach the guest agent".to_string().into_bytes());
+                util::close_fd(vm);
+                break;
+            }
             let up = std::thread::spawn(move || {
                 pump_in(client_fd, vm); 0
             });
@@ -776,25 +798,23 @@ fn carry(client_fd: i64, slots: Arc<Mutex<Vec<Slot>>>, gate: &Arc<Mutex<Gate>>, 
         let g = gate.lock().unwrap();
         g.p.on_demand
     };
-    if detached && (on_demand || !open.is_empty()) {
-        // The ports stay open for as long as the container runs, and so does a microVM that started for it.
+    if detached && (on_demand || !open.is_empty() || !held.is_empty()) {
+        // Ports and shared folders stay active until the container exits, and so does an on-demand microVM.
         let vm = dial();
-        let mut r = client::Request::new("wait");
-        r.add("name", name.as_str());
-        r.send(vm);
-        while client::next_frame(vm).is_some() {}
-        util::close_fd(vm);
+        if vm >= 0 {
+            let mut r = client::Request::new("wait");
+            r.add("name", name.as_str());
+            if r.send(vm) {
+                while client::next_frame(vm).is_some() {}
+            }
+            util::close_fd(vm);
+        }
     }
     for l in &open {
         l.close();
     }
-    let mut s = slots.lock().unwrap();
-    for i in &held {
-        s[*i].users -= 1;
-        if detached {
-            s[*i].pinned = true;
-        }
-    }
+    let mut s = shares.lock().unwrap();
+    release_shares(&mut s, &held);
 }
 
 /// The background process of a profile.
@@ -814,12 +834,12 @@ pub fn host(text: &str) -> Result<(), String> {
         }
     };
     if lock.try_lock().is_err() {
-        eprintln!("linack: the microVM of profile {} is starting or stopping already", p.name);
         std::process::exit(BUSY);
     }
+    util::redirect_stderr(log_path(p.name.as_str()).as_str());
     let socket = socket_path(p.name.as_str());
     let _ = std::fs::remove_file(socket.as_str());
-    start(&p.shape, &Vec::new(), SLOTS)?;
+    start(&p.shape, &Vec::new(), true)?;
     let listener = match UnixListener::bind(socket.as_str()) {
         Ok(l) => l, Err(e) => {
             return Err(format!("cannot listen on {}: {}", socket, e));
@@ -840,20 +860,16 @@ pub fn host(text: &str) -> Result<(), String> {
         let _ = std::fs::remove_file(gone.as_str());
         std::process::exit(1);
     });
-    let mut list: Vec<Slot> = Vec::new();
-    while list.len() < SLOTS {
-        list.push(Slot {
-            key: String::new(), users: 0, pinned: false
-        });
-    }
-    let slots = Arc::new(Mutex::new(list));
+    let shares = Arc::new(Mutex::new(Shares {
+        next: 0, list: Vec::new()
+    }));
     let gate = Arc::new(Mutex::new(Gate {
         p: p, active: 0, turn: 0, armed: false, closing: false, watched: false
     }));
     loop {
         if let Ok((s, _)) = listener.accept() {
             let fd = s.into_raw_fd() as i64;
-            let mine = slots.clone();
+            let mine = shares.clone();
             let users = gate.clone();
             let at = socket.clone();
             let _one = std::thread::spawn(move || {

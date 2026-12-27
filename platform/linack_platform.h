@@ -6,6 +6,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <netdb.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdlib.h>
@@ -20,8 +21,8 @@
 ClackString lk_vm_info(void);                                             // JSON: supported, rosetta
 ClackString lk_vm_start(ClackString config);                              // JSON, see src/vm.cl
 int64_t lk_vm_connect(int64_t port);                                      // a descriptor, or -1
-int64_t lk_vm_accept(void);                                               // waits for the next connection from the guest
-ClackString lk_vm_share(ClackString tag, ClackString path, int64_t ro);   // puts a folder into a free slot
+int64_t lk_vm_accept(void);                                               // waits for the next connection from the guest, or -1 on stop
+ClackString lk_vm_share(ClackString tag, ClackString path, int64_t ro);   // adds or removes a shared folder entry
 int64_t lk_vm_running(void);
 void lk_vm_stop(void);
 
@@ -49,24 +50,65 @@ static int lk_put(int fd, const uint8_t *p, size_t n) {
     return 0;
 }
 int64_t lk_write(int64_t fd, const ClackVec *data) { return lk_put((int)fd, data->data, data->len); }
+int64_t lk_send_dgram(int64_t fd, const ClackVec *data) {
+    static const uint8_t empty = 0;
+    ssize_t k;
+    do k = send((int)fd, data->len ? (const void *)data->data : (const void *)&empty, data->len, 0);
+    while (k < 0 && errno == EINTR);
+    return k < 0 ? -1 : 0;
+}
+
+// Per-FD striped mutexes so a slow client never stalls other connections.
+#define LK_FD_LOCKS 256
+static pthread_mutex_t lk_fd_locks[LK_FD_LOCKS];
+static pthread_once_t lk_fd_locks_once = PTHREAD_ONCE_INIT;
+static void lk_fd_locks_init(void) {
+    for (int i = 0; i < LK_FD_LOCKS; i++) pthread_mutex_init(&lk_fd_locks[i], NULL);
+}
 // One frame of the protocol in linack_ns.c. Threads may send on the same connection.
 int64_t lk_frame(int64_t fd, int64_t type, const ClackVec *data) {
-    static pthread_mutex_t one = PTHREAD_MUTEX_INITIALIZER;
-    uint32_t n = (uint32_t)data->len; uint8_t head[5] = {(uint8_t)type, (uint8_t)n, (uint8_t)(n >> 8), (uint8_t)(n >> 16), (uint8_t)(n >> 24)};
-    pthread_mutex_lock(&one); int r = lk_put((int)fd, head, 5); if (!r && n) r = lk_put((int)fd, data->data, n); pthread_mutex_unlock(&one);
+    if (fd < 0) return -1;
+    pthread_once(&lk_fd_locks_once, lk_fd_locks_init);
+    pthread_mutex_t *m = &lk_fd_locks[((unsigned int)fd) & (LK_FD_LOCKS - 1)];
+    uint32_t n = (uint32_t)data->len;
+    uint8_t head[5] = {(uint8_t)type, (uint8_t)n, (uint8_t)(n >> 8), (uint8_t)(n >> 16), (uint8_t)(n >> 24)};
+    pthread_mutex_lock(m);
+    int r = lk_put((int)fd, head, 5);
+    if (!r && n) r = lk_put((int)fd, data->data, n);
+    pthread_mutex_unlock(m);
     return r;
 }
 void lk_append(ClackVec *to, const ClackVec *from) { clack_vec_reserve(to, from->len); if (from->len) memcpy(to->data + to->len, from->data, from->len); to->len += from->len; }
 void lk_close(int64_t fd) { if (fd >= 0) close((int)fd); }
-void lk_shutdown(int64_t fd) { shutdown((int)fd, SHUT_RDWR); }
-void lk_no_more(int64_t fd) { shutdown((int)fd, SHUT_WR); }
-// A UDP socket that talks to one address and gives up after a minute of silence.
-int64_t lk_udp(ClackString host, ClackString port) {
+void lk_shutdown(int64_t fd) { if (fd >= 0) shutdown((int)fd, SHUT_RDWR); }
+void lk_no_more(int64_t fd) { if (fd >= 0) shutdown((int)fd, SHUT_WR); }
+// Creates a close-on-exec pipe; returns (read_fd << 32) | write_fd, or -1.
+int64_t lk_pipe_open(void) {
+    int p[2];
+    if (pipe(p) < 0) return -1;
+    fcntl(p[0], F_SETFD, FD_CLOEXEC);
+    fcntl(p[1], F_SETFD, FD_CLOEXEC);
+    return ((int64_t)(uint32_t)p[0] << 32) | (int64_t)(uint32_t)p[1];
+}
+// Waits on `fd` or `stop_fd`. Returns bytes read (>0), 0 on EOF, -2 if stopped, -1 on error.
+int64_t lk_poll_read(int64_t fd, int64_t stop_fd, ClackVec *out, int64_t max) {
+    for (;;) {
+        struct pollfd p[2] = { { (int)stop_fd, POLLIN, 0 }, { (int)fd, POLLIN, 0 } };
+        int r = poll(p, 2, -1);
+        if (r < 0 && errno == EINTR) continue;
+        if (r < 0) return -1;
+        if (p[0].revents) return -2;
+        if (p[1].revents) return lk_read(fd, out, max);
+    }
+}
+// A UDP socket that talks to one address and gives up after `timeout_ms` of silence.
+int64_t lk_udp_timeout(ClackString host, ClackString port, int64_t timeout_ms) {
     ClackCStr h, p; struct addrinfo want = {.ai_socktype = SOCK_DGRAM, .ai_flags = AI_NUMERICHOST | AI_NUMERICSERV}, *a = NULL; int fd = -1;
     if (!clack_cstr_open(&h, host)) return -1;
     if (clack_cstr_open(&p, port)) {
         if (!getaddrinfo(h.p, p.p, &want, &a) && a && (fd = socket(a->ai_family, SOCK_DGRAM, 0)) >= 0) {
-            struct timeval t = {60, 0}; fcntl(fd, F_SETFD, FD_CLOEXEC); setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &t, sizeof t);
+            struct timeval t = { (time_t)(timeout_ms / 1000), (suseconds_t)((timeout_ms % 1000) * 1000) };
+            fcntl(fd, F_SETFD, FD_CLOEXEC); setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &t, sizeof t);
             if (connect(fd, a->ai_addr, a->ai_addrlen)) { close(fd); fd = -1; }
         }
         if (a) freeaddrinfo(a);
@@ -74,10 +116,21 @@ int64_t lk_udp(ClackString host, ClackString port) {
     }
     clack_cstr_close(&h); return fd;
 }
+int64_t lk_udp(ClackString host, ClackString port) { return lk_udp_timeout(host, port, 60000); }
 int64_t lk_keep(int64_t fd) { return fcntl((int)fd, F_DUPFD_CLOEXEC, 3); }
 void lk_quiet_pipes(void) { signal(SIGPIPE, SIG_IGN); }
 int64_t lk_alive(int64_t pid) { return pid > 1 && (kill((pid_t)pid, 0) == 0 || errno == EPERM); }
 int64_t lk_kill(int64_t pid, int64_t sig) { return pid > 1 ? kill((pid_t)pid, (int)sig) : -1; }
+int64_t lk_redirect_stderr(ClackString path) {
+    ClackCStr p;
+    if (!clack_cstr_open(&p, path)) return -1;
+    int fd = open(p.p, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    clack_cstr_close(&p);
+    if (fd < 0) return -1;
+    int r = dup2(fd, 2);
+    close(fd);
+    return r < 0 ? -1 : 0;
+}
 
 static struct termios lk_before; static int lk_is_raw;
 static void lk_cooked(void) { if (lk_is_raw) tcsetattr(0, TCSAFLUSH, &lk_before); lk_is_raw = 0; }
@@ -91,8 +144,66 @@ int64_t lk_tty_raw(int64_t on) {
 }
 int64_t lk_tty_size(void) { struct winsize w; if (ioctl(1, TIOCGWINSZ, &w) && ioctl(0, TIOCGWINSZ, &w)) return (24 << 16) | 80; return ((int64_t)w.ws_row << 16) | w.ws_col; }
 
+// Self-pipe signal delivery for foreground client sessions (SIGINT/SIGTERM/SIGWINCH).
+static volatile int lk_sig_w = -1;
+static int lk_sig_r = -1;
+static int lk_sig_active = 0;
+static int lk_sig_tty = 0;
+static struct sigaction lk_old_int, lk_old_term, lk_old_winch;
+static void lk_sig_handler(int s) {
+    int e = errno;
+    int w = lk_sig_w;
+    if (w >= 0) { uint8_t b = (uint8_t)s; ssize_t _r = write(w, &b, 1); (void)_r; }
+    errno = e;
+}
+int64_t lk_sig_watch(int64_t tty) {
+    if (lk_sig_active) return lk_sig_r;
+    int p[2];
+    if (pipe(p) < 0) return -1;
+    for (int i = 0; i < 2; i++) {
+        fcntl(p[i], F_SETFD, FD_CLOEXEC);
+        int fl = fcntl(p[i], F_GETFL, 0);
+        if (fl >= 0) fcntl(p[i], F_SETFL, fl | O_NONBLOCK);
+    }
+    lk_sig_r = p[0]; lk_sig_w = p[1]; lk_sig_tty = (int)tty; lk_sig_active = 1;
+    struct sigaction sa; memset(&sa, 0, sizeof sa); sa.sa_handler = lk_sig_handler; sigemptyset(&sa.sa_mask);
+    sigaction(SIGTERM, &sa, &lk_old_term);
+    if (!tty) sigaction(SIGINT, &sa, &lk_old_int);
+    else sigaction(SIGWINCH, &sa, &lk_old_winch);
+    return lk_sig_r;
+}
+void lk_sig_unwatch(void) {
+    if (!lk_sig_active) return;
+    sigaction(SIGTERM, &lk_old_term, NULL);
+    if (!lk_sig_tty) sigaction(SIGINT, &lk_old_int, NULL);
+    else sigaction(SIGWINCH, &lk_old_winch, NULL);
+    int w = lk_sig_w; lk_sig_w = -1;
+    if (w >= 0) close(w);
+    if (lk_sig_r >= 0) { close(lk_sig_r); lk_sig_r = -1; }
+    lk_sig_active = 0;
+}
+// Returns signal number (>0), 0 on timeout, -2 if stop_fd fired, -1 on error.
+int64_t lk_poll_event(int64_t sig_fd, int64_t stop_fd, int64_t ms) {
+    struct pollfd p[2] = { { (int)stop_fd, POLLIN, 0 }, { (int)sig_fd, POLLIN, 0 } };
+    int nfds = sig_fd >= 0 ? 2 : 1;
+    int r = poll(p, (nfds_t)nfds, (int)ms);
+    if (r < 0) return errno == EINTR ? 0 : -1;
+    if (r == 0) return 0;
+    if (p[0].revents) return -2;
+    if (nfds == 2 && (p[1].revents & POLLIN)) {
+        uint8_t b = 0;
+        ssize_t n = read((int)sig_fd, &b, 1);
+        if (n == 1) return (int64_t)b;
+    }
+    return 0;
+}
+
 static const uint8_t lk_agent[] = {
 #include "linack_agent.inc"
 };
+static const char lk_agent_sha256[] =
+#include "linack_agent_sha.inc"
+;
 void lk_agent_bytes(ClackVec *out) { clack_vec_clear(out); clack_vec_reserve(out, sizeof lk_agent); memcpy(out->data, lk_agent, sizeof lk_agent); out->len = sizeof lk_agent; }
+ClackString lk_agent_sha(void) { return clack_str_from_cstr(lk_agent_sha256); }
 #endif

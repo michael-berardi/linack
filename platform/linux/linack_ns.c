@@ -96,9 +96,32 @@ static i64 now_ms(void) { struct ts t = {0, 0}; SC(113, 1, &t, 0, 0, 0); return 
 static void signal_(int s, u64 h) { u64 a[4] = {h, 0, 0, 0}; SC(134, s, a, 0, 8, 0); }
 
 // ---- Memory and text ----
-void *memcpy(void *d, const void *s, u64 n) { u8 *a = d; const u8 *b = s; while (n--) *a++ = *b++; return d; }
-void *memmove(void *d, const void *s, u64 n) { u8 *a = d; const u8 *b = s; if (a < b) while (n--) *a++ = *b++; else while (n--) a[n] = b[n]; return d; }
-void *memset(void *d, int c, u64 n) { u8 *a = d; while (n--) *a++ = (u8)c; return d; }
+typedef u64 u64_u __attribute__((aligned(1)));
+void *memcpy(void *d, const void *s, u64 n) {
+    u8 *a = d; const u8 *b = s;
+    while (n >= 32) {
+        ((u64_u *)a)[0] = ((const u64_u *)b)[0]; ((u64_u *)a)[1] = ((const u64_u *)b)[1];
+        ((u64_u *)a)[2] = ((const u64_u *)b)[2]; ((u64_u *)a)[3] = ((const u64_u *)b)[3];
+        a += 32; b += 32; n -= 32;
+    }
+    while (n >= 8) { *(u64_u *)a = *(const u64_u *)b; a += 8; b += 8; n -= 8; }
+    while (n--) *a++ = *b++;
+    return d;
+}
+void *memmove(void *d, const void *s, u64 n) {
+    u8 *a = d; const u8 *b = s;
+    if (a < b || a >= b + n) return memcpy(d, s, n);
+    while (n >= 8) { n -= 8; *(u64_u *)(a + n) = *(const u64_u *)(b + n); }
+    while (n--) a[n] = b[n];
+    return d;
+}
+void *memset(void *d, int c, u64 n) {
+    u8 *a = d; u64 v = (u8)c; v |= v << 8; v |= v << 16; v |= v << 32;
+    while (n >= 32) { ((u64_u *)a)[0] = v; ((u64_u *)a)[1] = v; ((u64_u *)a)[2] = v; ((u64_u *)a)[3] = v; a += 32; n -= 32; }
+    while (n >= 8) { *(u64_u *)a = v; a += 8; n -= 8; }
+    while (n--) *a++ = (u8)c;
+    return d;
+}
 int memcmp(const void *a, const void *b, u64 n) { const u8 *x = a, *y = b; for (; n; n--, x++, y++) if (*x != *y) return *x - *y; return 0; }
 u64 strlen(const char *s) { u64 n = 0; while (s[n]) n++; return n; }
 static int eq(const char *a, const char *b) { while (*a && *a == *b) a++, b++; return *a == *b; }
@@ -177,7 +200,8 @@ static void __attribute__((noreturn)) leave(void) {
     if (conn >= 0) { SC(210, conn, 1, 0, 0, 0); while (poll_(&p, 1, 1000) > 0 && read_(conn, b, sizeof b) > 0) {} }
     exit_(0);
 }
-static void fatal(const char *why) { if (conn >= 0) { frame_text('M', why); frame_exit(125); leave(); } else { write_all(2, "linack: ", 8); write_all(2, why, strlen(why)); write_all(2, "\n", 1); } exit_(125); }
+static void cleanup_container(void);
+static void fatal(const char *why) { cleanup_container(); if (conn >= 0) { frame_text('M', why); frame_exit(125); leave(); } else { write_all(2, "linack: ", 8); write_all(2, why, strlen(why)); write_all(2, "\n", 1); } exit_(125); }
 
 // ---- Tar output ----
 static int tar_fd = -1;  // -1: 'T' frames
@@ -283,7 +307,11 @@ static void tar_node(int dir, const char *name, const char *as, int layer) {
         tar_pad(s.size);
     }
     if (type == '5') {
-        if (layer && opaque) tar_head(cat(as, "/.wh..wh..opq", NULL), '0', 0, 0, 0, 0, s.mtime, "", 0);
+        if (layer && opaque) {
+            char *opq = cat(as, "/.wh..wh..opq", NULL);
+            if (strlen(opq) > 100) { pax_n = 0; pax_add("path", opq, strlen(opq)); tar_head("pax", 'x', 0644, 0, 0, pax_n, 0, "", 0); tar_out(pax, pax_n); tar_pad(pax_n); }
+            tar_head(opq, '0', 0, 0, 0, 0, s.mtime, "", 0);
+        }
         tar_children(fd, as, layer);
     }
     close_(fd);
@@ -292,33 +320,125 @@ static void tar_begin(int fd) { tar_fd = fd; tar_buf = alloc(FRAME); pax = alloc
 static void tar_end(void) { static const u8 zero[1024]; tar_out(zero, 1024); tar_flush(); limit = ARENA; memset(seen_list, 0, sizeof seen_list); }
 
 // ---- Tar input, for files copied into a container. Names are relative to the folder `dir`. ----
+static int all_zero(const void *p, u64 n) { const u8 *b = p; for (u64 i = 0; i < n; i++) if (b[i]) return 0; return 1; }
+static void check_rel_path(const char *n) {
+    for (const char *p = n; p; p = chr(p, '/') ? chr(p, '/') + 1 : NULL)
+        if (p[0] == '.' && p[1] == '.' && (!p[2] || p[2] == '/')) fatal("the archive names a file outside of its folder");
+}
+// Walks parent directories of `path` below `root` with O_NOFOLLOW so symlinks cannot escape `root`.
+// Returns an open fd for the parent directory (caller closes if != root), and writes the leaf name to `*base`.
+static int walk_parent_nofollow(int root, const char *path, int create, const char **base) {
+    char *copy = cat(path, NULL);
+    int cur = root;
+    char *p = copy;
+    for (;;) {
+        while (*p == '/') p++;
+        char *slash = chr(p, '/');
+        if (!slash) { *base = p; return cur; }
+        *slash = 0;
+        if (*p && !eq(p, ".")) {
+            if (eq(p, "..")) { if (cur != root) close_(cur); fatal("the archive names a file outside of its folder"); }
+            if (create) SC(34, cur, p, 0755, 0, 0);
+            int next = (int)openat_(cur, p, O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0);
+            if (cur != root) close_(cur);
+            if (next < 0) return next;
+            cur = next;
+        }
+        p = slash + 1;
+    }
+}
+static void parse_pax_in(const char *buf, i64 len, char **path, char **link, i64 *psize) {
+    i64 at = 0;
+    while (at < len) {
+        i64 rec = 0, i = at;
+        while (i < len && buf[i] >= '0' && buf[i] <= '9') rec = rec * 10 + (buf[i++] - '0');
+        if (rec <= 0 || i >= len || buf[i] != ' ' || at + rec > len) break;
+        const char *kv = buf + i + 1, *end = buf + at + rec;
+        if (end > kv && end[-1] == '\n') end--;
+        const char *eqp = kv; while (eqp < end && *eqp != '=') eqp++;
+        if (eqp < end) {
+            u64 kl = (u64)(eqp - kv), vl = (u64)(end - (eqp + 1));
+            const char *v = eqp + 1;
+            if (kl == 4 && !memcmp(kv, "path", 4)) { char *c = alloc(vl + 1); memcpy(c, v, vl); c[vl] = 0; *path = c; }
+            else if (kl == 8 && !memcmp(kv, "linkpath", 8)) { char *c = alloc(vl + 1); memcpy(c, v, vl); c[vl] = 0; *link = c; }
+            else if (kl == 4 && !memcmp(kv, "size", 4)) { char *c = alloc(vl + 1); memcpy(c, v, vl); c[vl] = 0; *psize = num(c); }
+        }
+        at += rec;
+    }
+}
 static void tar_in(int dir) {
-    char h[512], *name = NULL, *link = NULL; static u8 b[FRAME];
+    char h[512], *name = NULL, *link = NULL, *gname = NULL, *glink = NULL;
+    i64 psize = -1, gsize = -1;
+    static u8 b[FRAME];
+    u64 entry_mark = used;
     while (read_all(0, h, 512) == 512) {
-        if (!h[0]) break;
+        if (all_zero(h, 512)) break;
         i64 size = oct(h + 124); char type = h[156];
-        if (type == 'L') { name = alloc(size + 513); read_all(0, name, (size + 511) & ~511l); name[size] = 0; continue; }
-        if (type == 'K') { link = alloc(size + 513); read_all(0, link, (size + 511) & ~511l); link[size] = 0; continue; }
-        char *n = name; if (!n) { n = alloc(101); memcpy(n, h, 100); n[100] = 0; }
-        name = NULL;
+        if (type == 'L' || type == 'K' || type == 'x' || type == 'g') {
+            if (size < 0 || size > (4l << 20)) fatal("a header of the archive is too large");
+            i64 padded = (size + 511) & ~511l;
+            char *tmp = alloc((u64)padded + 1);
+            if (read_all(0, tmp, (u64)padded) != padded) fatal("the archive ended early");
+            tmp[size] = 0;
+            if (type == 'L') name = tmp;
+            else if (type == 'K') link = tmp;
+            else if (type == 'x') parse_pax_in(tmp, size, &name, &link, &psize);
+            else if (type == 'g') { parse_pax_in(tmp, size, &gname, &glink, &gsize); entry_mark = used; }
+            continue;
+        }
+        if (psize >= 0) size = psize; else if (gsize >= 0) size = gsize;
+        char *n = name ? name : gname;
+        if (!n) {
+            char nm[101]; memcpy(nm, h, 100); nm[100] = 0;
+            if (!memcmp(h + 257, "ustar", 5) && h[345]) {
+                char pre[156]; memcpy(pre, h + 345, 155); pre[155] = 0;
+                n = cat(pre, "/", nm, NULL);
+            } else n = cat(nm, NULL);
+        }
+        char *lnk = link ? link : glink;
+        name = NULL; link = NULL; psize = -1;
         while (*n == '/') n++;
-        for (char *p = n; p; p = chr(p, '/') ? chr(p, '/') + 1 : NULL) if (p[0] == '.' && p[1] == '.' && (!p[2] || p[2] == '/')) fatal("the archive names a file outside of its folder");
+        check_rel_path(n);
         u64 l = strlen(n); while (l > 1 && n[l - 1] == '/') n[--l] = 0;
         u32 mode = (u32)oct(h + 100); i64 r = 0;
-        if (!*n || eq(n, ".")) continue;
-        if (type == '5') { r = SC(34, dir, n, mode, 0, 0); if (r == -EEXIST) r = 0; else SC(53, dir, n, mode, 0, 0); }
-        else if (type == '2') { char t[101]; memcpy(t, h + 157, 100); t[100] = 0; SC(35, dir, n, 0, 0, 0); r = SC(36, link ? link : t, dir, n, 0, 0); link = NULL; }
-        else {
-            SC(35, dir, n, 0, 0, 0);
-            int fd = (int)openat_(dir, n, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, mode); r = fd < 0 ? fd : 0;
+        if (!*n || eq(n, ".")) {
+            for (i64 left = (size + 511) & ~511l; left > 0;) { i64 k = read_all(0, b, (u64)(left > FRAME ? FRAME : left)); if (k <= 0) fatal("the archive ended early"); left -= k; }
+            used = entry_mark; continue;
+        }
+        const char *leaf = NULL;
+        int pfd = walk_parent_nofollow(dir, n, 1, &leaf);
+        if (pfd < 0) r = pfd;
+        else if (type == '5') {
+            r = SC(34, pfd, leaf, mode, 0, 0); if (r == -EEXIST) r = 0; else if (r == 0) SC(53, pfd, leaf, mode, 0, 0);
+        } else if (type == '2') {
+            char t[101]; memcpy(t, h + 157, 100); t[100] = 0;
+            SC(35, pfd, leaf, 0, 0, 0); r = SC(36, lnk ? lnk : t, pfd, leaf, 0, 0);
+        } else if (type == '1') {
+            char t[101]; memcpy(t, h + 157, 100); t[100] = 0;
+            const char *tgt = lnk ? lnk : t;
+            while (*tgt == '/') tgt++;
+            check_rel_path(tgt);
+            const char *tleaf = NULL;
+            int tpfd = walk_parent_nofollow(dir, tgt, 0, &tleaf);
+            if (tpfd < 0) r = tpfd;
+            else {
+                SC(35, pfd, leaf, 0, 0, 0);
+                r = SC(37, tpfd, tleaf, pfd, leaf, 0);
+                if (tpfd != dir) close_(tpfd);
+            }
+        } else {
+            SC(35, pfd, leaf, 0, 0, 0);
+            int fd = (int)openat_(pfd, leaf, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, mode); r = fd < 0 ? fd : 0;
             for (i64 left = (size + 511) & ~511l, data = size; left > 0;) {
-                i64 k = read_all(0, b, left > FRAME ? FRAME : left); if (k <= 0) fatal("the archive ended early");
-                i64 w = data > k ? k : data; if (w > 0 && r == 0) r = write_all(fd, b, w);
+                i64 k = read_all(0, b, (u64)(left > FRAME ? FRAME : left)); if (k <= 0) fatal("the archive ended early");
+                i64 w = data > k ? k : data; if (w > 0 && r == 0) r = write_all(fd, b, (u64)w);
                 data -= w; left -= k;
             }
             if (fd >= 0) { SC(52, fd, mode, 0, 0, 0); close_(fd); }
         }
+        if (pfd >= 0 && pfd != dir) close_(pfd);
         if (r < 0) { write_all(2, "linack: ", 8); char *m = cat("cannot write ", n, ": ", reason(r), "\n", NULL); write_all(2, m, strlen(m)); exit_(1); }
+        used = entry_mark;
     }
 }
 
@@ -361,13 +481,36 @@ static void copy_node(int from, const char *name, int to, const char *as) {
     used = mark;
 }
 static int match(const char *p, const char *s) {
-    for (; *p; p++, s++) {
-        if (*p == '*') { while (*p == '*') p++; for (;; s++) { if (match(p, s)) return 1; if (!*s) return 0; } }
-        if (!*s) return 0;
-        if (*p == '[') { int no = p[1] == '^' || p[1] == '!', hit = 0; p += 1 + no; for (; *p && *p != ']'; p++) { if (p[1] == '-' && p[2] && p[2] != ']') { if (*s >= p[0] && *s <= p[2]) hit = 1; p += 2; } else if (*p == *s) hit = 1; } if (hit == no || !*p) return 0; continue; }
-        if (*p != '?' && *p != *s) return 0;
+    const char *sp = NULL, *ss = NULL;
+    while (*s) {
+        if (*p == '*') { while (*p == '*') p++; sp = p; ss = s; continue; }
+        if (*p == '[') {
+            const char *q = p + 1; int no = (*q == '^' || *q == '!'), hit = 0; q += no;
+            for (; *q && *q != ']'; q++) {
+                if (q[1] == '-' && q[2] && q[2] != ']') { if (*s >= q[0] && *s <= q[2]) hit = 1; q += 2; }
+                else if (*q == *s) hit = 1;
+            }
+            if (*q == ']' && hit != no) { p = q + 1; s++; continue; }
+        } else if (*p == '?' || *p == *s) { p++; s++; continue; }
+        if (sp) { p = sp; s = ++ss; continue; }
+        return 0;
     }
-    return !*s;
+    while (*p == '*') p++;
+    return !*p;
+}
+static i64 mkdirs_own(const char *path, int mode, int chown_new, u32 uid, u32 gid) {
+    char *p = cat(path, NULL); i64 r = 0;
+    for (char *s = p + 1;; s++) if (*s == '/' || !*s) {
+        char c = *s; *s = 0;
+        if (*p && !(p[0] == '/' && !p[1])) {
+            r = mkdir_(p, mode);
+            if (r == 0 && chown_new) SC(54, AT_CWD, p, uid, gid, NOFOLLOW);
+        }
+        *s = c; if (!c) break;
+    }
+    struct st st;
+    if (r == -EEXIST) r = statat(AT_CWD, path, &st, 0) ? -ENOENT : (st.mode & S_IFMT) == S_IFDIR ? 0 : -ENOTDIR;
+    return r;
 }
 // Opens `path` below the folder `root`, where also absolute links stay inside.
 static int open_in(int root, const char *path, int flags) { u64 how[3] = {(u64)(flags | O_CLOEXEC), 0, 0x10}; return (int)SC(437, root, path, how, 24, 0); }
@@ -447,7 +590,7 @@ static void set_opt(int fd, int level, int name, int v) { SC(208, fd, level, nam
 struct insn { u8 code, regs; short off; int imm; };
 static i64 catch_all(int tcp, int udp) {
     struct { u32 type, key, value, max, flags; } m = {15, 4, 4, 2, 0}; int map = (int)bpf(0, &m, sizeof m); if (map < 0) return map;
-    for (u32 k = 0; k < 2; k++) { u32 fd = (u32)(k ? udp : tcp); struct { u32 map, pad; u64 key, value, flags; } u = {(u32)map, 0, (u64)&k, (u64)&fd, 0}; i64 r = bpf(2, &u, sizeof u); if (r < 0) return r; }
+    for (u32 k = 0; k < 2; k++) { u32 fd = (u32)(k ? udp : tcp); struct { u32 map, pad; u64 key, value, flags; } u = {(u32)map, 0, (u64)&k, (u64)&fd, 0}; i64 r = bpf(2, &u, sizeof u); if (r < 0) { close_(map); return r; } }
     int own; memcpy(&own, OWN, 4);
     struct insn p[] = {
         {0xbf, 0x16, 0, 0},                                    // r6 = context
@@ -465,7 +608,7 @@ static i64 catch_all(int tcp, int udp) {
     static char log[4096];
     struct { u32 type, cnt; u64 insns, lic; u32 lvl, lsz; u64 lbuf; u32 kern, flags; char name[16]; u32 ifi, expect; } a; memset(&a, 0, sizeof a);
     a.type = 30; a.cnt = (u32)n; a.insns = (u64)p; a.lic = (u64)"Apache-2.0"; a.expect = 36; a.lvl = 1; a.lsz = sizeof log; a.lbuf = (u64)log;
-    int prog = (int)bpf(5, &a, sizeof a); if (prog < 0) { say(log); return prog; }
+    int prog = (int)bpf(5, &a, sizeof a); if (prog < 0) { say(log); close_(map); return prog; }
     int ns = (int)open_("/proc/self/ns/net", 0, 0); struct { u32 prog, target, type, flags; } l = {(u32)prog, (u32)ns, 36, 0}; i64 link = bpf(28, &l, sizeof l);
     close_(ns); close_(prog); close_(map); return link;
 }
@@ -518,10 +661,11 @@ static const char *net_user(void) {
     i64 e = add_route(); if (e < 0) return cat("route: ", reason(e), NULL);
     spill_text("/proc/sys/net/ipv4/icmp_echo_ignore_all", "1");
     u8 any[16] = {2, 0, 0x15, 0xb4}; int t = (int)SC(198, 2, 1 | O_CLOEXEC, 0, 0, 0), u = (int)SC(198, 2, 2 | O_CLOEXEC, 0, 0, 0); set_opt(u, 0, 20, 1); set_opt(u, 1, 8, 4 << 20);
-    if ((e = SC(200, t, any, 16, 0, 0)) < 0 || (e = SC(201, t, 4096, 0, 0, 0)) < 0 || (e = SC(200, u, any, 16, 0, 0)) < 0) return cat("sockets: ", reason(e), NULL);
-    if ((e = catch_all(t, u)) < 0) return cat("BPF: ", reason(e), NULL);
-    for (int i = 0; i < 2; i++) if (!fork_(0)) { SC(167, 1, SIGKILL, 0, 0, 0); close_(conn); conn = -1; if (i) { close_(t); udp_out(u); } close_(u); tcp_out(t); }
-    close_(t); close_(u); return NULL;
+    if ((e = SC(200, t, any, 16, 0, 0)) < 0 || (e = SC(201, t, 4096, 0, 0, 0)) < 0 || (e = SC(200, u, any, 16, 0, 0)) < 0) { close_(t); close_(u); return cat("sockets: ", reason(e), NULL); }
+    i64 link = catch_all(t, u);
+    if (link < 0) { close_(t); close_(u); return cat("BPF: ", reason(link), NULL); }
+    for (int i = 0; i < 2; i++) if (!fork_(0)) { SC(167, 1, SIGKILL, 0, 0, 0); close_(conn); conn = -1; if (i) { close_(t); close_((int)link); udp_out(u); } close_(u); tcp_out(t); }
+    close_(t); close_(u); close_((int)link); return NULL;
 }
 #define USER_DNS "nameserver 10.0.2.3\n"
 // A connection from the Mac to a port of a container, for --publish.
@@ -592,20 +736,67 @@ static void find_user(const char *spec, u32 *uid, u32 *gid, u32 *groups, int *ng
     }
     if (!g_found) refuse(125, cat("the image has no group ", g, NULL));
 }
+static void expand_glob(int from, const char *prefix, const char *rest, const char **list, int *n) {
+    while (*rest == '/') rest++;
+    if (!*rest) {
+        if (*n >= 8191) stop("COPY matches too many files");
+        list[(*n)++] = *prefix ? prefix : ".";
+        return;
+    }
+    const char *slash = chr(rest, '/');
+    char *seg = cat(rest, NULL);
+    const char *tail = NULL;
+    if (slash) { seg[slash - rest] = 0; tail = slash + 1; while (*tail == '/') tail++; if (!*tail) tail = NULL; }
+    if (!chr(seg, '*') && !chr(seg, '?') && !chr(seg, '[')) {
+        const char *next = *prefix ? cat(prefix, "/", seg, NULL) : seg;
+        int chk = open_in(from, next, O_PATH | O_NOFOLLOW);
+        if (chk < 0) return;
+        close_(chk);
+        if (!tail) { if (*n >= 8191) stop("COPY matches too many files"); list[(*n)++] = next; }
+        else expand_glob(from, next, tail, list, n);
+        return;
+    }
+    int d = open_in(from, *prefix ? prefix : ".", O_DIRECTORY);
+    if (d < 0) return;
+    char buf[4096]; i64 k;
+    while ((k = SC(61, d, buf, sizeof buf, 0, 0)) > 0) {
+        for (i64 at = 0; at < k;) {
+            struct dent *e = (struct dent *)(buf + at); at += e->len;
+            if (eq(e->name, ".") || eq(e->name, "..")) continue;
+            if (e->name[0] == '.' && seg[0] != '.') continue;
+            if (!match(seg, e->name)) continue;
+            const char *next = *prefix ? cat(prefix, "/", e->name, NULL) : cat(e->name, NULL);
+            if (!tail) {
+                if (*n >= 8191) stop("COPY matches too many files");
+                list[(*n)++] = next;
+            } else {
+                struct st st;
+                if (statat(d, e->name, &st, 0) == 0 && (st.mode & S_IFMT) == S_IFDIR) expand_glob(from, next, tail, list, n);
+            }
+        }
+    }
+    close_(d);
+}
 static void do_copy(int from) {
     const char *dst = q.dst; u64 dl = strlen(dst); struct st s; int is_dir = dl && dst[dl - 1] == '/';
-    if (q.own && *q.own) { u32 g[64]; int n = 0; const char *h; find_user(q.own, &own_uid, &own_gid, g, &n, &h); }
+    int has_own = q.own && *q.own;
+    if (has_own) {
+        u32 g[64]; int gn = 0; const char *h;
+        own_uid = 0; own_gid = 0;
+        find_user(q.own, &own_uid, &own_gid, g, &gn, &h);
+        if (!chr(q.own, ':') && own_gid == 0 && own_uid != 0 && eq(h, "/")) own_gid = own_uid;
+    }
     if (q.mode && *q.mode) own_mode = oct(q.mode);
-    // Expands a pattern in the last part of a source.
     const char **list = alloc(sizeof(char *) * 8192); int n = 0;
     for (int i = 0; i < q.ns; i++) {
         const char *p = q.src[i]; while (*p == '/') p++;
-        char *base = rchr(p, '/'); const char *pat = base ? base + 1 : p;
-        if (!chr(pat, '*') && !chr(pat, '?') && !chr(pat, '[')) { list[n++] = *p ? p : "."; continue; }
-        char *up = cat(p, NULL); if (base) up[base - p] = 0; else up = ".";
-        int d = open_in(from, up, O_DIRECTORY), was = n; char *buf = alloc(32768); i64 k;
-        while (d >= 0 && (k = SC(61, d, buf, 32768, 0, 0)) > 0) for (i64 at = 0; at < k;) { struct dent *e = (struct dent *)(buf + at); at += e->len; if (e->name[0] == '.' && pat[0] != '.') continue; if (match(pat, e->name)) { if (n >= 8191) stop("COPY matches too many files"); list[n++] = base ? cat(up, "/", e->name, NULL) : cat(e->name, NULL); } }
-        close_(d); if (n == was) stop(cat("COPY: nothing matches ", q.src[i], NULL));
+        if (!chr(p, '*') && !chr(p, '?') && !chr(p, '[')) {
+            if (n >= 8191) stop("COPY matches too many files");
+            list[n++] = *p ? p : "."; continue;
+        }
+        int was = n;
+        expand_glob(from, "", p, list, &n);
+        if (n == was) stop(cat("COPY: nothing matches ", q.src[i], NULL));
     }
     if (n > 1 && !is_dir) stop("COPY of several files needs a folder ending in / as its target");
     if (!is_dir && statat(AT_CWD, dst, &s, 0) == 0 && (s.mode & S_IFMT) == S_IFDIR) is_dir = 1;
@@ -613,24 +804,35 @@ static void do_copy(int from) {
         int f = open_in(from, list[i], O_PATH); if (f < 0) stop(cat("COPY: ", list[i], ": ", reason(f), NULL));
         statat(f, "", &s, EMPTY_PATH);
         if ((s.mode & S_IFMT) == S_IFDIR) {
-            i64 r = mkdirs(dst, 0755); if (r < 0) stop(cat("cannot make ", dst, ": ", reason(r), NULL));
+            i64 r = mkdirs_own(dst, 0755, has_own, own_uid, own_gid); if (r < 0) stop(cat("cannot make ", dst, ": ", reason(r), NULL));
             int a = open_in(from, list[i], O_DIRECTORY), b = (int)open_(dst, O_DIRECTORY, 0); if (a < 0 || b < 0) stop(cat("cannot open ", list[i], NULL));
             copy_children(a, b); close_(a); close_(b);
         } else {
             const char *b = rchr(list[i], '/'); b = b ? b + 1 : list[i]; const char *to = is_dir ? cat(dst, "/", b, NULL) : dst;
-            char *up = cat(to, NULL), *cut = rchr(up, '/'); if (cut && cut != up) { *cut = 0; i64 r = mkdirs(up, 0755); if (r < 0) stop(cat("cannot make ", up, ": ", reason(r), NULL)); }
-            // The parent through the kernel (follows links), the file itself by name.
+            char *up = cat(to, NULL), *cut = rchr(up, '/'); if (cut && cut != up) { *cut = 0; i64 r = mkdirs_own(up, 0755, has_own, own_uid, own_gid); if (r < 0) stop(cat("cannot make ", up, ": ", reason(r), NULL)); }
             int d = (int)open_(cut && cut != up ? up : "/", O_DIRECTORY, 0); char *sp = cat(list[i], NULL), *sc = rchr(sp, '/'); int sd = from;
             if (sc) { *sc = 0; sd = open_in(from, sp, O_DIRECTORY); }
             if (d < 0 || sd < 0) stop(cat("cannot open the folder of ", to, NULL));
             struct st ls; char *tail = rchr(to, '/'); tail = tail ? tail + 1 : (char *)to;
-            // A link that is named itself gives the file it points to, as in Docker.
             if (statat(sd, b, &ls, NOFOLLOW) == 0 && (ls.mode & S_IFMT) == S_IFLNK) {
-                int in = open_in(from, list[i], 0), out; if (statat(d, tail, &ls, NOFOLLOW) == 0) SC(35, d, tail, 0, 0, 0);
-                out = (int)openat_(d, tail, O_WRONLY | O_CREAT | O_CLOEXEC, 0600); static u8 bb[FRAME]; i64 k;
-                if (in < 0 || out < 0) stop(cat("cannot copy ", list[i], NULL));
-                while ((k = read_(in, bb, FRAME)) > 0) if (write_all(out, bb, k)) stop("cannot write: no space left on device");
-                SC(55, out, own_uid, own_gid, 0, 0); SC(52, out, own_mode >= 0 ? (u32)own_mode : s.mode & 07777, 0, 0, 0); close_(in); close_(out);
+                int in = open_in(from, list[i], 0);
+                if (in < 0) stop(cat("cannot copy ", list[i], ": ", reason(in), NULL));
+                struct st ts; statat(in, "", &ts, EMPTY_PATH);
+                if ((ts.mode & S_IFMT) == S_IFDIR) {
+                    close_(in);
+                    i64 r = mkdirs_own(to, 0755, has_own, own_uid, own_gid); if (r < 0) stop(cat("cannot make ", to, ": ", reason(r), NULL));
+                    int a = open_in(from, list[i], O_DIRECTORY), dstfd = (int)open_(to, O_DIRECTORY, 0);
+                    if (a < 0 || dstfd < 0) stop(cat("cannot open ", list[i], NULL));
+                    copy_children(a, dstfd); close_(a); close_(dstfd);
+                } else {
+                    if (statat(d, tail, &ls, NOFOLLOW) == 0) SC(35, d, tail, 0, 0, 0);
+                    int out = (int)openat_(d, tail, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600); static u8 bb[FRAME]; i64 k;
+                    if (out < 0) { close_(in); stop(cat("cannot copy ", list[i], ": ", reason(out), NULL)); }
+                    while ((k = read_(in, bb, FRAME)) > 0) if (write_all(out, bb, (u64)k)) stop("cannot write: no space left on device");
+                    if (k < 0) { close_(in); close_(out); SC(35, d, tail, 0, 0, 0); stop(cat("cannot copy ", list[i], ": ", reason(k), NULL)); }
+                    SC(55, out, own_uid, own_gid, 0, 0); SC(52, out, own_mode >= 0 ? (u32)own_mode : ts.mode & 07777, 0, 0, 0);
+                    close_(in); close_(out);
+                }
             } else copy_node(sd, b, d, tail);
             if (sc) close_(sd);
             close_(d);
@@ -692,48 +894,159 @@ static void __attribute__((noreturn)) run_child(int in, int out, int err, int fr
 }
 
 // ---- The parent of a container: moves its input and output, and reports how it ended ----
-static int log_fd = -1; static i64 log_n;
+static int log_fd = -1; static i64 log_n; static char *log_path;
 static void output(u8 type, const u8 *b, u32 n) {
-    if (log_fd >= 0) { if (log_n + n > LOG_MAX) { SC(46, log_fd, 0, 0, 0, 0); SC(62, log_fd, 0, 0, 0, 0); log_n = 0; } write_all(log_fd, b, n); log_n += n; } else frame(type, b, n);
+    if (log_fd >= 0) {
+        if (log_n + (i64)n > LOG_MAX) {
+            static u8 tmpb[FRAME];
+            i64 keep = LOG_MAX / 2;
+            if ((i64)n >= LOG_MAX) { b += n - LOG_MAX; n = LOG_MAX; keep = 0; }
+            else if (keep + (i64)n > LOG_MAX) keep = LOG_MAX - (i64)n;
+            if (keep > log_n) keep = log_n;
+            char *ltmp = log_path ? cat(log_path, ".tmp", NULL) : NULL;
+            int nfd = ltmp ? (int)open_(ltmp, O_RDWR | O_CREAT | O_TRUNC, 0600) : -1;
+            if (nfd >= 0) {
+                if (keep > 0) {
+                    SC(62, log_fd, log_n - keep, 0, 0, 0);
+                    i64 left = keep;
+                    while (left > 0) {
+                        i64 k = read_(log_fd, tmpb, (u64)(left > FRAME ? FRAME : left));
+                        if (k <= 0) break;
+                        write_all(nfd, tmpb, (u64)k);
+                        left -= k;
+                    }
+                    keep -= left;
+                }
+                write_all(nfd, b, n);
+                SC(38, AT_CWD, ltmp, AT_CWD, log_path, 0);
+                close_(log_fd);
+                log_fd = nfd;
+                log_n = keep + (i64)n;
+                return;
+            }
+            SC(46, log_fd, 0, 0, 0, 0); SC(62, log_fd, 0, 0, 0, 0); log_n = 0;
+        }
+        write_all(log_fd, b, n); log_n += n;
+    } else frame(type, b, n);
+}
+#define PEND_CAP (FRAME * 4)
+static i64 recv_nb(int fd, void *buf, u64 n) {
+    i64 r; do r = sc6(207, fd, (i64)buf, (i64)n, 0x40, 0, 0); while (r == -EINTR);
+    return r;
 }
 static int supervise(i64 pid, int in, int out, int err) {
-    static u8 b[FRAME], pend[FRAME]; u32 pn = 0, po = 0; int pidfd = (int)SC(434, pid, 0, 0, 0, 0), eof = 0, gone = 0, status = 0;
+    static u8 b[FRAME], pend[PEND_CAP], ctrl[FRAME];
+    u32 pn = 0, po = 0;
+    u8 in_h[5]; u32 ih = 0, want = 0, ib = 0;
+    int pidfd = (int)SC(434, pid, 0, 0, 0, 0), eof = 0, gone = 0, status = 0;
     if (in >= 0) SC(25, in, 4, O_NONBLOCK | O_RDWR, 0, 0);
     while (!gone || out >= 0 || err >= 0) {
-        struct pfd p[5] = {{pn ? -1 : conn, 1, 0}, {out, 1, 0}, {err, 1, 0}, {gone ? -1 : pidfd, 1, 0}, {pn ? in : -1, 4, 0}};
+        if (po > 0 && po == pn) pn = po = 0;
+        else if (po > 0 && ih == 5 && in_h[0] == 'I' && pn + want > PEND_CAP) { memmove(pend, pend + po, pn - po); pn -= po; po = 0; }
+        int can_read = !(ih == 5 && in_h[0] == 'I' && in >= 0 && (pn - po) + want > PEND_CAP);
+        int want_out = in >= 0 && (pn > po || (eof && q.tty));
+        struct pfd p[5] = {{conn, can_read ? 1 : 0, 0}, {out, 1, 0}, {err, 1, 0}, {gone ? -1 : pidfd, 1, 0}, {want_out ? in : -1, 4, 0}};
         i64 r = poll_(p, 5, gone ? 50 : -1);
         if (r == -EINTR) continue;
-        if (gone && r == 0) break;  // something in the background still holds the output
-        for (int i = 1; i <= 2; i++) if (p[i].rev) { int *fd = i == 1 ? &out : &err; i64 n = read_(*fd, b, FRAME); if (n > 0) output(i == 1 ? 'O' : 'e', b, (u32)n); else if (n != -EAGAIN) { if (*fd != in) close_(*fd); *fd = -1; } }
-        if (p[4].rev && pn) { i64 n = write_(in, pend + po, pn - po); if (n > 0) po += (u32)n; else if (n != -EAGAIN) { po = pn; eof = 0; if (!q.tty) close_(in); in = -1; } if (po == pn) pn = po = 0; }
-        if (!pn && eof && in >= 0) { if (q.tty) write_(in, "\4", 1); else { close_(in); in = -1; } eof = 0; }
-        if (p[0].rev && !pn && conn >= 0) {
-            u8 h[5]; u32 n = 0; i64 k = read_all(conn, h, 5); if (k == 5) memcpy(&n, h + 1, 4);
-            if (k != 5 || n > FRAME || (n && read_all(conn, pend, n) != n)) { close_(conn); conn = -1; kill_(pid, SIGKILL); continue; }
-            if (h[0] == 'I') { if (in >= 0) { pn = n; po = 0; } } else if (h[0] == 'E') { eof = 1; if (in >= 0 && !q.tty) { close_(in); in = -1; eof = 0; } }
-            else if (h[0] == 'W' && n == 4 && in >= 0) { u16 ws[4] = {0, 0, 0, 0}; memcpy(ws, pend, 4); SC(29, in, 0x5414, ws, 0, 0); }
-            else if (h[0] == 'K' && n == 1) kill_(pid, pend[0]);
+        if (gone && r == 0) break;
+        for (int i = 1; i <= 2; i++) if (p[i].rev) {
+            int *fd = i == 1 ? &out : &err;
+            i64 n = read_(*fd, b, FRAME);
+            if (n > 0) output(i == 1 ? 'O' : 'e', b, (u32)n);
+            else if (n != -EAGAIN) { if (*fd != in) close_(*fd); *fd = -1; }
+        }
+        if (p[4].rev && in >= 0) {
+            if (pn > po) {
+                i64 n = write_(in, pend + po, pn - po);
+                if (n > 0) po += (u32)n;
+                else if (n != -EAGAIN) { po = pn = 0; eof = 0; if (in != out) close_(in); in = -1; }
+                if (po == pn) pn = po = 0;
+            }
+            if (pn == po && eof && in >= 0) {
+                if (q.tty) {
+                    i64 w = write_(in, "\4", 1);
+                    if (w == 1) eof = 0;
+                    else if (w != -EAGAIN) { eof = 0; if (in != out) close_(in); in = -1; }
+                } else { if (in != out) close_(in); in = -1; eof = 0; }
+            }
+        } else if (pn == po && eof && in >= 0 && !q.tty) {
+            if (in != out) close_(in); in = -1; eof = 0;
+        }
+        if (p[0].rev && conn >= 0) {
+            if ((p[0].rev & (8 | 16)) && !(p[0].rev & 1)) { close_(conn); conn = -1; kill_(pid, SIGKILL); }
+            while (conn >= 0) {
+                if (ih < 5) {
+                    i64 k = recv_nb(conn, in_h + ih, 5 - ih);
+                    if (k == -EAGAIN) break;
+                    if (k <= 0) { close_(conn); conn = -1; kill_(pid, SIGKILL); break; }
+                    ih += (u32)k;
+                    if (ih < 5) break;
+                    memcpy(&want, in_h + 1, 4); ib = 0;
+                    if (want > FRAME) { close_(conn); conn = -1; kill_(pid, SIGKILL); break; }
+                }
+                if (in_h[0] == 'I' && in >= 0) {
+                    if (po > 0 && pn + want > PEND_CAP) { memmove(pend, pend + po, pn - po); pn -= po; po = 0; }
+                    if (pn + want > PEND_CAP) break;
+                }
+                if (ib < want) {
+                    u8 *dst = (in_h[0] == 'I' && in >= 0) ? (pend + pn + ib) : (ctrl + ib);
+                    i64 k = recv_nb(conn, dst, want - ib);
+                    if (k == -EAGAIN) break;
+                    if (k <= 0) { close_(conn); conn = -1; kill_(pid, SIGKILL); break; }
+                    ib += (u32)k;
+                    if (ib < want) break;
+                }
+                u8 ft = in_h[0]; u32 flen = want;
+                ih = 0; want = 0; ib = 0;
+                if (ft == 'I') { if (in >= 0) pn += flen; }
+                else if (ft == 'E') {
+                    eof = 1;
+                    if (pn == po && in >= 0 && !q.tty) { if (in != out) close_(in); in = -1; eof = 0; }
+                } else if (ft == 'W' && flen == 4 && in >= 0) {
+                    u16 ws[4] = {0, 0, 0, 0}; memcpy(ws, ctrl, 4); SC(29, in, 0x5414, ws, 0, 0);
+                } else if (ft == 'K' && flen == 1) {
+                    kill_(pid, ctrl[0]);
+                }
+            }
         }
         if (p[3].rev && !gone) { wait_(pid, &status, 0); gone = 1; }
     }
+    if (in >= 0) { close_(in); if (out == in) out = -1; }
+    if (out >= 0) close_(out);
+    if (err >= 0) close_(err);
     close_(pidfd);
     return (status & 127) ? 128 + (status & 127) : (status >> 8) & 255;
 }
 static void forget(const char *dir) {
-    const char *f[] = {"/pid", "/exit", "/info", "/defaults", "/log", "/resolv", "/hosts", "/hostname"};
-    for (int i = 0; i < 8; i++) unlink_(cat(dir, f[i], NULL));
+    const char *f[] = {"/pid", "/exit", "/info", "/defaults", "/log", "/log.tmp", "/resolv", "/hosts", "/hostname"};
+    for (int i = 0; i < 9; i++) unlink_(cat(dir, f[i], NULL));
     const char *d[] = {"/rw", "/root", "/from", ""}; for (int i = 0; i < 4; i++) SC(35, AT_CWD, cat(dir, d[i], NULL), 0x200, 0, 0);
+}
+static char *c_dir, *c_root, *c_rw, *c_from;
+static void cleanup_container(void) {
+    if (c_from) { SC(39, c_from, 2, 0, 0, 0); c_from = NULL; }
+    if (c_root) { SC(39, c_root, 2, 0, 0, 0); c_root = NULL; }
+    if (c_rw) { SC(39, c_rw, 2, 0, 0, 0); c_rw = NULL; }
+    if (c_dir) { forget(c_dir); c_dir = NULL; }
 }
 static void wait_net(void) {
     struct st s; for (int i = 0; i < 3000; i++) { if (!statat(AT_CWD, "/run/net-ready", &s, 0)) return; if (!statat(AT_CWD, "/run/net-failed", &s, 0)) fatal("the microVM got no network address; use --network none to run without a network"); sleep_ms(5); }
     fatal("the microVM got no network address in 15 seconds");
 }
+static const char *mounted_tags[64]; static int nmounted_tags;
 static void mount_volume(const char *v) {  // tag|name in the share|guest path|ro or rw
     char *tag = cat(v, NULL), *name = chr(tag, '|'); if (!name) fatal("bad volume"); *name++ = 0;
     char *to = chr(name, '|'); if (!to) fatal("bad volume"); *to++ = 0; char *how = rchr(to, '|'); if (!how) fatal("bad volume"); *how++ = 0;
     if (!plain_name(tag)) fatal("bad volume");
+    if (*name) check_rel_path(name);
     char *at = cat("/run/vol/", tag, NULL); mkdirs("/run/vol", 0700); mkdir_(at, 0700);
-    i64 r = mount_(tag, at, "virtiofs", 0, NULL); if (r < 0) fatal(cat("cannot mount the shared folder for ", to, ": ", reason(r), NULL));
+    int already = 0;
+    for (int i = 0; i < nmounted_tags; i++) if (eq(mounted_tags[i], tag)) { already = 1; break; }
+    if (!already) {
+        i64 r = mount_(tag, at, "virtiofs", 0, NULL);
+        if (r < 0) fatal(cat("cannot mount the shared folder for ", to, ": ", reason(r), NULL));
+        if (nmounted_tags < 64) mounted_tags[nmounted_tags++] = tag;
+    }
     if (*name) at = cat(at, "/", name, NULL);
     take_tree(at, to, eq(how, "ro"));
 }
@@ -748,11 +1061,11 @@ static void op_run(int inside) {
             for (int i = q.na; i > 0; i--) q.args[i] = q.args[i - 1];
             q.args[0] = q.name; q.na++; inside = 0; base = 1; goto start;
         }
-        if (!pid || !*pid || !statat(AT_CWD, cat(dir, "/exit", NULL), &s, 0)) fatal(cat("no running container is named ", q.name, NULL));
+        if (!pid || !*pid || !statat(AT_CWD, cat(dir, "/exit", NULL), &s, 0)) fatal(cat("no running container is named ", q.name, " (use --vm to run in the microVM)", NULL));
         const char *kinds[] = {"uts", "ipc", "net", "pid", "mnt"};
-        for (int i = 0; i < 5; i++) { ns[nns] = (int)open_(cat("/proc/", pid, "/ns/", kinds[i], NULL), 0, 0); if (ns[nns] < 0) fatal(cat("container ", q.name, " has just ended", NULL)); nns++; }
+        for (int i = 0; i < 5; i++) { ns[nns] = (int)open_(cat("/proc/", pid, "/ns/", kinds[i], NULL), 0, 0); if (ns[nns] < 0) { for (int j = 0; j < nns; j++) close_(ns[j]); fatal(cat("container ", q.name, " has just ended", NULL)); } nns++; }
         // The container's own settings first, then those of the request.
-        struct req now = q; u64 n; char *d = slurp(cat(dir, "/defaults", NULL), 1 << 20, &n); q.ne = 0; q.cwd = q.user = NULL; if (d) parse(d, n);
+        struct req now = q; u64 n; char *d = slurp(cat(dir, "/defaults", NULL), 1 << 20, &n); q.ne = 0; q.cwd = q.user = q.host = NULL; if (d) parse(d, n);
         for (int i = 0; i < now.ne; i++) set_env(now.env[i]);
         if (now.cwd) q.cwd = now.cwd;
         if (now.user) q.user = now.user;
@@ -762,25 +1075,35 @@ static void op_run(int inside) {
         mkdir_("/run/c", 0700); dir = cat("/run/c/", q.name, NULL); r = mkdir_(dir, 0700);
         if (r == -EEXIST) fatal(cat("a container named ", q.name, " already exists; remove it with: linack rm -f ", q.name, NULL));
         if (r < 0) fatal(cat("cannot make the container folder: ", reason(r), NULL));
+        c_dir = dir;
+        const char *host = q.host ? q.host : q.name; q.host = host;
         char *d = alloc(1 << 20), *p = d;
-        for (int i = -2; i < q.ne; i++) { const char *k = i == -2 ? "cwd=" : i == -1 ? "user=" : "env=", *v = i == -2 ? (q.cwd ? q.cwd : "") : i == -1 ? (q.user ? q.user : "") : q.env[i]; if ((u64)(p - d) + strlen(v) + 8 > 1 << 20) break; memcpy(p, k, strlen(k)); p += strlen(k); memcpy(p, v, strlen(v) + 1); p += strlen(v) + 1; }
+        for (int i = -3; i < q.ne; i++) {
+            const char *k = i == -3 ? "host=" : i == -2 ? "cwd=" : i == -1 ? "user=" : "env=";
+            const char *v = i == -3 ? host : i == -2 ? (q.cwd ? q.cwd : "") : i == -1 ? (q.user ? q.user : "") : q.env[i];
+            if ((u64)(p - d) + strlen(v) + 8 > 1 << 20) break;
+            memcpy(p, k, strlen(k)); p += strlen(k); memcpy(p, v, strlen(v) + 1); p += strlen(v) + 1;
+        }
         spill(cat(dir, "/defaults", NULL), d, p - d); spill_text(cat(dir, "/info", NULL), q.info ? q.info : "");
         u64 flags = NEWNS | NEWUTS | NEWIPC | (q.net && eq(q.net, "nat") ? 0 : NEWNET);
         if ((r = SC(97, flags, 0, 0, 0, 0)) < 0) fatal(cat("cannot make namespaces: ", reason(r), NULL));
         mount_(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL);
         int user = q.net && eq(q.net, "user"); if (user) { const char *bad = net_user(); if (bad) fatal(cat("cannot set up the network: ", bad, NULL)); } else if (flags & NEWNET) net_up("lo");
-        const char *host = q.host ? q.host : q.name; q.host = host; SC(161, host, strlen(host), 0, 0, 0);
+        SC(161, host, strlen(host), 0, 0, 0);
         char *rw = cat(dir, "/rw", NULL); root = cat(dir, "/root", NULL); upper = cat(rw, "/up", NULL); char *work = cat(rw, "/work", NULL);
         // Files that a container writes live in memory and may move to the swap disk: up to 90% of both together.
         u64 si[14]; memset(si, 0, sizeof si); SC(179, si, 0, 0, 0, 0); u64 unit = ((u32 *)si)[26] ? ((u32 *)si)[26] : 1, room = (si[4] * unit / 10 * 6 + si[8] * unit / 10 * 9) >> 20;
         mkdir_(rw, 0755); mkdir_(root, 0755);
         if ((r = mount_("tmpfs", rw, "tmpfs", 0, cat("mode=755,nr_inodes=4194304,size=", str((i64)room), "m", NULL))) < 0) fatal(cat("cannot mount the writable layer: ", reason(r), NULL));
+        c_rw = rw;
         mkdir_(upper, 0755); mkdir_(work, 0755);
         if ((r = mount_("overlay", root, "overlay", 0, cat(lower_of(q.layers, q.nl), ",upperdir=", upper, ",workdir=", work, NULL))) < 0) fatal(cat("cannot mount the image: ", reason(r), NULL));
+        c_root = root;
         if (q.nf) {
             char *f = cat(dir, "/from", NULL); mkdir_(f, 0755);
             r = q.nf == 1 ? mount_(q.from[0], f, NULL, MS_BIND, NULL) : mount_("overlay", f, "overlay", MS_RDONLY, lower_of(q.from, q.nf));
             if (r < 0) fatal(cat("cannot mount the source of COPY: ", reason(r), NULL));
+            c_from = f;
             from = (int)open_(f, O_PATH | O_DIRECTORY, 0);
         }
         for (int i = 0; i < q.nv; i++) mount_volume(q.vols[i]);
@@ -797,16 +1120,18 @@ start:;
     i64 pid = fork_(!inside && !base ? NEWPID | NEWNS : 0);
     if (pid < 0) fatal(cat("cannot start a process: ", reason(pid), NULL));
     if (!pid) {
+        c_dir = c_root = c_rw = c_from = NULL;
         tell = pt[1]; hear = ph[0]; close_(pt[0]); close_(ph[1]); close_(pi[1]); close_(po[0]); close_(pe[0]);
         SC(167, 1, SIGKILL, 0, 0, 0);
         if (conn >= 0) { close_(conn); conn = -1; }
-        if (inside) { if ((r = SC(268, ns[4], 0, 0, 0, 0)) < 0) refuse(125, cat("cannot join the container: ", reason(r), NULL)); }
+        if (inside) { r = SC(268, ns[4], 0, 0, 0, 0); for (int i = 0; i < nns; i++) close_(ns[i]); if (r < 0) refuse(125, cat("cannot join the container: ", reason(r), NULL)); }
         else if (!base) {
             if ((r = SC(49, root, 0, 0, 0, 0)) < 0 || (r = mount_(".", "/", NULL, MS_MOVE, NULL)) < 0 || (r = SC(51, ".", 0, 0, 0, 0)) < 0 || (r = SC(49, "/", 0, 0, 0, 0)) < 0) refuse(125, cat("cannot enter the image: ", reason(r), NULL));
             container_mounts(); place_trees();
         }
         run_child(pi[0], po[1], pe[1], from);
     }
+    for (int i = 0; i < nns; i++) close_(ns[i]);
     close_(pt[1]); close_(ph[0]); close_(pi[0]); close_(po[1]); close_(pe[1]); close_(from);
     for (int i = 0; i < ntrees; i++) close_(trees[i].fd);
     int in = pi[1], out = po[0], err = pe[0]; char c; i64 n;
@@ -814,18 +1139,21 @@ start:;
         if (c == 'P') { int m = -1, p; read_all(pt[0], &m, 4); p = (int)SC(434, pid, 0, 0, 0, 0); in = out = (int)SC(438, p, m, 0, 0, 0); err = -1; close_(p); write_(ph[1], "k", 1); if (in < 0) { kill_(pid, SIGKILL); fatal("cannot take over the terminal"); } continue; }
         char code = 125, *m = alloc(4097); read_(pt[0], &code, 1); n = read_all(pt[0], m, 4096); m[n < 0 ? 0 : n] = 0; int st; wait_(pid, &st, 0);
         frame_text('M', m); frame_exit((u8)code);
-        if (upper) { SC(39, root, 2, 0, 0, 0); SC(39, cat(dir, "/rw", NULL), 2, 0, 0, 0); forget(dir); }
+        cleanup_container();
         leave();
     }
     close_(pt[0]); close_(ph[1]);
     if (upper) spill_text(cat(dir, "/pid", NULL), str(pid));
-    if (q.detach) { log_fd = (int)open_(cat(dir, "/log", NULL), O_RDWR | O_CREAT | O_TRUNC, 0600); frame('S', "", 0); frame_exit(0); close_(conn); conn = -1; if (!q.tty) { close_(in); in = -1; } }
+    if (q.detach) { log_path = cat(dir, "/log", NULL); log_fd = (int)open_(log_path, O_RDWR | O_CREAT | O_TRUNC, 0600); frame('S', "", 0); frame_exit(0); close_(conn); conn = -1; if (!q.tty) { close_(in); in = -1; } }
     int code = supervise(pid, in, out, err);
-    if (q.export && code == 0) { int d = (int)open_(upper, O_DIRECTORY, 0); tar_begin(-1); tar_children(d, "", 1); tar_end(); }
+    if (q.export && code == 0) { int d = (int)open_(upper, O_DIRECTORY, 0); tar_begin(-1); tar_children(d, "", 1); tar_end(); close_(d); }
     if (upper) {
         if (q.detach && q.keep) spill_text(cat(dir, "/exit", NULL), str(code));
+        if (c_from) { SC(39, c_from, 2, 0, 0, 0); c_from = NULL; }
         SC(39, root, 2, 0, 0, 0); SC(39, cat(dir, "/rw", NULL), 2, 0, 0, 0);
+        c_root = c_rw = NULL;
         if (!(q.detach && q.keep)) forget(dir);
+        c_dir = NULL;
     }
     frame_exit(code); leave();
 }
@@ -899,18 +1227,22 @@ static void swap_disk(const char *dev) {
 static void ip_ioctl(int fd, i64 what, const u8 *ip) { u8 r[40]; memset(r, 0, 40); memcpy(r, "eth0", 4); r[16] = 2; memcpy(r + 20, ip, 4); SC(29, fd, what, r, 0, 0); }
 static char *dotted(const u8 *p) { return cat(str(p[0]), ".", str(p[1]), ".", str(p[2]), ".", str(p[3]), NULL); }
 struct lease { u8 ip[4], mask[4], router[4], dns[3][4], server[4]; int ndns, type; u32 secs; };
-static int dhcp_send(int fd, const u8 *mac, u8 type, const struct lease *l, int again) {
-    u8 m[300]; memset(m, 0, 300); m[0] = 1; m[1] = 1; m[2] = 6; memcpy(m + 4, "LNCK", 4); m[10] = 0x80; memcpy(m + 28, mac, 6);
+static void rand_xid(u8 xid[4], const u8 *mac) {
+    if (SC(278, xid, 4, 0, 0, 0) != 4) { u32 v = (u32)(now_ms() ^ ((u32)mac[2] << 24) ^ ((u32)mac[3] << 16) ^ ((u32)mac[4] << 8) ^ mac[5]); memcpy(xid, &v, 4); }
+}
+static int dhcp_send(int fd, const u8 *mac, const u8 *xid, u8 type, const struct lease *l, int again) {
+    u8 m[300]; memset(m, 0, 300); m[0] = 1; m[1] = 1; m[2] = 6; memcpy(m + 4, xid, 4); m[10] = 0x80; memcpy(m + 28, mac, 6);
     u8 *o = m + 236; memcpy(o, "\x63\x82\x53\x63", 4); o += 4; *o++ = 53; *o++ = 1; *o++ = type;
     if (type == 3) { *o++ = 50; *o++ = 4; memcpy(o, l->ip, 4); o += 4; if (!again) { *o++ = 54; *o++ = 4; memcpy(o, l->server, 4); o += 4; } }
     memcpy(o, "\x37\x04\x01\x03\x06\x33", 6); o += 6; *o = 255;
     u8 to[16] = {2, 0, 0, 67, 255, 255, 255, 255}; return (int)sc6(206, fd, (i64)m, 300, 0, (i64)to, 16);
 }
-static int dhcp_get(int fd, const u8 *mac, u8 type, struct lease *l, i64 ms) {
+static int dhcp_get(int fd, const u8 *mac, const u8 *xid, u8 type, struct lease *l, i64 ms) {
     static u8 m[1500]; i64 end = now_ms() + ms;
     for (i64 left; (left = end - now_ms()) > 0;) {
         struct pfd p = {fd, 1, 0}; if (poll_(&p, 1, left) <= 0) return 0;
-        i64 n = read_(fd, m, sizeof m); if (n < 244 || m[0] != 2 || memcmp(m + 4, "LNCK", 4) || memcmp(m + 28, mac, 6)) continue;
+        i64 n = read_(fd, m, sizeof m);
+        if (n < 244 || m[0] != 2 || memcmp(m + 4, xid, 4) || memcmp(m + 28, mac, 6) || memcmp(m + 236, "\x63\x82\x53\x63", 4)) continue;
         struct lease g; memset(&g, 0, sizeof g); memcpy(g.ip, m + 16, 4); memcpy(g.mask, "\xff\xff\xff", 3); g.secs = 3600;
         for (i64 i = 240; i + 1 < n && m[i] != 255; i += m[i] ? 2 + m[i + 1] : 1) {
             const u8 *v = m + i + 2; int k = m[i], len = m[i] ? m[i + 1] : 0; if (!k) continue;
@@ -923,18 +1255,42 @@ static int dhcp_get(int fd, const u8 *mac, u8 type, struct lease *l, i64 ms) {
     }
     return 0;
 }
+static void dhcp_apply(int fd, const struct lease *l) {
+    u64 mark = used;
+    ip_ioctl(fd, 0x8916, l->ip); ip_ioctl(fd, 0x891C, l->mask);
+    u8 rt[120]; memset(rt, 0, 120); rt[8] = rt[24] = rt[40] = 2; memcpy(rt + 28, l->router, 4); rt[56] = 3;
+    i64 e = SC(29, fd, 0x890B, rt, 0, 0); if (e < 0 && e != -EEXIST) say(cat("linack: default route: ", reason(e), NULL));
+    char *conf = ""; for (int i = 0; i < l->ndns; i++) conf = cat(conf, "nameserver ", dotted(l->dns[i]), "\n", NULL);
+    if (!l->ndns) conf = cat("nameserver ", dotted(l->router), "\n", NULL);
+    spill_text("/etc/resolv.conf", conf); spill_text("/run/net-tmp", dotted(l->ip)); SC(38, AT_CWD, "/run/net-tmp", AT_CWD, "/run/net-ready", 0);
+    used = mark;
+}
+static int dhcp_discover(int fd, const u8 *mac, struct lease *out, i64 budget_ms) {
+    u8 xid[4]; rand_xid(xid, mac);
+    i64 end = now_ms() + budget_ms;
+    for (i64 wait = 20; now_ms() < end; wait = wait < 500 ? wait * 2 : 500) {
+        struct lease offer, ack; memset(&offer, 0, sizeof offer);
+        dhcp_send(fd, mac, xid, 1, &offer, 0);
+        if (!dhcp_get(fd, mac, xid, 2, &offer, wait)) continue;
+        dhcp_send(fd, mac, xid, 3, &offer, 0);
+        if (dhcp_get(fd, mac, xid, 5, &ack, 1000)) { *out = ack; return 1; }
+    }
+    return 0;
+}
 static void dhcp(void) {
     signal_(SIGCHLD, 0); net_up("eth0"); int fd = (int)SC(198, 2, 2 | O_CLOEXEC, 0, 0, 0), one = 1; u8 r[40]; memset(r, 0, 40); memcpy(r, "eth0", 4); SC(29, fd, 0x8927, r, 0, 0);
     u8 mac[6], any[16] = {2, 0, 0, 68}; memcpy(mac, r + 18, 6); SC(208, fd, 1, 2, &one, 4); SC(208, fd, 1, 6, &one, 4); SC(208, fd, 1, 25, "eth0", 5); SC(200, fd, any, 16, 0, 0);
-    struct lease l; int ok = 0; i64 end = now_ms() + 12000;
-    for (i64 wait = 20; !ok && now_ms() < end; wait = wait < 500 ? wait * 2 : 500) { dhcp_send(fd, mac, 1, &l, 0); if (!dhcp_get(fd, mac, 2, &l, wait)) continue; struct lease a; dhcp_send(fd, mac, 3, &l, 0); if (dhcp_get(fd, mac, 5, &a, 1000)) { l = a; ok = 1; } }
-    if (!ok) { spill_text("/run/net-failed", ""); exit_(1); }
-    ip_ioctl(fd, 0x8916, l.ip); ip_ioctl(fd, 0x891C, l.mask);
-    u8 rt[120]; memset(rt, 0, 120); rt[8] = rt[24] = rt[40] = 2; memcpy(rt + 28, l.router, 4); rt[56] = 3; i64 e = SC(29, fd, 0x890B, rt, 0, 0); if (e < 0) say(cat("linack: default route: ", reason(e), NULL));
-    char *conf = ""; for (int i = 0; i < l.ndns; i++) conf = cat(conf, "nameserver ", dotted(l.dns[i]), "\n", NULL);
-    if (!l.ndns) conf = cat("nameserver ", dotted(l.router), "\n", NULL);
-    spill_text("/etc/resolv.conf", conf); spill_text("/run/net-tmp", dotted(l.ip)); SC(38, AT_CWD, "/run/net-tmp", AT_CWD, "/run/net-ready", 0);
-    for (;;) { u32 s = l.secs / 2; if (s < 60) s = 60; if (s > 43200) s = 43200; sleep_ms((i64)s * 1000); struct lease a; for (int i = 0; i < 5; i++) { dhcp_send(fd, mac, 3, &l, 1); if (dhcp_get(fd, mac, 5, &a, 2000)) break; } }
+    struct lease l; memset(&l, 0, sizeof l);
+    if (!dhcp_discover(fd, mac, &l, 12000)) { spill_text("/run/net-failed", ""); exit_(1); }
+    dhcp_apply(fd, &l);
+    for (;;) {
+        u32 s = l.secs / 2; if (s < 60) s = 60; if (s > 43200) s = 43200;
+        sleep_ms((i64)s * 1000);
+        struct lease a; u8 xid[4]; rand_xid(xid, mac); int renewed = 0;
+        for (int i = 0; i < 5; i++) { dhcp_send(fd, mac, xid, 3, &l, 1); if (dhcp_get(fd, mac, xid, 5, &a, 2000)) { renewed = 1; break; } }
+        if (!renewed) renewed = dhcp_discover(fd, mac, &a, 12000);
+        if (renewed) { l = a; dhcp_apply(fd, &l); }
+    }
 }
 __attribute__((used)) void agent_main(void) {
     mount_("devtmpfs", "/dev", "devtmpfs", MS_NOSUID, NULL); int c = (int)open_("/dev/hvc0", O_RDWR | O_NOCTTY, 0); if (c >= 0) for (int i = 0; i < 3; i++) SC(24, c, i, 0, 0, 0);
@@ -970,7 +1326,7 @@ static const char only_mac[] = "Linack runs its microVMs with Apple's Virtualiza
 ClackString lk_vm_info(void) { return clack_str_from_cstr("{\"supported\":false,\"rosetta\":\"notSupported\"}"); }
 ClackString lk_vm_start(ClackString config) { (void)config; return clack_str_from_cstr(only_mac); }
 int64_t lk_vm_connect(int64_t port) { (void)port; return -1; }
-int64_t lk_vm_accept(void) { for (;;) pause(); }
+int64_t lk_vm_accept(void) { return -1; }
 ClackString lk_vm_share(ClackString tag, ClackString path, int64_t ro) { (void)tag; (void)path; (void)ro; return clack_str_from_cstr(only_mac); }
 int64_t lk_vm_running(void) { return 0; }
 void lk_vm_stop(void) {}

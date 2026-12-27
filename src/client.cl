@@ -66,10 +66,10 @@ pub fn next_frame(fd: i64) -> Option<(u8, Vec<u8>)> {
     Some((h[0], b))
 }
 
-/// What to do with the streams: pass standard input on, use a terminal, write layer data to `tar`, keep the output instead of showing it.
+/// What to do with the streams: pass standard input on, use a terminal, write layer data to `tar`, keep the output instead of showing it, forward signals.
 #[derive(Clone, Default)]
 pub struct Streams {
-    pub input: bool, pub tty: bool, pub tar: i64, pub keep: bool
+    pub input: bool, pub tty: bool, pub tar: i64, pub keep: bool, pub signals: bool
 }
 
 pub struct Ended {
@@ -78,35 +78,82 @@ pub struct Ended {
 
 pub fn attend(fd: i64, how: &Streams) -> Result<Ended, String> {
     let mut output: Vec<u8> = Vec::new();
+    let (stop_r, stop_w) = match util::pipe_open() {
+        Some(p) => p, None => (-1, -1)
+    };
+    let mut in_thread: Option<std::thread::JoinHandle<i32>> = None;
     if how.input {
-        let _in = std::thread::spawn(move || {
+        let sr = stop_r;
+        in_thread = Some(std::thread::spawn(move || {
             let mut b: Vec<u8> = Vec::new();
-            while util::read_some(0, &mut b, 65536) > 0 {
-                if !util::send(fd, b'I', &b) {
+            loop {
+                let n = if sr >= 0 {
+                    util::poll_read(0, sr, &mut b, 65536)
+                } else {
+                    util::read_some(0, &mut b, 65536)
+                };
+                if n > 0 {
+                    if !util::send(fd, b'I', &b) {
+                        break;
+                    }
+                } else if n == 0 {
+                    util::send(fd, b'E', &Vec::new());
+                    break;
+                } else {
                     break;
                 }
             }
-            util::send(fd, b'E', &Vec::new());
-        });
+            0
+        }));
     } else {
         util::send(fd, b'E', &Vec::new());
     }
     if how.tty {
         util::tty_raw(true);
-        let _size = std::thread::spawn(move || {
+    }
+    let sig_fd = if how.signals || how.tty {
+        util::sig_watch(how.tty)
+    } else {
+        -1
+    };
+    let mut ctrl_thread: Option<std::thread::JoinHandle<i32>> = None;
+    if (how.tty || sig_fd >= 0) && stop_r >= 0 {
+        let is_tty = how.tty;
+        let sr = stop_r;
+        let sf = sig_fd;
+        ctrl_thread = Some(std::thread::spawn(move || {
             let mut last: (i64, i64) = (0, 0);
-            loop {
+            if is_tty {
                 let (r, c) = util::tty_size();
-                if r != last.0 || c != last.1 {
-                    let b: Vec<u8> = vec![(r & 255) as u8, (r >> 8) as u8, (c & 255) as u8, (c >> 8) as u8];
-                    if !util::send(fd, b'W', &b) {
+                let b: Vec<u8> = vec![(r & 255) as u8, (r >> 8) as u8, (c & 255) as u8, (c >> 8) as u8];
+                if !util::send(fd, b'W', &b) {
+                    return 0;
+                }
+                last = (r, c);
+            }
+            loop {
+                let ev = util::poll_event(sf, sr, if is_tty { 200 } else { -1 });
+                if ev == -2 || ev == -1 {
+                    break;
+                }
+                if ev == 2 || ev == 15 {
+                    if !util::send(fd, b'K', &vec![ev as u8]) {
                         break;
                     }
-                    last = (r, c);
                 }
-                std::time::sleep_ms(200);
+                if is_tty && (ev == 0 || ev == 28) {
+                    let (r, c) = util::tty_size();
+                    if r != last.0 || c != last.1 {
+                        let b: Vec<u8> = vec![(r & 255) as u8, (r >> 8) as u8, (c & 255) as u8, (c >> 8) as u8];
+                        if !util::send(fd, b'W', &b) {
+                            break;
+                        }
+                        last = (r, c);
+                    }
+                }
             }
-        });
+            0
+        }));
     }
     let mut said = String::new();
     let mut code: i64 = -1;
@@ -137,6 +184,17 @@ pub fn attend(fd: i64, how: &Streams) -> Result<Ended, String> {
                 code = head[0] as i64;
             } break;
         }
+    }
+    util::close_fd(stop_w);
+    if let Some(t) = in_thread {
+        let _ = t.join();
+    }
+    if let Some(t) = ctrl_thread {
+        let _ = t.join();
+    }
+    util::close_fd(stop_r);
+    if sig_fd >= 0 {
+        util::sig_unwatch();
     }
     if how.tty {
         util::tty_raw(false);

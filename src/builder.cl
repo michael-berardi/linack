@@ -16,7 +16,7 @@ use crate::vm::Session;
 
 #[derive(Clone, Debug, Default)]
 pub struct Options {
-    pub context: String, pub file: String, pub tag: String, pub platform: String, pub target: String, pub args: Vec<String>, pub no_cache: bool, pub shape: vm::Shape
+    pub context: String, pub file: String, pub tags: Vec<String>, pub platform: String, pub target: String, pub args: Vec<String>, pub no_cache: bool, pub pull: bool, pub quiet: bool, pub shape: vm::Shape
 }
 
 #[derive(Clone, Debug)]
@@ -68,7 +68,7 @@ fn split_step(text: &str, line: i64) -> Result<Step, String> {
     let mut rest = rest;
     let mut flags: Vec<String> = Vec::new();
     while (word == "FROM" || word == "COPY" || word == "ADD" || word == "RUN") && rest.starts_with("--") {
-        let (f, r) = match rest.split_once(' ') {
+        let (f, r) = match rest.split_once(|c: char| c == ' ' || c == '\t') {
             Some((a, b)) => (a.to_string(), b.trim().to_string()), None => (rest.clone(), String::new())
         };
         flags.push(f);
@@ -393,28 +393,80 @@ impl Build {
         for l in layers {
             r.add("layer", l.as_str());
         }
-        let tar = format!("{}/run/build-{}-{}.tar", util::cache_dir(), std::process::id(), util::random_id());
-        let file = match std::fs::File::create(tar.as_str()) {
-            Ok(f) => f, Err(e) => {
-                return Err(format!("cannot create {}: {}", tar, e));
+        let Some((pipe_r, pipe_w)) = util::pipe_open() else {
+            return Err("cannot open a pipe for layer export".to_string());
+        };
+        let tmp_sqfs = util::partial(format!("{}/build-{}.sqfs", util::store_dir(), std::process::id()).as_str());
+        let target_sqfs = tmp_sqfs.clone();
+        let pack_thread = std::thread::spawn(move || -> Result<(i64, u64), String> {
+            let mut l = match layer::Layer::create(target_sqfs.as_str()) {
+                Ok(l) => l,
+                Err(e) => { util::close_fd(pipe_r); return Err(e); }
+            };
+            let read = l.add_tar(pipe_r);
+            util::close_fd(pipe_r);
+            if let Err(e) = read {
+                l.abandon();
+                return Err(e);
+            }
+            let entries = l.entries;
+            let bytes = l.tar_bytes;
+            if bytes < 1024 || bytes % 512 != 0 {
+                l.abandon();
+                return Err(format!("incomplete build layer ({} bytes)", bytes));
+            }
+            if entries == 0 {
+                l.abandon();
+                return Ok((0, bytes));
+            }
+            l.finish()?;
+            Ok((entries, bytes))
+        });
+        let fd = match s.open() {
+            Ok(fd) => fd,
+            Err(e) => {
+                util::close_fd(pipe_w);
+                let _ = pack_thread.join();
+                let _ = std::fs::remove_file(tmp_sqfs.as_str());
+                return Err(e);
             }
         };
-        let fd = s.open()?;
         r.send(fd);
         let ended = attend(fd, &Streams {
-            input: false, tty: false, tar: file.as_raw_fd() as i64, keep: false
+            input: false, tty: false, tar: pipe_w, keep: self.o.quiet, signals: false
         });
+        util::close_fd(pipe_w);
         util::close_fd(fd);
-        drop(file);
+        let packed = pack_thread.join().unwrap_or(Err("layer export thread stopped".to_string()));
         let result = match ended {
             Err(e) => Err(e),
             Ok(x) => if x.code != 0 {
                 Err(format!("{} failed with exit code {}", what, x.code))
             } else {
-                store(tar.as_str())
+                match packed {
+                    Err(e) => Err(e),
+                    Ok((entries, _)) => if entries == 0 {
+                        Ok(String::new())
+                    } else {
+                        match std::crypto::sha256::file(tmp_sqfs.as_str()) {
+                            Err(e) => Err(e),
+                            Ok(id) => {
+                                let to = util::layer_path(id.as_str());
+                                if util::exists(to.as_str()) {
+                                    Ok(id)
+                                } else {
+                                    match std::fs::rename(tmp_sqfs.as_str(), to.as_str()) {
+                                        Ok(_) => Ok(id),
+                                        Err(e) => Err(format!("cannot store layer {}: {}", id, e)),
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             },
         };
-        let _ = std::fs::remove_file(tar.as_str());
+        let _ = std::fs::remove_file(tmp_sqfs.as_str());
         result
     }
 
@@ -493,22 +545,35 @@ impl Build {
         let given = self.given();
         let mut image = Image::default();
         image.platform = stage.platform.clone();
-        if let Some((_, i)) = self.done.iter().find(|d| d.0 == stage.from) {
+        let from_lower = stage.from.to_lowercase();
+        if let Some((_, i)) = self.done.iter().find(|d| d.0.to_lowercase() == from_lower) {
             image = i.clone();
         }
-        else if stage.from != "scratch" {
-            image = oci::need(stage.from.as_str(), stage.platform.as_str(), false)?;
+        else if from_lower != "scratch" {
+            image = if self.o.pull {
+                match oci::find(stage.from.as_str(), stage.platform.as_str())? {
+                    Some(i) if i.built => i,
+                    _ => oci::pull(stage.from.as_str(), stage.platform.as_str(), self.o.quiet)?,
+                }
+            } else {
+                match oci::find(stage.from.as_str(), stage.platform.as_str())? {
+                    Some(i) => i,
+                    None => oci::pull(stage.from.as_str(), stage.platform.as_str(), self.o.quiet)?,
+                }
+            };
         }
         let mut chain = format!("{} {}", image.layers.join(" "), image.platform);
         let mut args: HashMap<String, String> = HashMap::new();
         let mut shell = vec!["/bin/sh".to_string(), "-c".to_string()];
         for s in &stage.steps {
             self.step += 1;
-            eprintln!("[{}/{}] {} {}", self.step, self.steps, s.word, if s.flags.is_empty() {
-                s.rest.clone()
-            } else {
-                format!("{} {}", s.flags.join(" "), s.rest)
-            });
+            if !self.o.quiet {
+                eprintln!("[{}/{}] {} {}", self.step, self.steps, s.word, if s.flags.is_empty() {
+                    s.rest.clone()
+                } else {
+                    format!("{} {}", s.flags.join(" "), s.rest)
+                });
+            }
             let mut vars = args.clone();
             for e in &image.settings.env {
                 if let Some((k, v)) = e.split_once('=') {
@@ -530,22 +595,35 @@ impl Build {
                 "ENV" => {
                     let w = words(s.rest.as_str());
                     if !w.is_empty() && !w[0].contains("=") {
-                        let Some((k, v)) = s.rest.split_once(' ') else {
+                        let Some((k, v)) = s.rest.split_once(|c: char| c == ' ' || c == '\t') else {
                             return Err(bad("ENV needs NAME=VALUE"));
                         };
-                        set_env(&mut image.settings.env, k, expand(v.trim(), &vars).as_str());
+                        let val = expand(v.trim(), &vars);
+                        set_env(&mut image.settings.env, k, val.as_str());
+                        vars.insert(k.to_string(), val);
                     } else {
                         for x in &w {
                             let Some((k, v)) = x.split_once('=') else {
                                 return Err(bad("ENV needs NAME=VALUE"));
                             };
-                            set_env(&mut image.settings.env, k, expand(v, &vars).as_str());
+                            let val = expand(v, &vars);
+                            set_env(&mut image.settings.env, k, val.as_str());
+                            vars.insert(k.to_string(), val);
                         }
                     }
                 }
-                "LABEL" => for x in words(s.rest.as_str()) {
-                    if let Some((k, v)) = x.split_once('=') {
-                        image.settings.labels.insert(k.to_string(), expand(v, &vars));
+                "LABEL" => {
+                    let w = words(s.rest.as_str());
+                    if !w.is_empty() && !w[0].contains("=") {
+                        if let Some((k, v)) = s.rest.split_once(|c: char| c == ' ' || c == '\t') {
+                            image.settings.labels.insert(k.to_string(), expand(v.trim(), &vars));
+                        }
+                    } else {
+                        for x in &w {
+                            if let Some((k, v)) = x.split_once('=') {
+                                image.settings.labels.insert(k.to_string(), expand(v, &vars));
+                            }
+                        }
                     }
                 },
                 "EXPOSE" => for x in words(expand(s.rest.as_str(), &vars).as_str()) {
@@ -591,11 +669,20 @@ impl Build {
                     }
                 }
                 "RUN" => {
+                    let mut step_net = self.o.shape.net.clone();
                     for f in &s.flags {
                         if f.starts_with("--mount=") && f.contains("type=cache") {
                             continue;
                         }
-                        if f.starts_with("--network") || f.starts_with("--security") {
+                        if let Some(nv) = f.strip_prefix("--network=") {
+                            if nv == "none" {
+                                step_net = "none".to_string();
+                            } else if nv != "default" {
+                                return Err(bad(format!("RUN {} is not supported", f).as_str()));
+                            }
+                            continue;
+                        }
+                        if f.starts_with("--security") {
                             continue;
                         }
                         return Err(bad(format!("RUN {} is not supported", f).as_str()));
@@ -606,6 +693,9 @@ impl Build {
                     let argv = command(s.rest.as_str(), &shell);
                     let mut r = Request::new("run");
                     let mut key = format!("{}\nRUN {:?} {} {}", chain, argv, image.settings.cwd, image.settings.user);
+                    if step_net == "none" {
+                        key = format!("{} net=none", key);
+                    }
                     let mut names: Vec<String> = args.keys().map(|k| k.clone()).collect::<Vec<String>>();
                     names.sort();
                     for k in &names {
@@ -622,7 +712,7 @@ impl Build {
                     }
                     r.add("cwd", image.settings.cwd.as_str());
                     r.add("user", image.settings.user.as_str());
-                    r.add("net", self.o.shape.net.as_str());
+                    r.add("net", step_net.as_str());
                     chain = self.layer_step(&mut r, &mut image, key.as_str(), format!("line {}: RUN", s.line).as_str(), None)?;
                 }
                 "COPY" | "ADD" => {
@@ -660,8 +750,13 @@ impl Build {
                         return Err(bad("ADD of a web address or an archive is not supported; use COPY, and RUN to unpack it"));
                     }
                     if !dst.starts_with("/") {
-                        let folder = dst.ends_with("/") || dst == ".";
-                        dst = format!("{}/{}{}", image.settings.cwd.trim_end_matches('/'), dst.trim_start_matches("./").trim_matches('/').trim_end_matches("."), if folder {
+                        let folder = dst.ends_with("/") || dst == "." || dst == "./";
+                        let rel = if dst == "." || dst == "./" {
+                            String::new()
+                        } else {
+                            dst.trim_start_matches("./").trim_matches('/').to_string()
+                        };
+                        dst = format!("{}/{}{}", image.settings.cwd.trim_end_matches('/'), rel, if folder {
                             "/"
                         } else {
                             ""
@@ -679,8 +774,20 @@ impl Build {
                         r.add("from", name.as_str());
                         packed = Some((name, entries));
                     } else {
-                        let source = match self.done.iter().find(|d| d.0 == from) {
-                            Some((_, i)) => i.clone(), None => oci::need(from.as_str(), stage.platform.as_str(), false)?
+                        let from_l = from.to_lowercase();
+                        let source = match self.done.iter().find(|d| d.0.to_lowercase() == from_l) {
+                            Some((_, i)) => i.clone(),
+                            None => if self.o.pull {
+                                match oci::find(from.as_str(), stage.platform.as_str())? {
+                                    Some(i) if i.built => i,
+                                    _ => oci::pull(from.as_str(), stage.platform.as_str(), self.o.quiet)?,
+                                }
+                            } else {
+                                match oci::find(from.as_str(), stage.platform.as_str())? {
+                                    Some(i) => i,
+                                    None => oci::pull(from.as_str(), stage.platform.as_str(), self.o.quiet)?,
+                                }
+                            }
                         };
                         for l in &source.layers {
                             r.add("from", l.as_str());
@@ -711,7 +818,9 @@ impl Build {
         let hash = std::crypto::sha256::str(full.as_str());
         let id = match self.cached(hash.as_str()) {
             Some(id) => {
-                eprintln!("      cached");
+                if !self.o.quiet {
+                    eprintln!("      cached");
+                }
                 id
             }
             None => {
@@ -838,19 +947,38 @@ pub fn build(o: &Options) -> Result<Image, String> {
     for d in [util::build_dir(), util::store_dir(), format!("{}/run", util::cache_dir())] {
         util::make_dir(d.as_str())?;
     }
+    util::quiet_pipes();
     oci::sweep();
-    let name = oci::Reference::parse(if o.tag.is_empty() {
-        "linack-build:latest"
+    let mut tag_names: Vec<String> = Vec::new();
+    if o.tags.is_empty() {
+        tag_names.push(oci::Reference::parse("linack-build:latest")?.full());
     } else {
-        o.tag.as_str()
-    })?.full();
+        for t in &o.tags {
+            let full = oci::Reference::parse(t.as_str())?.full();
+            if !tag_names.contains(&full) {
+                tag_names.push(full);
+            }
+        }
+    }
     let mut b = Build {
         o: o.clone(), session: None, rules: ignore_rules(context.as_str(), o.file.as_str()), done: Vec::new(), step: 0, steps: 0
     };
     b.o.context = context;
     let given = b.given();
     let mut first: HashMap<String, String> = HashMap::new();
-    for (k, v) in [("TARGETPLATFORM", o.platform.clone()), ("TARGETOS", "linux".to_string()), ("TARGETARCH", o.platform.replace("linux/", "")), ("BUILDPLATFORM", oci::native_platform())] {
+    let target_arch = o.platform.replace("linux/", "");
+    let build_plat = oci::native_platform();
+    let build_arch = build_plat.replace("linux/", "");
+    for (k, v) in [
+        ("TARGETPLATFORM", o.platform.clone()),
+        ("TARGETOS", "linux".to_string()),
+        ("TARGETARCH", target_arch.clone()),
+        ("TARGETVARIANT", if target_arch == "arm64" { "v8".to_string() } else { String::new() }),
+        ("BUILDPLATFORM", build_plat),
+        ("BUILDOS", "linux".to_string()),
+        ("BUILDARCH", build_arch.clone()),
+        ("BUILDVARIANT", if build_arch == "arm64" { "v8".to_string() } else { String::new() }),
+    ] {
         first.insert(k.to_string(), v);
     }
     let mut stages: Vec<Stage> = Vec::new();
@@ -896,7 +1024,8 @@ pub fn build(o: &Options) -> Result<Image, String> {
     }
     let mut goal = stages.len() - 1;
     if !o.target.is_empty() {
-        goal = match stages.iter().position(|s| s.name == o.target) {
+        let tgt = o.target.to_lowercase();
+        goal = match stages.iter().position(|s| s.name.to_lowercase() == tgt) {
             Some(i) => i, None => {
                 return Err(format!("there is no stage {}", o.target));
             }
@@ -912,17 +1041,17 @@ pub fn build(o: &Options) -> Result<Image, String> {
             continue;
         }
         b.steps += stages[i].steps.len() as i64;
-        let mut wants = vec![stages[i].from.clone()];
+        let mut wants = vec![stages[i].from.to_lowercase()];
         for s in &stages[i].steps {
             for f in &s.flags {
                 if let Some(v) = f.strip_prefix("--from=") {
-                    wants.push(v.to_string());
+                    wants.push(expand(v, &first).to_lowercase());
                 }
             }
         }
         let mut j: usize = 0;
         while j < i {
-            if wants.contains(&stages[j].name) || wants.contains(&format!("{}", j)) {
+            if wants.contains(&stages[j].name.to_lowercase()) || wants.contains(&format!("{}", j)) {
                 needed[j] = true;
             } j += 1;
         }
@@ -950,11 +1079,14 @@ pub fn build(o: &Options) -> Result<Image, String> {
     if image.layers.is_empty() {
         image.layers.push(empty_layer()?);
     }
-    image.name = name;
     image.built = true;
     image.created = util::now();
     image.digest = format!("sha256:{}", std::crypto::sha256::str(format!("{} {}", image.layers.join(" "), serde_json::to_string(&image.settings).unwrap()).as_str()));
-    oci::save(&image)?;
+    for t in &tag_names {
+        image.name = t.clone();
+        oci::save(&image)?;
+    }
+    image.name = tag_names[0].clone();
     Ok(image)
 }
 

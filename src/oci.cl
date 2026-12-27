@@ -2,6 +2,7 @@
 // Images: names, records on the disk, and the client for container registries (OCI and Docker, over HTTPS).
 
 use std::collections::HashMap;
+use std::os::fd::AsRawFd;
 use std::process:: {
     Command, Stdio
 };
@@ -187,11 +188,27 @@ struct Answer {
 fn ask(url: &str, headers: &Vec<String>) -> Result<Answer, String> {
     let mut c = Command::new("curl");
     c.args(["--silent", "--show-error", "--location", "--include", "--suppress-connect-headers", "--proto", "=https", "--proto-redir", "=https", "--tlsv1.2", "--http1.1", "--retry", "3", "--connect-timeout", "20", "--max-time", "60"]);
-    for h in headers {
-        c.arg("--header").arg(h.as_str());
+    if !headers.is_empty() {
+        c.args(["-K", "-"]);
     }
     c.arg(url);
-    let o = match c.output() {
+    let out = if headers.is_empty() {
+        c.output()
+    } else {
+        c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        match c.spawn() {
+            Ok(mut child) => {
+                if let Some(sin) = child.stdin.take() {
+                    let cfg = util::curl_headers_config(headers);
+                    let _ = util::write_fd(sin.as_raw_fd() as i64, &cfg);
+                    drop(sin);
+                }
+                child.wait_with_output()
+            }
+            Err(e) => Err(e),
+        }
+    };
+    let o = match out {
         Ok(o) => o, Err(e) => {
             return Err(format!("cannot run curl: {}", e));
         }
@@ -244,7 +261,8 @@ fn connect(r: &Reference) -> Result<Registry, String> {
         if !realm.starts_with("https://") {
             return Err(format!("{} asks for a login of a kind that Linack does not have", r.registry));
         }
-        let t = ask(format!("{}?service={}&scope=repository:{}:pull", realm, quoted(challenge.as_str(), "service").replace(" ", "%20"), r.path).as_str(), &Vec::new())?;
+        let sep = if realm.contains("?") { "&" } else { "?" };
+        let t = ask(format!("{}{}service={}&scope=repository:{}:pull", realm, sep, quoted(challenge.as_str(), "service").replace(" ", "%20"), r.path).as_str(), &Vec::new())?;
         let v: Value = serde_json::from_str(t.body.as_str()).unwrap_or(Value::Null);
         let token = v["token"].as_str().unwrap_or(v["access_token"].as_str().unwrap_or("")).to_string();
         if token.is_empty() {
@@ -293,12 +311,26 @@ fn hex(digest: &str) -> Result<String, String> {
 /// The manifest for one platform out of a list of them.
 pub fn choose(index: &Value, platform: &str) -> Option<String> {
     let arch = platform.replace("linux/", "");
+    let mut fallback: Option<String> = None;
     for m in index["manifests"].as_array()? {
         if m["platform"]["os"].as_str() == Some("linux") && m["platform"]["architecture"].as_str() == Some(arch.as_str()) {
-            return m["digest"].as_str().map(|s| s.to_string());
+            let var = m["platform"]["variant"].as_str().unwrap_or("");
+            if arch == "arm64" && !var.is_empty() && var != "v8" {
+                continue;
+            }
+            if arch == "amd64" && !var.is_empty() && var != "v1" {
+                continue;
+            }
+            let d = m["digest"].as_str().map(|s| s.to_string());
+            if var == "v8" || var.is_empty() {
+                return d;
+            }
+            if fallback.is_none() {
+                fallback = d;
+            }
         }
     }
-    None
+    fallback
 }
 
 fn texts(v: &Value) -> Vec<String> {
@@ -379,14 +411,21 @@ pub fn pull(name: &str, platform: &str, quiet: bool) -> Result<Image, String> {
     let Some(config_digest) = m["config"]["digest"].as_str().map(|s| s.to_string()) else {
         return Err("the registry sent a manifest of an old kind that is not supported".to_string());
     };
-    let config_path = format!("{}/{}", util::blob_dir(), hex(config_digest.as_str())?);
-    if !util::exists(config_path.as_str()) {
-        reg.blob(config_digest.as_str(), config_path.as_str())?;
-    }
+    let config_path = util::partial(format!("{}/{}", util::blob_dir(), hex(config_digest.as_str())?).as_str());
+    reg.blob(config_digest.as_str(), config_path.as_str())?;
     let config: Value = serde_json::from_str(std::fs::read_to_string(config_path.as_str()).unwrap_or(String::new()).as_str()).unwrap_or(Value::Null);
+    let _ = std::fs::remove_file(config_path.as_str());
+    let os = config["os"].as_str().unwrap_or("").to_string();
+    if !os.is_empty() && os != "linux" {
+        return Err(format!("{} is for {}, not for linux", name, os));
+    }
     let arch = config["architecture"].as_str().unwrap_or("").to_string();
     if !arch.is_empty() && format!("linux/{}", arch) != platform {
         return Err(format!("{} is for {}, not for {}", name, arch, platform));
+    }
+    let variant = config["variant"].as_str().unwrap_or("").to_string();
+    if arch == "arm64" && !variant.is_empty() && variant != "v8" {
+        return Err(format!("{} is for {}/{}, not for {}", name, arch, variant, platform));
     }
     let mut ids: Vec<String> = Vec::new();
     let mut jobs: Vec<std::thread::JoinHandle<Result<(), String>>> = Vec::new();
@@ -404,8 +443,8 @@ pub fn pull(name: &str, platform: &str, quiet: bool) -> Result<Image, String> {
                     }
                 }
                 jobs.push(std::thread::spawn(move || fetch_layer(b, p, a, digest)));
+                ids.push(id);
             }
-            ids.push(id);
         }
     }
     for j in jobs {
@@ -499,6 +538,14 @@ pub fn collect(everything: bool) -> u64 {
     for f in util::files_in(util::store_dir().as_str()) {
         let path = format!("{}/{}", util::store_dir(), f);
         if f.starts_with("ctx-") || left_over(f.as_str()) || used.contains(&f.replace(".sqfs", "")) {
+            continue;
+        }
+        free += util::size_of(path.as_str());
+        let _ = std::fs::remove_file(path.as_str());
+    }
+    for f in util::files_in(util::blob_dir().as_str()) {
+        let path = format!("{}/{}", util::blob_dir(), f);
+        if left_over(f.as_str()) || !quiet_for(path.as_str(), 60) {
             continue;
         }
         free += util::size_of(path.as_str());
