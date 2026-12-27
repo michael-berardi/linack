@@ -388,7 +388,13 @@ is 'Node on ephemeral port' "$(curl --retry 12 --retry-delay 1 --retry-all-error
 "$L" run -d --name python -p 8080 python:3.12-alpine python -m http.server 8080 >/dev/null
 pyhost=$("$L" port python | awk '{print $3}')
 has 'Python HTTP server' "$(curl --retry 12 --retry-all-errors --retry-delay 1 --max-time 3 -fsS "http://$pyhost" 2>/dev/null)" 'Directory listing'
-is 'outbound to host publisher' "$("$L" exec python python -c "import urllib.request;print(urllib.request.urlopen('http://host.docker.internal:${host##*:}',timeout=4).read().decode())")" node-ok
+if /sbin/ping -c1 -W 2000 1.1.1.1 >/dev/null; then
+  has 'guest internet ICMP echo' "$("$L" run --rm "$I" ping -c1 -W 4 1.1.1.1)" '1 packets received'
+fi
+if curl -6 -sSf --connect-timeout 5 https://one.one.one.one/cdn-cgi/trace >/dev/null; then
+  has 'global IPv6 egress with verified TLS' "$("$L" exec python python -c 'import socket,ssl;s=socket.create_connection(("2606:4700:4700::1111",443),timeout=5);print(ssl.create_default_context().wrap_socket(s,server_hostname="one.one.one.one").version())')" TLS
+fi
+is 'outbound to host publisher'  "$("$L" exec python python -c "import urllib.request;print(urllib.request.urlopen('http://host.docker.internal:${host##*:}',timeout=4).read().decode())")" node-ok
 mkdir -p "$W/ssh"
 cat >"$W/ssh/Dockerfile" <<'D'
 FROM python:3.12-alpine

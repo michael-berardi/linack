@@ -748,29 +748,28 @@ static char *lower_of(const char **v, int n) {
 static void net_up(const char *name) { u8 ifr[40]; int fd = (int)SC(198, 2, 2, 0, 0, 0); memset(ifr, 0, 40); memcpy(ifr, name, strlen(name)); SC(29, fd, 0x8913, ifr, 0, 0); ifr[16] |= 1; SC(29, fd, 0x8914, ifr, 0, 0); close_(fd); }
 // Every address on the internet is made local to this network namespace, and a small BPF program hands each connection to one
 // socket of the agent, which passes it to the Mac over a virtio socket. The Mac then connects like any other program there, so
-// containers use whatever network it has, also through a VPN. ICMP has no such way out.
+// containers use whatever network it has, also through a VPN. Echo requests use datagram ICMP sockets on the Mac.
 #define NET_PORT 5557
 static u8 OWN[4] = {10, 0, 2, 15};
 static i64 bpf(int cmd, void *attr, u64 n) { return SC(280, cmd, attr, n, 0, 0); }
 static void set_opt(int fd, int level, int name, int v) { SC(208, fd, level, name, &v, 4); }
 struct insn { u8 code, regs; short off; int imm; };
-static i64 catch_all(int tcp, int udp) {
-    struct { u32 type, key, value, max, flags; } m = {15, 4, 4, 2, 0}; int map = (int)bpf(0, &m, sizeof m); if (map < 0) return map;
-    for (u32 k = 0; k < 2; k++) { u32 fd = (u32)(k ? udp : tcp); struct { u32 map, pad; u64 key, value, flags; } u = {(u32)map, 0, (u64)&k, (u64)&fd, 0}; i64 r = bpf(2, &u, sizeof u); if (r < 0) { close_(map); return r; } }
+static i64 catch_all(int tcp, int udp,int t6,int u6) {
+    struct { u32 type, key, value, max, flags; } m = {15, 4, 4, 4, 0}; int map = (int)bpf(0, &m, sizeof m); if (map < 0) return map;
+    for (u32 k = 0; k < 4; k++) { u32 fd = (u32)(k==3 ? u6 : k==2 ? t6 : k ? udp : tcp); struct { u32 map, pad; u64 key, value, flags; } u = {(u32)map, 0, (u64)&k, (u64)&fd, 0}; i64 r = bpf(2, &u, sizeof u); if (r < 0) { close_(map); return r; } }
     int own; memcpy(&own, OWN, 4);
     struct insn p[] = {
-        {0xbf, 0x16, 0, 0},                                    // r6 = context
-        {0x61, 0x62, 8, 0}, {0x55, 0x02, 19, 2},               // not IPv4: leave it
-        {0x61, 0x62, 40, 0}, {0xbf, 0x23, 0, 0}, {0x57, 0x03, 0, 255}, {0x15, 0x03, 15, 127},  // 127.0.0.0/8: leave it
-        {0x16, 0x02, 14, own},                                 // the container's own address: leave it
-        {0x61, 0x62, 12, 0}, {0xb7, 0x03, 0, 0}, {0x15, 0x02, 1, 6}, {0xb7, 0x03, 0, 1}, {0x63, 0x3a, -4, 0},  // 0 for TCP, 1 for UDP
-        {0x18, 0x11, 0, map}, {0, 0, 0, 0}, {0xbf, 0xa2, 0, 0}, {0x07, 0x02, 0, -4}, {0x85, 0, 0, 1},          // look up the socket
-        {0x15, 0x00, 4 + 0, 0}, {0xbf, 0x07, 0, 0}, {0xbf, 0x61, 0, 0}, {0xbf, 0x72, 0, 0}, {0xb7, 0x03, 0, 0}, {0x85, 0, 0, 124},
-        {0xbf, 0x71, 0, 0}, {0x85, 0, 0, 86}, {0xb7, 0x00, 0, 1}, {0x95, 0, 0, 0}};
-    int n = sizeof p / sizeof *p, end = n - 2;
-    // Each jump that leaves the packet alone goes to the last two instructions.
-    p[2].off = (short)(end - 3); p[6].off = (short)(end - 7); p[7].off = (short)(end - 8); p[18].off = (short)(end - 19);
-    p[0].regs = 0x16; p[1].regs = 0x62; p[3].regs = 0x62; p[4].regs = 0x23; p[8].regs = 0x62; p[12].regs = 0x3a; p[15].regs = 0xa2; p[19].regs = 0x07; p[20].regs = 0x61; p[21].regs = 0x72; p[24].regs = 0x71;
+        {0xbf,0x16,0,0}, {0x61,0x62,8,0}, {0x15,0x02,7,10}, // family 10 -> IPv6
+        {0x61,0x62,40,0}, {0xbf,0x23,0,0}, {0x57,0x03,0,255}, {0x15,0x03,0,127},
+        {0x16,0x02,0,own}, {0xb7,0x03,0,0}, {0x05,0,4,0}, // v4 keys 0/1
+        {0x61,0x62,44,0}, {0x57,0x02,0,224}, {0x55,0x02,0,32}, // global unicast 2000::/3
+        {0xb7,0x03,0,2}, // v6 keys 2/3
+        {0x61,0x62,12,0}, {0x15,0x02,1,6}, {0x07,0x03,0,1}, {0x63,0x3a,-4,0},
+        {0x18,0x11,0,map}, {0,0,0,0}, {0xbf,0xa2,0,0}, {0x07,0x02,0,-4}, {0x85,0,0,1},
+        {0x15,0x00,0,0}, {0xbf,0x07,0,0}, {0xbf,0x61,0,0}, {0xbf,0x72,0,0}, {0xb7,0x03,0,0}, {0x85,0,0,124},
+        {0xbf,0x71,0,0}, {0x85,0,0,86}, {0xb7,0x00,0,1}, {0x95,0,0,0}};
+    int n=sizeof p/sizeof *p,end=n-2;
+    p[6].off=end-7;p[7].off=end-8;p[12].off=end-13;p[23].off=end-24;
     static char log[4096];
     struct { u32 type, cnt; u64 insns, lic; u32 lvl, lsz; u64 lbuf; u32 kern, flags; char name[16]; u32 ifi, expect; } a; memset(&a, 0, sizeof a);
     a.type = 30; a.cnt = (u32)n; a.insns = (u64)p; a.lic = (u64)"Apache-2.0"; a.expect = 36; a.lvl = 1; a.lsz = sizeof log; a.lbuf = (u64)log;
@@ -855,9 +854,10 @@ static int peer_socket(const u8 *to, int kind) {
 }
 static int to_mac(u8 proto, const u8 *addr) {  // addr: struct sockaddr_in
     int fd = (int)SC(198, 40, 1 | O_CLOEXEC, 0, 0, 0); u32 a[4] = {40, NET_PORT, 2, 0}; u8 h[7] = {proto, addr[4], addr[5], addr[6], addr[7], addr[2], addr[3]};
+    if (addr[0]==10) h[0]|=64;
     int dns = addr[4] == 10 && !addr[5] && addr[6] == 2 && addr[7] == 3 && !addr[2] && addr[3] == 53;
     if (dns) h[0] |= 128;
-    if (fd < 0 || SC(203, fd, a, 16, 0, 0) < 0 || write_all(fd, h, 7) < 0 || (dns && dns_table(fd))) { close_(fd); return -1; }
+    if (fd < 0 || SC(203, fd, a, 16, 0, 0) < 0 || write_all(fd, h, 7) < 0 || (addr[0]==10 && write_all(fd,addr+8,16)) || (dns && dns_table(fd))) { close_(fd); return -1; }
     return fd;
 }
 static void one_way(int from, int to) { static u8 b[262144]; i64 n; while ((n = read_(from, b, sizeof b)) > 0) if (write_all(to, b, (u64)n) < 0) break; SC(210, to, 1, 0, 0, 0); }
@@ -949,7 +949,7 @@ static void new_syn(int nf, int ns) {
     for (int i=0; i<FLOWS; i++) {
         struct flow *x=&flows[i];
         if (!x->state) { if (!f) f=x; continue; }
-        if (!memcmp(x->tuple,ip+12,12)) {
+        if (x->state!=4 && !memcmp(x->tuple,ip+12,12)) {
             if (x->state==1) { /* drop retransmit, keep the original queued */
                 struct nfmsg drop={32,0x301,1,0,0,2,0,0,12,2,0,id}; write_(nf,&drop,32);
             }
@@ -982,27 +982,41 @@ static int transfer(struct stream *a, struct stream *b, int read_ready, int writ
     }
     return 0;
 }
-static void __attribute__((noreturn)) tcp_out(int s, int nf) {
+static void __attribute__((noreturn)) tcp_out(int s, int nf,int six) {
     signal_(SIGPIPE,1); nonblock(s); int ns=open_("/proc/self/ns/net",0,0);
     u64 mark=used;
     for (;;) {
         used=mark;
-        struct pfd p[2+2*FLOWS]={{nf,1,0},{s,1,0}}; int idx[FLOWS], count=0, timeout=-1;
+        struct pfd p[3+2*FLOWS]={{nf,1,0},{s,1,0}}; int idx[FLOWS], count=0, timeout=-1;
         for (int i=0; i<FLOWS; i++) if (flows[i].state) {
             struct flow *f=&flows[i]; idx[count]=i;
             if (f->state!=3) timeout=500;
             for (int j=0; j<2; j++) {
                 struct stream *a=&f->io[j], *b=&f->io[1-j];
-                int ev=f->state==1 ? 1 : f->state==2 ? 0 : (!a->len && !a->eof) | (b->len ? 4 : 0);
+                int ev=f->state==4 ? j : f->state==1 ? 1 : f->state==2 ? 0 : (!a->len && !a->eof) | (b->len ? 4 : 0);
                 p[2+2*count+j]=(struct pfd){ev ? a->fd : -1,ev,0};
             }
             count++;
         }
-        if (poll_(p,2+2*count,timeout)<0) continue;
+        p[2+2*count]=(struct pfd){six,1,0};
+        if (poll_(p,3+2*count,timeout)<0) continue;
+        if (p[2+2*count].rev) {
+            int c=SC(242,six,0,0,O_CLOEXEC|O_NONBLOCK,0);u8 dst[28];u32 len=28;
+            if (c>=0 && !SC(204,c,dst,&len,0,0)) for (int i=0;i<FLOWS;i++) if (!flows[i].state) {
+                int up=to_mac(6,dst);if (up<0) break;
+                nonblock(up);struct flow *f=&flows[i];f->state=4;f->until=now_ms()+31000;
+                f->io[0].fd=c;f->io[1].fd=up;c=-1;
+                for (int j=0;j<2;j++) f->io[j].eof=f->io[j].len=0;
+                break;
+            }
+            close_(c);
+        }
         for (int i=0; i<count; i++) {
             struct flow *f=&flows[idx[i]]; int a=p[2+i*2].rev, b=p[3+i*2].rev;
             if (f->state==3) {
                 if (transfer(f->io,f->io+1,a&~4,b&4) || transfer(f->io+1,f->io,b&~4,a&4) || (f->io[0].eof && f->io[1].eof)) finish_flow(f);
+            } else if (f->state==4 && b) {
+                u8 err;if (read_(f->io[1].fd,&err,1)==1 && !err) f->state=3; else finish_flow(f);
             } else if (f->state==1 && b) {
                 u8 error=1; int ok=read_(f->io[1].fd,&error,1)==1 && !error;
                 verdict(nf,f->id,ok); if (ok) f->state=2; else finish_flow(f);
@@ -1029,19 +1043,20 @@ static void __attribute__((noreturn)) tcp_out(int s, int nf) {
 }
 // One bounded UDP table per namespace, not one process per query. Replies
 // originate at the requested address via a connected transparent socket.
-struct datagram { int guest, upstream, local, dns; i64 expires; u8 tuple[12]; };
-static void __attribute__((noreturn)) udp_out(int s) {
+struct datagram { int guest, upstream, local, dns; i64 expires; u8 tuple[56]; };
+static void __attribute__((noreturn)) udp_out(int s,int six) {
     signal_(SIGPIPE,1);
     static struct datagram flows[FLOWS]; static u8 b[65538];
     int ns=open_("/proc/self/ns/net",0,0); u64 mark=used;
     for (;;) {
-        used=mark; struct pfd p[FLOWS*2+1]={{s,1,0}}; int count=0, idx[FLOWS];
+        used=mark; struct pfd p[FLOWS*2+2]={{s,1,0}}; int count=0, idx[FLOWS];
         for (int i=0; i<FLOWS; i++) if (flows[i].guest) {
             idx[count]=i;
             p[1+2*count]=(struct pfd){flows[i].guest,1,0};
             p[2+2*count]=(struct pfd){flows[i].upstream,1,0}; count++;
         }
-        if (poll_(p,1+count*2,count ? 200 : -1)<0) continue;
+        p[1+2*count]=(struct pfd){six,1,0};
+        if (poll_(p,2+count*2,count ? 200 : -1)<0) continue;
         i64 now=now_ms();
         for (int i=0; i<count; i++) {
             struct datagram *f=&flows[idx[i]];
@@ -1066,33 +1081,65 @@ static void __attribute__((noreturn)) udp_out(int s) {
         discard:
             close_(f->guest); close_(f->upstream); f->guest=0;
         }
-        if (!p[0].rev) continue;
-        u8 who[16],ctl[64],to[16]; struct {void *b; u64 n;} v={b+2,65535};
-        struct {void *name; u32 nl,p1; void *iov; u64 ni; void *ctl; u64 cl; int fl,p2;} m={who,16,0,&v,1,ctl,64,0,0};
-        i64 n=SC(212,s,&m,0,0,0); if (n<0 || m.cl<32) continue;
-        memcpy(to,ctl+16,16);
+        int v6=p[1+2*count].rev!=0,len=v6?28:16;
+        if (!p[0].rev && !v6) continue;
+        u8 who[28]={0},ctl[64],to[28]={0}; struct {void *b; u64 n;} v={b+2,65535};
+        struct {void *name; u32 nl,p1; void *iov; u64 ni; void *ctl; u64 cl; int fl,p2;} m={who,len,0,&v,1,ctl,64,0,0};
+        i64 n=SC(212,v6?six:s,&m,0,0,0); if (n<0 || m.cl<16u+len) continue;
+        memcpy(to,ctl+16,len);
         struct datagram *f=NULL;
         for (int i=0; i<FLOWS; i++) {
             if (!flows[i].guest) {if (!f) f=&flows[i]; continue;}
-            if (!memcmp(flows[i].tuple,who+2,6) && !memcmp(flows[i].tuple+6,to+2,6)) {f=&flows[i]; break;}
+            if (!memcmp(flows[i].tuple,who,28) && !memcmp(flows[i].tuple+28,to,28)) {f=&flows[i]; break;}
         }
         if (!f) continue;
         if (!f->guest) {
-            int c=SC(198,2,2|O_CLOEXEC,0,0,0); set_opt(c,1,2,1); set_opt(c,0,19,1);
-            if (SC(200,c,to,16,0,0)<0 || SC(203,c,who,16,0,0)<0) {close_(c); continue;}
-            f->local=q.networks && *q.networks && to[4]==10 && to[5]==89;
+            int c=SC(198,v6?10:2,2|O_CLOEXEC,0,0,0); set_opt(c,1,2,1); set_opt(c,v6?41:0,v6?75:19,1);
+            if (SC(200,c,to,len,0,0)<0 || SC(203,c,who,len,0,0)<0) {close_(c); continue;}
+            f->local=!v6 && q.networks && *q.networks && to[4]==10 && to[5]==89;
             f->upstream=f->local?peer_socket(to,2):to_mac(17,to);
             if (f->local && SC(268,ns,0,0,0,0)<0) exit_(1);
             if (f->upstream<0) {close_(c); continue;}
             f->guest=c; f->dns=!to[2] && to[3]==53;
-            memcpy(f->tuple,who+2,6); memcpy(f->tuple+6,to+2,6);
+            memcpy(f->tuple,who,28); memcpy(f->tuple+28,to,28);
         }
         memcpy(b,&n,2);
         if (f->local) write_(f->upstream,b+2,n); else write_all(f->upstream,b,n+2);
         f->expires=now+(f->dns?3000:60000);
     }
 }
-// Sets up the current network namespace. Its two processes end with this one.
+// Assign a private source, then route global unicast to the lookup hook.
+static int setup6(int fd) {
+    struct {u8 addr[16];u32 prefix,index;} a={{0xfd,0x42},128,1};a.addr[15]=1;
+    if (SC(29,fd,0x8916,&a,0,0)<0) return -1;
+    struct {u32 len;u16 type,flags;u32 seq,pid;u8 family,dst,src,tos,table,proto,scope,kind;u32 rflags;
+        u16 l1,t1;u32 oif;u16 l2,t2;u8 to[16];} m={sizeof m,24,0x505,1,0,10,3,0,0,255,4,0,2,0,8,4,1,20,1,{32}};
+    int n=SC(198,16,3|O_CLOEXEC,0,0,0),reply[64];
+    int rc=write_(n,&m,m.len)<0 || read_(n,reply,sizeof reply)<20 ? -1:reply[4];close_(n);return rc;
+}
+static u16 checksum(u8 *b,int n) {
+    u32 sum=0;for (int i=0;i<n;i+=2) sum+=b[i]+(i+1<n?b[i+1]*256:0);
+    while (sum>>16) sum=(sum&65535)+(sum>>16);return ~sum;
+}
+static void echo_out(void) {
+    int raw=SC(198,2,3|O_CLOEXEC,1,0,0);u8 ip[4096];
+    if (raw<0) exit_(1);
+    set_opt(raw,0,3,1);
+    for (;;) {
+        int n=read_(raw,ip,sizeof ip);if (n<0) exit_(0);
+        if (n<28 || ip[0]!=0x45 || ip[20]!=8 || ip[21] || checksum(ip+20,n-20)) continue;
+        u8 addr[16]={2};memcpy(addr+4,ip+16,4);
+        int up=to_mac(2,addr);if (up<0) continue;
+        u16 size=n-20;u8 ok=0;struct pfd p={up,1,0};
+        if (!write_all(up,&size,2) && !write_all(up,ip+20,size) && poll_(&p,1,3000)>0) read_(up,&ok,1);
+        close_(up);if (!ok) continue;
+        // Return only confirmed echo replies. Preserve the original id and payload.
+        memcpy(ip+16,ip+12,4);memcpy(ip+12,addr+4,4);memcpy(addr+4,ip+16,4);
+        ip[20]=ip[22]=ip[23]=0;u16 sum=checksum(ip+20,size);memcpy(ip+22,&sum,2);
+        sc6(206,raw,(i64)ip,n,0,(i64)addr,16);
+    }
+}
+// Sets up the current network namespace. Its workers end with this one.
 static const char *net_user(void) {
     net_up("lo"); u8 r[40]; int f = (int)SC(198, 2, 2 | O_CLOEXEC, 0, 0, 0); memset(r, 0, 40); memcpy(r, "lo:0", 4); r[16] = 2; memcpy(r + 20, OWN, 4); SC(29, f, 0x8916, r, 0, 0); memset(r + 16, 0, 24); r[16] = 2; memset(r + 20, 255, 4); SC(29, f, 0x891C, r, 0, 0); close_(f);
     i64 e = add_route(); if (e < 0) return cat("route: ", reason(e), NULL);
@@ -1102,10 +1149,13 @@ static const char *net_user(void) {
     int nf = syn_queue();
     if (nf < 0) return cat("SYN queue: ", reason(nf), NULL);
     if ((e=syn_rules(t)) < 0) return cat("SYN rules: ",reason(e),NULL);
-    i64 link = catch_all(t, u);
+    int t6=SC(198,10,1|O_CLOEXEC,0,0,0),u6=SC(198,10,2|O_CLOEXEC,0,0,0);
+    u8 any6[28]={10,0,0x15,0xb4};set_opt(t6,41,26,1);set_opt(u6,41,26,1);set_opt(u6,41,74,1);
+    if ((e=setup6(t6)) || (e=SC(200,t6,any6,28,0,0)) || (e=SC(201,t6,512,0,0,0)) || (e=SC(200,u6,any6,28,0,0))) return cat("IPv6: ",reason(e),NULL);
+    i64 link = catch_all(t, u,t6,u6);
     if (link < 0) { close_(t); close_(u); return cat("BPF: ", reason(link), NULL); }
-    for (int i = 0; i < 2; i++) if (!fork_(0)) { SC(167, 1, SIGKILL, 0, 0, 0); close_(conn); conn = -1; if (i) { close_(nf); close_(t); close_((int)link); udp_out(u); } close_(u); tcp_out(t,nf); }
-    close_(nf); close_(t); close_(u); close_((int)link); return NULL;
+    for (int i = 0; i < 3; i++) if (!fork_(0)) { SC(167, 1, SIGKILL, 0, 0, 0); close_(conn); conn = -1; if (i) { close_(nf); close_(t); close_(t6); close_((int)link); if (i==2) {close_(u);close_(u6);echo_out();} udp_out(u,u6); } close_(u);close_(u6);tcp_out(t,nf,t6); }
+    close_(t6);close_(u6);close_(nf); close_(t); close_(u); close_((int)link); return NULL;
 }
 #define USER_DNS "nameserver 10.0.2.3\n"
 // A connection from the Mac to a port of a container, for --publish.

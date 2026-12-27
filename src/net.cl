@@ -230,6 +230,8 @@ fn targets(h: &Vec<u8>) -> Vec<String> {
 
 extern "C" {
     #[axiom]
+    fn lk_echo(fd:i64,h:&Vec<u8>);
+    #[axiom]
     fn lk_relay(a:i64,b:i64,udp:i64)->i64;
 }
 fn both_ways(a:i64,b:i64) {
@@ -353,7 +355,15 @@ pub fn carry(fd: i64, sockets: &Sockets) {
         util::close_fd(fd);
         return;
     }
-    let list = targets(&h);
+    if h[0]==2 {unsafe {lk_echo(fd,&h);}util::close_fd(fd);return;}
+    let list = if h[0]&64!=0 {
+        let mut addr=Vec::new();
+        if util::read_full(fd,&mut addr,16)!=16 {util::close_fd(fd);return;}
+        let mut parts=Vec::new();
+        for i in 0..8 {parts.push(format!("{:x}",addr[i*2] as u16*256+addr[i*2+1] as u16));}
+        h[0]&=63;
+        vec![format!("[{}]:{}",parts.join(":"),h[5] as u16*256+h[6] as u16)]
+    } else {targets(&h)};
     if h[0] == 6 {
         let mut made: Option<TcpStream> = None;
         let timeout = if list.len() > 1 { Duration::from_secs(5) } else { Duration::from_secs(30) };

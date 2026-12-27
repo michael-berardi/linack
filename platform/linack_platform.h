@@ -59,6 +59,22 @@ int64_t lk_send_dgram(int64_t fd, const ClackVec *data) {
     return k < 0 ? -1 : 0;
 }
 
+// Unprivileged datagram ICMP only. Confirm the exact target, id, sequence and payload.
+void lk_echo(int64_t fd,const ClackVec *h) {
+    uint16_t size; uint8_t query[4096],reply[4200];
+    if (h->len!=7 || recv(fd,&size,2,MSG_WAITALL)!=2 || size<8 || size>sizeof query ||
+        recv(fd,query,size,MSG_WAITALL)!=size || query[0]!=8 || query[1]) return;
+    struct sockaddr_in target={.sin_family=AF_INET};memcpy(&target.sin_addr,(uint8_t *)h->data+1,4);
+    int s=socket(AF_INET,SOCK_DGRAM,IPPROTO_ICMP); if (s<0) return;
+    fcntl(s,F_SETFD,FD_CLOEXEC);struct pollfd p={s,POLLIN,0};
+    if (!connect(s,(void *)&target,sizeof target) && send(s,query,size,0)==size && poll(&p,1,2200)>0) {
+        ssize_t n=recv(s,reply,sizeof reply,0);
+        int off=n>=20 && reply[0]>>4==4 ? (reply[0]&15)*4 : 0;
+        if (n==off+size && !reply[off] && !reply[off+1] && !memcmp(query+4,reply+off+4,size-4)) lk_put(fd,(uint8_t *)"\1",1);
+    }
+    close(s);
+}
+
 // Keep stream half-close semantics without a blocked thread per direction.
 // All descriptors here belong exclusively to the relay.
 int64_t lk_relay(int64_t a, int64_t b, int64_t udp) {
