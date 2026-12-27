@@ -959,8 +959,8 @@ static void new_syn(int nf, int ns) {
     }
     if (!f) { verdict(nf,id,0); return; }
     u8 to[16]={2,0,ip[22],ip[23]}; memcpy(to+4,ip+16,4);
-    f->peer=q.networks && *q.networks && to[4]==10 && to[5]==89;
-    int upstream=f->peer ? peer_socket(to,1) : to_mac(6,to);
+    f->peer = to[4]==10 && to[5]==89;
+    int upstream = f->peer ? ((q.networks && *q.networks) ? peer_socket(to,1) : -1) : to_mac(6,to);
     if (f->peer && SC(268,ns,0,0,0,0)<0) exit_(1);
     if (upstream<0) { verdict(nf,id,0); return; }
     nonblock(upstream);
@@ -1096,8 +1096,8 @@ static void __attribute__((noreturn)) udp_out(int s,int six) {
         if (!f->guest) {
             int c=SC(198,v6?10:2,2|O_CLOEXEC,0,0,0); set_opt(c,1,2,1); set_opt(c,v6?41:0,v6?75:19,1);
             if (SC(200,c,to,len,0,0)<0 || SC(203,c,who,len,0,0)<0) {close_(c); continue;}
-            f->local=!v6 && q.networks && *q.networks && to[4]==10 && to[5]==89;
-            f->upstream=f->local?peer_socket(to,2):to_mac(17,to);
+            f->local = !v6 && to[4]==10 && to[5]==89;
+            f->upstream = f->local ? ((q.networks && *q.networks) ? peer_socket(to,2) : -1) : to_mac(17,to);
             if (f->local && SC(268,ns,0,0,0,0)<0) exit_(1);
             if (f->upstream<0) {close_(c); continue;}
             f->guest=c; f->dns=!to[2] && to[3]==53;
@@ -1128,6 +1128,7 @@ static void echo_out(void) {
     for (;;) {
         int n=read_(raw,ip,sizeof ip);if (n<0) exit_(0);
         if (n<28 || ip[0]!=0x45 || ip[20]!=8 || ip[21] || checksum(ip+20,n-20)) continue;
+        if (ip[16]==10 && ip[17]==89) continue;
         u8 addr[16]={2};memcpy(addr+4,ip+16,4);
         int up=to_mac(2,addr);if (up<0) continue;
         u16 size=n-20;u8 ok=0;struct pfd p={up,1,0};
@@ -1144,13 +1145,13 @@ static const char *net_user(void) {
     net_up("lo"); u8 r[40]; int f = (int)SC(198, 2, 2 | O_CLOEXEC, 0, 0, 0); memset(r, 0, 40); memcpy(r, "lo:0", 4); r[16] = 2; memcpy(r + 20, OWN, 4); SC(29, f, 0x8916, r, 0, 0); memset(r + 16, 0, 24); r[16] = 2; memset(r + 20, 255, 4); SC(29, f, 0x891C, r, 0, 0); close_(f);
     i64 e = add_route(); if (e < 0) return cat("route: ", reason(e), NULL);
     spill_text("/proc/sys/net/ipv4/icmp_echo_ignore_all", "1");
-    u8 any[16] = {2, 0, 0x15, 0xb4}; int t = (int)SC(198, 2, 1 | O_CLOEXEC, 0, 0, 0), u = (int)SC(198, 2, 2 | O_CLOEXEC, 0, 0, 0); set_opt(u, 0, 20, 1); set_opt(u, 1, 8, 4 << 20);
+    u8 any[16] = {2, 0, 0, 0, 127, 254, 254, 254}; int t = (int)SC(198, 2, 1 | O_CLOEXEC, 0, 0, 0), u = (int)SC(198, 2, 2 | O_CLOEXEC, 0, 0, 0); set_opt(u, 0, 20, 1); set_opt(u, 1, 8, 4 << 20);
     if ((e = SC(200, t, any, 16, 0, 0)) < 0 || (e = SC(201, t, 4096, 0, 0, 0)) < 0 || (e = SC(200, u, any, 16, 0, 0)) < 0) { close_(t); close_(u); return cat("sockets: ", reason(e), NULL); }
     int nf = syn_queue();
     if (nf < 0) return cat("SYN queue: ", reason(nf), NULL);
     if ((e=syn_rules(t)) < 0) return cat("SYN rules: ",reason(e),NULL);
     int t6=SC(198,10,1|O_CLOEXEC,0,0,0),u6=SC(198,10,2|O_CLOEXEC,0,0,0);
-    u8 any6[28]={10,0,0x15,0xb4};set_opt(t6,41,26,1);set_opt(u6,41,26,1);set_opt(u6,41,74,1);
+    u8 any6[28]={10,0,0,0, 0,0,0,0, 0xfd,0x42,0,0,0,0,0,0,0,0,0,0,0,0,0,1};set_opt(t6,41,26,1);set_opt(t6,41,78,1);set_opt(u6,41,26,1);set_opt(u6,41,78,1);set_opt(u6,41,74,1);
     if ((e=setup6(t6)) || (e=SC(200,t6,any6,28,0,0)) || (e=SC(201,t6,512,0,0,0)) || (e=SC(200,u6,any6,28,0,0))) return cat("IPv6: ",reason(e),NULL);
     i64 link = catch_all(t, u,t6,u6);
     if (link < 0) { close_(t); close_(u); return cat("BPF: ", reason(link), NULL); }
