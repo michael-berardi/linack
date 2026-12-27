@@ -232,11 +232,11 @@ extern "C" {
     #[axiom]
     fn lk_echo(fd:i64,h:&Vec<u8>);
     #[axiom]
-    fn lk_relay(a:i64,b:i64,udp:i64)->i64;
+    fn lk_relay(a:i64,b:i64,udp:i64);
 }
 fn both_ways(a:i64,b:i64) {
     unsafe { lk_relay(a,b,0); }
-    util::close_fd(a);util::close_fd(b);
+
 }
 
 fn split_host_port(to: &str) -> Option<(String, String)> {
@@ -404,8 +404,6 @@ pub fn carry(fd: i64, sockets: &Sockets) {
         return;
     }
     unsafe { lk_relay(fd,s,1); }
-    util::close_fd(s);
-    util::close_fd(fd);
 }
 
 pub struct Listener {

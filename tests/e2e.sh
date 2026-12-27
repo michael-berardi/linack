@@ -388,6 +388,15 @@ is 'Node on ephemeral port' "$(curl --retry 12 --retry-delay 1 --retry-all-error
 "$L" run -d --name python -p 8080 python:3.12-alpine python -m http.server 8080 >/dev/null
 pyhost=$("$L" port python | awk '{print $3}')
 has 'Python HTTP server' "$(curl --retry 12 --retry-all-errors --retry-delay 1 --max-time 3 -fsS "http://$pyhost" 2>/dev/null)" 'Directory listing'
+"$L" exec -i python python - "${pyhost##*:}" <<'PY'
+import socket,sys
+s=[socket.create_connection(('host.docker.internal',int(sys.argv[1])),timeout=5) for _ in range(36)]
+for c in s:
+    c.sendall(b'GET / HTTP/1.0\r\n\r\n'); c.shutdown(socket.SHUT_WR)
+    assert b'200 OK' in c.recv(1024)
+    c.close()
+PY
+is 'pooled relays serve 36 simultaneous half-closed connections' $? 0
 if /sbin/ping -c1 -W 2000 1.1.1.1 >/dev/null; then
   has 'guest internet ICMP echo' "$("$L" run --rm "$I" ping -c1 -W 4 1.1.1.1)" '1 packets received'
 fi

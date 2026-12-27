@@ -75,49 +75,104 @@ void lk_echo(int64_t fd,const ClackVec *h) {
     close(s);
 }
 
-// Keep stream half-close semantics without a blocked thread per direction.
-// All descriptors here belong exclusively to the relay.
-int64_t lk_relay(int64_t a, int64_t b, int64_t udp) {
-    struct pollfd p[2] = {{(int)a,0,0},{(int)b,0,0}};
-    uint8_t buf[2][65538]; size_t off[2]={0}, len[2]={0}; int eof[2]={0};
-    if (!udp) for (int i=0;i<2;i++) fcntl(p[i].fd,F_SETFL,fcntl(p[i].fd,F_GETFL)|O_NONBLOCK);
-    while (!eof[0] || !eof[1]) {
-        for (int i=0;i<2;i++) {
-            p[i].events=(!len[i] && !eof[i] ? POLLIN : 0) | (len[1-i] ? POLLOUT : 0);
-            p[i].fd=p[i].events ? (int)(i?b:a) : -1;
-        }
-        int ready=poll(p,2,udp?60000:-1);
-        if (ready<0 && errno==EINTR) continue;
-        if (ready<=0) break;
-        for (int i=0;i<2;i++) {
-            int src=(int)(i?b:a),dst=(int)(i?a:b);
-            if (udp && p[i].revents) {
-                if (i) {
-                    ssize_t n=recv(src,buf[i]+2,65535,0); if (n<0) return -1;
-                    buf[i][0]=(uint8_t)n; buf[i][1]=(uint8_t)(n>>8);
-                    if (lk_put(dst,buf[i],n+2)) return -1;
-                } else {
-                    uint16_t size;
-                    if (recv(src,&size,2,MSG_WAITALL)!=2 || (size && recv(src,buf[i],size,MSG_WAITALL)!=size)) return -1;
-                    if (send(dst,buf[i],size,0)!=size) return -1;
-                }
-                continue;
-            }
-            if (!(p[i].revents&~POLLOUT) || len[i] || eof[i]) continue;
-            ssize_t n=read(src,buf[i],sizeof buf[i]);
-            if (n<0 && (errno==EAGAIN || errno==EINTR)) continue;
-            if (n<0) return -1;
-            if (!n) {eof[i]=1; shutdown(dst,SHUT_WR); continue;}
-            off[i]=0; len[i]=(size_t)n;
-        }
-        for (int i=0;i<2;i++) if (len[i]) {
-            ssize_t n=write((int)(i?a:b),buf[i]+off[i],len[i]);
-            if (n<0 && (errno==EAGAIN || errno==EINTR)) continue;
+// Transfer ownership to a single poll loop after the (possibly blocking)
+// connect handshake. Only the loop touches live descriptors and buffers.
+#define LK_FLOWS 512
+struct lk_flow {
+    int fd[2],eof[2],udp; uint64_t expires;
+    size_t off[2],len[2],have;
+    uint8_t buf[2][65538];
+};
+static int lk_jobs[2]={-1,-1};
+static pthread_once_t lk_pool_once=PTHREAD_ONCE_INIT;
+static int lk_again(void) {return errno==EAGAIN || errno==EWOULDBLOCK || errno==EINTR;}
+static int lk_progress(struct lk_flow *f,struct pollfd *p,uint64_t now) {
+    if (f->udp && now>=f->expires) return -1;
+    for (int i=0;i<2;i++) {
+        if (p[i].revents&(POLLERR|POLLNVAL)) return -1;
+        if (!(p[i].revents&(POLLIN|POLLHUP)) || f->len[i] || f->eof[i]) continue;
+        uint8_t *b=f->buf[i];ssize_t n;
+        if (f->udp && !i) {
+            // A guest datagram can span any number of vsock reads. Keep the
+            // framing bytes until send succeeds, including for empty payloads.
+            size_t need=f->have<2?2:2+b[0]+256*b[1];
+            n=read(f->fd[i],b+f->have,need-f->have);
+            if (n<0 && lk_again()) continue;
             if (n<=0) return -1;
-            off[i]+=n; len[i]-=n;
+            f->have+=n;
+            if (f->have<2 || f->have!=2u+b[0]+256u*b[1]) continue;
+            n=f->have; f->have=0;
+        } else if (f->udp) {
+            n=recv(f->fd[i],b+2,65535,0);
+            if (n<0 && lk_again()) continue;
+            if (n<0) return -1;
+            b[0]=n;b[1]=n>>8;n+=2;
+        } else {
+            n=read(f->fd[i],b,sizeof f->buf[i]);
+            if (n<0 && lk_again()) continue;
+            if (n<0) return -1;
+            if (!n) {f->eof[i]=1;shutdown(f->fd[1-i],SHUT_WR);continue;}
+        }
+        f->expires=now+60; f->off[i]=0; f->len[i]=n;
+    }
+    for (int i=0;i<2;i++) if (f->len[i]) {
+        int dst=f->fd[1-i];
+        if (f->udp && !i) {
+            ssize_t n=send(dst,f->buf[i]+2,f->len[i]-2,0);
+            if (n<0 && lk_again()) continue;
+            if (n<0 || n+2!=(ssize_t)f->len[i]) return -1;
+            f->len[i]=0;continue;
+        }
+        ssize_t n=write(dst,f->buf[i]+f->off[i],f->len[i]);
+        if (n<0 && lk_again()) continue;
+        if (n<=0) return -1;
+        f->off[i]+=n;f->len[i]-=n;
+    }
+    return f->eof[0] && f->eof[1] ? -1:0;
+}
+static void *lk_poll_flows(void *arg) {
+    struct lk_flow *flows[LK_FLOWS]; struct pollfd p[1+2*LK_FLOWS]; int count=0;
+    (void)arg;
+    for (;;) {
+        p[0]=(struct pollfd){lk_jobs[0],POLLIN,0};int timeout=-1;
+        for (int j=0;j<count;j++) {
+            struct lk_flow *f=flows[j]; if (f->udp) timeout=1000;
+            for (int i=0;i<2;i++) {
+                int events=(!f->len[i]&&!f->eof[i]?POLLIN:0)|(f->len[1-i]?POLLOUT:0);
+                p[1+2*j+i]=(struct pollfd){events?f->fd[i]:-1,events,0};
+            }
+        }
+        if (poll(p,1+2*count,timeout)<0) continue;
+        struct timespec ts;clock_gettime(CLOCK_MONOTONIC,&ts);
+        for (int j=count-1;j>=0;j--) {
+            struct lk_flow *f=flows[j];
+            if (lk_progress(f,p+1+2*j,ts.tv_sec)) {
+                close(f->fd[0]);close(f->fd[1]);free(f);flows[j]=flows[--count];
+            }
+        }
+        if (p[0].revents) for (int i=0;i<64;i++) {
+            int job[3];if (read(lk_jobs[0],job,sizeof job)!=sizeof job) break;
+            struct lk_flow *f=count<LK_FLOWS?calloc(1,sizeof *f):NULL;
+            if (!f) {close(job[0]);close(job[1]);continue;}
+            f->fd[0]=job[0];f->fd[1]=job[1];f->udp=job[2];f->expires=ts.tv_sec+60;
+            flows[count++]=f;
         }
     }
-    return 0;
+    return NULL;
+}
+static void lk_pool_init(void) {
+    if (pipe(lk_jobs)) return;
+    for (int i=0;i<2;i++) {fcntl(lk_jobs[i],F_SETFD,FD_CLOEXEC);fcntl(lk_jobs[i],F_SETFL,O_NONBLOCK);}
+    pthread_t worker;
+    if (!pthread_create(&worker,NULL,lk_poll_flows,NULL)) {pthread_detach(worker);return;}
+    close(lk_jobs[0]);close(lk_jobs[1]);lk_jobs[0]=lk_jobs[1]=-1;
+}
+void lk_relay(int64_t a,int64_t b,int64_t udp) {
+    pthread_once(&lk_pool_once,lk_pool_init);
+    int job[3]={(int)a,(int)b,(int)udp};
+    if (lk_jobs[1]>=0 && fcntl(a,F_SETFL,O_NONBLOCK)==0 && fcntl(b,F_SETFL,O_NONBLOCK)==0 &&
+        write(lk_jobs[1],job,sizeof job)==sizeof job) return;
+    close(a);close(b);
 }
 
 // Per-FD striped mutexes so a slow client never stalls other connections.
