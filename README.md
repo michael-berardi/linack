@@ -1,12 +1,12 @@
 # Linack
 
-Run Linux containers on Apple silicon without a permanent daemon. Linack has its own CLI, a Compose subset and an optional local Docker API adapter. It is **not** a drop-in replacement for every Docker or Colima workflow.
+Run Linux containers on Apple silicon without a permanent daemon. Start a fresh microVM for one command or keep it warm for a test suite.
 
-One program starts a Linux VM for your command and shuts it down when the command exits. No background service is required. For a test suite, keep a VM warm with `linack start` and stop it with `linack stop`.
+Linack runs arm64 Linux programs directly in the VM and x86-64 programs through Rosetta. The native CLI includes a Dockerfile builder and a Compose subset. An optional local adapter works with the Docker CLI, Buildx and Compose. It does not implement every Docker Engine feature.
 
-Stock defaults on an Apple M5 Max (macOS 27.0.1, 4 CPUs / 2 GiB), medians of seven alternating pairs:
+On an Apple M5 Max (macOS 27.0.1), the cached Alpine image took 37.5% less space after adding compression. The median pull plus first run fell from 6.19 to 5.23 seconds. Idle guest memory rose by 10.89 MiB.
 
-| Workload (`alpine:3.20`, arm64) | Before Wave 5 | After Wave 5 |
+| Workload (`alpine:3.20`, arm64) | Before (`397190e`) | After (`c9faf11`) |
 | --- | ---: | ---: |
 | Pull + first cold run | 6.19 s | 5.23 s |
 | Warm container | 8.50 ms | 8.57 ms |
@@ -15,7 +15,7 @@ Stock defaults on an Apple M5 Max (macOS 27.0.1, 4 CPUs / 2 GiB), medians of sev
 | Cached image on disk | 8,648 KiB | 5,408 KiB |
 | Idle guest RAM used | 103.36 MiB | 114.25 MiB |
 
-[Memory, disk, methods and raw timings](docs/BENCHMARKS.md). These numbers compare two Linack builds on a shared Mac, not Docker Desktop or Colima.
+[Memory, disk, methods and raw timings](docs/BENCHMARKS.md). Medians of seven alternating pairs with the defaults (4 CPUs, 2 GiB). Both columns are Linack development builds on a shared Mac, not a comparison to Docker Desktop or Colima.
 
 ## Install
 
@@ -57,9 +57,9 @@ linack build -t app .
 linack run --rm app
 ```
 
-Independent build stages can run together. Use `linack build --ssh default .` for `RUN --mount=type=ssh` with a trusted Dockerfile. Save build layers with `--cache-to type=local,dest=DIR` and reuse them with `--cache-from type=local,src=DIR`.
+Independent stages can run in parallel. The [Dockerfile guide](docs/ARCHITECTURE.md#dockerfiles) covers SSH forwarding, secret mounts and sharing a build cache.
 
-Keep one microVM ready for many short commands or for a server:
+Keep a VM warm for a server. The published port listens only on the Mac by default:
 
 ```sh
 linack start
@@ -69,21 +69,40 @@ linack rm -f web
 linack stop
 ```
 
-Containers in one warm microVM share a Linux kernel; a cold run shares nothing. Create a shared network with `linack network create app` and run containers with `--network app --name NAME` to reach them by name, without publishing ports. Or use `linack compose up -d`, `linack compose ps`, and `linack compose down` with a Compose file.
+Containers in a warm VM share a kernel. Use a separate VM for untrusted workloads. To let containers reach each other by name without publishing ports, create a network with `linack network create app` and pass `--network app --name NAME` to each run.
 
-Use `linack login SERVER -u USER --password-stdin` for a private registry, `linack tag app SERVER/team/app:latest` and `linack push SERVER/team/app:latest` to publish. For offline use, `linack save -o app.tar app` and `linack load -i app.tar`.
+For a project with a Compose file:
 
-Use `linack run --ulimit nofile=1024:4096 --cap-drop ALL --cap-add CHOWN IMAGE` to limit open files and Linux root capabilities.
+```sh
+linack compose up -d
+linack compose ps
+linack compose down
+```
 
-`linack history IMAGE` shows recorded image instructions and stored layer sizes. `linack top NAME` lists guest processes. `linack diff NAME` shows additions, changes and deletions in the writable layer. `linack export -o root.tar NAME` streams the merged filesystem without mounted volume contents. Stop writes first for a consistent archive.
+The native Compose reader supports service dependencies, health checks, networks and volumes, but not YAML anchors or advanced extensions. See [registry and Compose commands](docs/ARCHITECTURE.md#registry-and-compose) for supported syntax and private registry setup.
 
-Detached containers without `--rm` keep their writable changes when stopped. `linack start NAME` resumes one; `linack cp` works while stopped. They also survive `linack vm stop` and `linack vm start` on a sparse 4 GiB profile disk. New disks use ext4 journaling; existing unjournaled disks are migrated safely on first start, keeping the old disk untouched until the new journaled disk is proven. Stop cleanly and back up important data. `linack vm delete NAME` destroys the profile, including its containers. Use named volumes for data and `linack commit NAME IMAGE` followed by `linack save` for a portable snapshot. The 4 GiB default layer cache can evict unused images, including locally built ones; `LINACK_MAX_CACHE_BYTES=0` disables automatic size eviction.
+## Keep your data
+
+Detached containers without `--rm` keep their writable files and logs across stops and VM shutdowns. Use `linack start NAME` to resume one and `linack cp` to copy files even while stopped. Deleting a VM profile also deletes its retained containers. Use named volumes for persistent data and back them up separately.
+
+**Upgrading:** Back up important data and stop your warm VMs before updating. Restart them with the new binary to load its guest agent. Linack copies older unjournaled profile and Linux volume disks to journaled disks on first use. It checks each copy before replacing the original.
+
+The default 4 GiB layer cache can evict unused images, including local builds. Save an image with `linack save -o app.tar app` and restore it with `linack load -i app.tar`. Set `LINACK_MAX_CACHE_BYTES=0` to disable automatic size eviction. The limit excludes volumes and BuildKit's separate cache.
 
 ## Optional Docker CLI adapter
 
-In one terminal, run `linack engine`. In another, run `export DOCKER_HOST="$(linack engine --host)"`, then try `docker run --rm alpine:3.20 echo hello`. Stop the adapter with Ctrl-C. Only trusted local clients should access this socket: they can run commands and request host mounts. It supports interactive containers, network and volume operations, `docker cp`, and BuildKit builds with unmodified `docker build`, `docker buildx build` (default `docker` driver and `docker-container` driver, including cache/secret/SSH mounts, heredocs, multi-stage, `--target`, `--platform linux/arm64,linux/amd64`, `--output`, and `--load`), and `docker compose build` / `up --build` without builder overrides. The adapter pulls `moby/buildkit:buildx-stable-1` on first use and starts it as a privileged guest container. Ctrl-C stops this worker but keeps its build cache in the `_linack_buildkit_state` volume (classic `DOCKER_BUILDKIT=0` builds remain available). Tested with Docker CLI 29.9.2, Buildx 0.38.1, Compose 5.8.1, Python Testcontainers 4.16.0 including Ryuk, and Dev Containers CLI 0.93.0. Mounting the Linack socket or `/var/run/docker.sock` through the adapter grants **full control of the Engine**, even with `:ro`. Only give it to trusted containers.
+Run `linack engine` in one terminal. In another, point the Docker CLI at its Unix socket:
 
-[All commands and limits](docs/ARCHITECTURE.md), [updates](docs/updates.md), [changes](CHANGELOG.md).
+```sh
+export DOCKER_HOST="$(linack engine --host)"
+docker run --rm alpine:3.20 echo hello
+```
+
+Use only trusted clients and Dockerfiles. Clients can request host mounts. Sharing the socket with a container grants **full control of the Engine**, even with a read-only mount.
+
+Docker builds use BuildKit by default. On first use the adapter pulls `moby/buildkit:buildx-stable-1` and starts a privileged worker **inside the VM**. Ctrl-C stops the adapter and its worker but keeps the worker's cache volume. The native builder does not need BuildKit.
+
+See [tested clients and API limits](docs/ARCHITECTURE.md#optional-docker-api-adapter), [updates](docs/updates.md) and the [changelog](CHANGELOG.md).
 
 ## Privacy
 

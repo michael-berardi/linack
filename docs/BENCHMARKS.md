@@ -1,4 +1,4 @@
-# Stock comparison: Wave 5
+# Linack 0.2.0 development benchmarks
 
 Apple M5 Max, macOS 27.0.1, 2026-12-27. Both signed Linack binaries used the defaults: 4 CPUs, 2 GiB, `user` networking and Rosetta available. This compares **Linack against Linack**, not against Docker Desktop or Colima. Other jobs shared the Mac; the one-minute load average was 23 at the start and 26 at the end. Small deltas are not reliable evidence of a speed difference.
 
@@ -45,6 +45,10 @@ after median 4709614 518277 5226958 8566 587181 137338 36016 116996 5408 2588
 
 ## Optional BuildKit cost
 
-There is no pre-wave default-driver equivalent. With a fresh profile and the worker and base images already cached, `docker build -q --no-cache -t bk-cost` with the same Dockerfile took **1,690 ms** on first use and **865 ms** median over seven further runs (865462, 771659, 889221, 808282, 881161, 899993, 710082 µs). The built container printed `build-bench` from `/out`.
+The earlier build did not support the default Buildx driver. With a fresh profile and the worker and base images already cached, `docker build -q --no-cache -t bk-cost` with the same Dockerfile took **1,690 ms** on first use and **865 ms** median over seven further runs (865462, 771659, 889221, 808282, 881161, 899993, 710082 µs). The built container printed `build-bench` from `/out`.
 
 A single snapshot one second before the first build and one second after the last showed Engine process RSS of 8,608 → 24,704 KiB, guest RAM used of 121,668 → 188,576 KiB and allocated profile and volume data of 18,972 → 59,928 KiB. This is illustrative, not an alternating comparison. The data figure excludes downloaded images, layer cache and temporary mirror files. Exiting the adapter releases the worker; its cache volume remains.
+
+## Comparing runtimes
+
+The older Colima results do not measure 0.2.0. No new cross-runtime result is reported: the shared Mac exceeded the comparison harness’s load limit. For a separate test on a quiet Mac, supply a running Docker context to `bash bench/bench.sh PATH_TO_SIGNED_LINACK DOCKER_CONTEXT`. Omit the context to measure Linack alone. The script checks both architectures before timing 11 cached `alpine:3` runs per architecture, verifies the output of `uname -m` and refuses results if the one-minute load average reaches 4 at a checkpoint. Only compare warm runtimes; Linack’s cold runs include starting a fresh VM.
