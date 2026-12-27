@@ -215,6 +215,19 @@ is "named volume" "$("$L" run --rm -v store:/data:ro "$I" cat /data/file)" held
 "$L" run -d --name retry --restart on-failure "$I" sh -c 'if [ ! -e /once ]; then touch /once; echo first; exit 1; fi; echo second' >/dev/null
 is "policy and logs follow" "$("$L" logs -f retry | xargs)" 'first second'
 "$L" rm retry >/dev/null
+"$L" run -d --name retry --restart on-failure:2 "$I" sh -c 'echo try; exit 1' >/dev/null
+is 'bounded retry count' "$("$L" logs -f retry | xargs)" 'try try try'
+"$L" rm retry >/dev/null
+"$L" run -d --name probe --health-cmd 'test -f /ready' --health-interval 100ms --health-retries 1 "$I" sleep 60 >/dev/null
+for _ in $(seq 40); do "$L" inspect probe | grep -q '"unhealthy"' && break; sleep .1; done
+has 'failure state' "$("$L" inspect probe)" '"unhealthy"'
+"$L" exec probe touch /ready
+for _ in $(seq 40); do "$L" inspect probe | grep -q '"healthy"' && break; sleep .1; done
+has 'health recovery' "$("$L" inspect probe)" '"healthy"'
+"$L" rm -f probe >/dev/null
+"$L" run -dit --name terminal "$I" sh >/dev/null
+python3 tests/terminal.py "$L" terminal; is 'interactive exec, attach and resize' $? 0
+"$L" rm -f terminal >/dev/null
 "$L" run -d --name durable -v durable-volume:/mnt "$I" sh -c 'echo run >>/count; echo log; sleep 90' >/dev/null
 "$L" run -d --name resume-me --restart always "$I" sleep 90 >/dev/null
 "$L" run -d --name stay-down --restart unless-stopped "$I" sleep 90 >/dev/null
@@ -361,6 +374,11 @@ if command -v docker >/dev/null; then
   d run -d --name api -p 9090 "$I" sh -c 'echo ready; sleep 60' >/dev/null; is 'Docker CLI detached run' $? 0
   has 'Docker CLI ps' "$(d ps)" api
   is 'Docker CLI inspect' "$(d inspect --format '{{.State.Running}}' api)" true
+  is 'Docker CLI exec stdin' "$(echo piped | d exec -i api cat)" piped
+  is 'Docker CLI run stdin' "$(echo piped | d run -i --rm "$I" cat)" piped
+  d run -dit --name terminal "$I" sh >/dev/null
+  env -u DOCKER_CONTEXT DOCKER_CONFIG="$W/docker" DOCKER_HOST="unix://$sock" python3 tests/terminal.py docker terminal; is 'Docker CLI exec, attach and resize' $? 0
+  d rm -f terminal >/dev/null
   is 'Docker CLI logs' "$(d logs api)" ready
   is 'Docker CLI exec' "$(d exec api echo exec)" exec
   d stop -t 0 api >/dev/null && d rm api >/dev/null; is 'Docker CLI stop + rm' $? 0

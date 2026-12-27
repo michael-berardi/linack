@@ -518,6 +518,8 @@ static int open_in(int root, const char *path, int flags) { u64 how[3] = {(u64)(
 // ---- Requests ----
 #define MAX_ITEMS 4096
 struct req {
+    const char *input, *execid, *interval, *timeout, *period, *retries, *maxretry;
+    const char *probe[256]; int nprobe;
     const char *credit, *dns, *since, *networks, *aliases, *hosts, *meta, *policy, *sig, *grace, *tail;
     const char *init, *readonly, *memory, *quota, *pids, *follow, *timestamps, *udp;
     const char *tmpfs[64], *binds[64], *secrets[64]; int ntmp, nbind, nsecret, groups[65], ngroups;
@@ -539,6 +541,8 @@ static void parse(char *b, u64 n) {
 #define TEXT(f) else if (eq(k, #f)) q.f = v
 #define LIST(key, f, c, max) else if (eq(k, key)) { if (q.c >= (max)) fatal("the request has too many entries: " key); q.f[q.c++] = v; }
         if (0) {} TEXT(op); TEXT(name); TEXT(cwd); TEXT(user); TEXT(internal); TEXT(net); TEXT(host); TEXT(info); TEXT(own); TEXT(mode); TEXT(dst);
+        TEXT(input); TEXT(execid); TEXT(interval); TEXT(timeout); TEXT(period); TEXT(retries); TEXT(maxretry);
+        LIST("probe",probe,nprobe,256)
         TEXT(credit); TEXT(dns); TEXT(since); TEXT(networks); TEXT(aliases); TEXT(hosts); TEXT(meta); TEXT(policy); TEXT(sig); TEXT(grace); TEXT(tail);
         TEXT(init); TEXT(readonly); TEXT(memory); TEXT(quota); TEXT(pids); TEXT(follow); TEXT(timestamps); TEXT(udp);
         else if (eq(k, "group")) { if (q.ngroups == 64) fatal("too many mount sources"); q.groups[q.ngroups++] = q.nf; }
@@ -1347,6 +1351,7 @@ static int supervise(i64 pid, int in, int out, int err) {
     u32 pn = 0, po = 0; int owe=0;
     u8 in_h[5]; u32 ih = 0, want = 0, ib = 0;
     int pidfd = (int)SC(434, pid, 0, 0, 0, 0), eof = 0, gone = 0, status = 0;
+    char *end_input=q.detach && !q.tty && in>=0 ? cat("/run/c/",q.name,"/eof",NULL) : NULL;
     if (in >= 0) SC(25, in, 4, O_NONBLOCK | O_RDWR, 0, 0);
     while (!gone || out >= 0 || err >= 0) {
         if (po > 0 && po == pn) pn = po = 0;
@@ -1355,7 +1360,8 @@ static int supervise(i64 pid, int in, int out, int err) {
         int can_read = !(ih == 5 && in_h[0] == 'I' && in >= 0 && (pn - po) + want > PEND_CAP);
         int want_out = in >= 0 && (pn > po || (eof && q.tty));
         struct pfd p[5] = {{conn, can_read ? 1 : 0, 0}, {out, 1, 0}, {err, 1, 0}, {gone ? -1 : pidfd, 1, 0}, {want_out ? in : -1, 4, 0}};
-        i64 r = poll_(p, 5, gone ? 50 : -1);
+        i64 r = poll_(p, 5, gone ? 50 : end_input ? 100 : -1);
+        if (end_input && !unlink_(end_input)) {close_(in); in=-1; end_input=NULL;}
         if (r == -EINTR) continue;
         if (gone && r == 0) break;
         for (int i = 1; i <= 2; i++) if (p[i].rev) {
@@ -1440,7 +1446,7 @@ static void forget(const char *dir) {
     int rw=open_(cat(dir,"/rw",NULL),O_DIRECTORY|O_NOFOLLOW,0);
     if (rw>=0) { discard_children(rw); close_(rw); }
     for (int i = 0; i < q.nsecret; i++) unlink_(cat(dir, "/secret", str(i), NULL));
-    const char *f[] = {"/pid", "/exit", "/info", "/defaults", "/log", "/log.tmp", "/resolv", "/hosts", "/hostname", "/ip", "/meta", "/request", "/guard", "/result", "/stop", "/restart"};
+    const char *f[] = {"/pid", "/exit", "/info", "/defaults", "/log", "/log.tmp", "/resolv", "/hosts", "/hostname", "/ip", "/meta", "/request", "/guard", "/result", "/terminal", "/eof", "/health", "/health.tmp", "/stop", "/restart"};
     for (u64 i = 0; i < sizeof f / sizeof *f; i++) unlink_(cat(dir, f[i], NULL));
     const char *d[] = {"/rw", "/root", "/from", ""}; for (int i = 0; i < 4; i++) SC(35, AT_CWD, cat(dir, d[i], NULL), 0x200, 0, 0);
 }
@@ -1623,6 +1629,52 @@ static void restore_request(const char *dir) {
     if (!q.name || !eq(now.name,q.name) || !q.detach || !q.keep || !q.nl) fatal("invalid restart request");
     q.nv=now.nv; memcpy(q.vols,now.vols,sizeof q.vols);
 }
+// The supervisor owns the PTY master / pipe, and is outside the payload's
+// PID and mount namespaces. Reopen its descriptor only from another agent.
+static char *terminal_path(void) {
+    if (q.execid && plain_name(q.execid)) return cat("/run/exec-",q.execid,NULL);
+    if (!q.name || !plain_name(q.name)) fatal("invalid container");
+    return cat("/run/c/",q.name,"/terminal",NULL);
+}
+static int terminal_input(void) {
+    char *line=slurp(terminal_path(),80,NULL);
+    if (!line || !chr(line,' ')) return -1;
+    int p=SC(434,num(line),0,0,0,0); if (p<0) return -1;
+    int fd=SC(438,p,num(chr(line,' ')+1),0,0,0); close_(p); return fd;
+}
+static void op_run(int inside);
+static void probe_state(const char *dir,const char *status,int failures) {
+    u64 mark=used;
+    char *tmp=cat(dir,"/health.tmp",NULL);
+    if (!spill_text(tmp,cat(status," ",str(failures),NULL))) SC(38,AT_CWD,tmp,AT_CWD,cat(dir,"/health",NULL),0);
+    used=mark;
+}
+static void monitor(const char *dir) {
+    SC(167,1,SIGKILL,0,0,0);
+    // Do not retain pipe ends or host sockets while the payload exits.
+    SC(436,3,~0u,0,0,0); conn=-1; log_fd=-1;
+    c_dir=c_root=c_rw=c_from=NULL;
+    i64 started=now_ms(), every=num(q.interval), timeout=num(q.timeout), period=num(q.period);
+    int failures=0, healthy=0, retries=num(q.retries);
+    for (;;) {
+        sleep_ms(every);
+        int child=fork_(0), status=-1;
+        if (!child) {
+            SC(167,1,SIGKILL,0,0,0);
+            struct req check={.op="exec",.name=q.name,.na=q.nprobe};
+            for (int i=0; i<q.nprobe; i++) check.args[i]=q.probe[i];
+            q=check; op_run(1); exit_(125);
+        }
+        if (child>0) {
+            int p=SC(434,child,0,0,0,0); struct pfd w={p,1,0};
+            if (p<0 || poll_(&w,1,timeout)<=0) kill_(child,SIGKILL);
+            wait_(child,&status,0); close_(p);
+        }
+        if (!status) {healthy=1; failures=0;}
+        else if (healthy || now_ms()-started>=period) failures++;
+        probe_state(dir,failures>=retries ? "unhealthy" : healthy ? "healthy" : "starting",failures);
+    }
+}
 static void op_run(int inside) {
     int stopped_copy=0, guard=-1;
     const char *internal=q.internal, *dst=q.dst;
@@ -1705,7 +1757,7 @@ static void op_run(int inside) {
 
     }
 start:;
-    int started = 0;
+    int started = 0, retries=0;
     if (q.detach) log_path = cat(dir, "/log", NULL);
     u64 run_mark = used;
 again:;
@@ -1752,16 +1804,31 @@ again:;
     close_(pt[0]); close_(ph[1]);
     if (upper && !stopped_copy) spill_text(cat(dir, "/pid", NULL), str(pid));
     for (int i = 0; i < q.nsecret; i++) unlink_(cat(dir, "/secret", str(i), NULL));
+    if (q.detach && !q.tty && !q.input) { close_(in); in = -1; }
+    char *term=NULL;
+    if (in>=0 && (q.detach || q.execid)) {
+        if (q.detach) unlink_(cat(dir,"/eof",NULL));
+        term=terminal_path();
+        if (spill_text(term,cat(str(SC(172,0,0,0,0,0))," ",str(in),NULL))) {kill_(pid,SIGKILL); fatal("cannot register terminal");}
+    }
+    int watcher=-1;
+    if (q.nprobe && q.detach && q.interval && q.timeout && q.period && q.retries) {
+        probe_state(dir,"starting",0);
+        watcher=fork_(0); if (!watcher) monitor(dir);
+        if (watcher<0) {kill_(pid,SIGKILL); fatal("cannot start health monitor");}
+    }
     if (q.detach && !started) { started = 1; log_fd = (int)open_(log_path, O_RDWR | O_CREAT | (resuming ? 0 : O_TRUNC), 0600); log_n=SC(62,log_fd,0,2,0,0); frame('S', "", 0); frame_exit(0); close_(conn); conn = -1; }
-    if (q.detach && !q.tty) { close_(in); in = -1; }
     int code = supervise(pid, in, out, err);
+    if (term) unlink_(term);
+    if (watcher>0) {int st; kill_(watcher,SIGKILL); wait_(watcher,&st,0);}
+    if (inside && conn<0) exit_(code);
     flush_volumes();
     if (stopped_copy) { frame_exit(code); leave(); }
     if (upper) {
         unlink_(cat(dir, "/pid", NULL));
         SC(35, AT_CWD, cat(CG "/", q.name, NULL), 0x200, 0, 0);
         struct st st; int requested = unlink_(cat(dir, "/restart", NULL)) == 0;
-        int automatic = q.policy && (eq(q.policy, "always") || eq(q.policy, "unless-stopped") || (code && eq(q.policy, "on-failure")));
+        int automatic = q.policy && (eq(q.policy, "always") || eq(q.policy, "unless-stopped") || (code && eq(q.policy, "on-failure") && (!q.maxretry || retries++<num(q.maxretry))));
         if (q.detach && (requested || automatic) && statat(AT_CWD, cat(dir, "/stop", NULL), &st, 0)) {
             if (!requested) sleep_ms(200);
             if (statat(AT_CWD,"/run/shutdown",&st,0) && statat(AT_CWD, cat(dir, "/stop", NULL), &st, 0)) goto again;
@@ -1811,7 +1878,7 @@ static int sweep(int boot, int sig) {
                 if (fd>=0) {discard_children(fd); close_(fd); SC(35,d,e->name,0x200,0,0);}
                 continue;
             }
-            unlink_(pid); unlink_(cat(dir,"/ip",NULL)); unlink_(cat(dir,"/restart",NULL));
+            unlink_(pid); unlink_(cat(dir,"/terminal",NULL)); unlink_(cat(dir,"/eof",NULL)); unlink_(cat(dir,"/ip",NULL)); unlink_(cat(dir,"/restart",NULL));
             if (statat(AT_CWD,ex,&st,0) && spill_text(ex,"137")) fatal("cannot recover container state");
         } else if (statat(AT_CWD,ex,&st,0)) {
             active++;
@@ -1855,6 +1922,8 @@ static void op_manage(void) {
         tar_begin(-1); tar_children(fd,"",1); tar_end(); close_(fd);
     } else if (eq(q.op,"pause") || eq(q.op,"unpause")) {
         if (!pid || spill_text(cat(CG "/",q.name,"/cgroup.freeze",NULL),eq(q.op,"pause")?"1":"0")) fatal("cannot change freezer state");
+    } else if (eq(q.op,"health")) {
+        char *state=slurp(cat(dir,"/health",NULL),64,NULL); if (state) frame_text('O',state);
     } else if (eq(q.op,"manual")) {
         struct st st; if (!statat(AT_CWD,cat(dir,"/stop",NULL),&st,0)) frame_text('O',"yes");
     } else if (eq(q.op, "meta")) {
@@ -1903,6 +1972,35 @@ static void op_manage(void) {
     }
     frame_exit(0); leave();
 }
+static void resize(int fd,u16 rows,u16 cols) {
+    u16 ws[4]={rows,cols,0,0};
+    if (fd<0 || SC(29,fd,0x5414,ws,0,0)<0) fatal("terminal unavailable");
+}
+static void attached_frame(int *in) {
+    u8 h[5]; static u8 data[FRAME]; u32 n;
+    if (read_all(conn,h,5)!=5) exit_(0);
+    memcpy(&n,h+1,4);
+    if (n>FRAME || read_all(conn,data,n)!=n) fatal("invalid input frame");
+    if (h[0]=='W' && n==4 && *in>=0) {u16 ws[2]; memcpy(ws,data,4); resize(*in,ws[0],ws[1]);}
+    if (h[0]=='K' && n==1) {char *p=slurp(cat("/run/c/",q.name,"/pid",NULL),24,NULL); if (p && num(p)>1) kill_(num(p),data[0]);}
+    if (h[0]=='I' && *in>=0) {
+        u32 off=0;
+        while (off<n) {
+            i64 k=write_(*in,data+off,n-off);
+            if (k>0) off+=k;
+            else if (k==-EAGAIN) {
+                struct pfd w[2]={{*in,4,0},{conn,0,0}}; poll_(w,2,-1);
+                if (w[1].rev) exit_(0);
+            } else break;
+        }
+        frame('A',"",0);
+    }
+    if (h[0]=='E' && *in>=0) {
+        if (q.tty) write_(*in,"\4",1);
+        else spill_text(cat("/run/c/",q.name,"/eof",NULL),"");
+        close_(*in); *in=-1;
+    }
+}
 static void op_logs(void) {
     if (!plain_name(q.name)) fatal("bad container name");
     char *dir = cat("/run/c/", q.name, NULL), *path = cat(dir, "/log", NULL), *ended = cat(dir, "/exit", NULL);
@@ -1917,7 +2015,12 @@ static void op_logs(void) {
         }
         SC(62, fd, pos, 0, 0, 0);
     }
+    int in=q.input ? terminal_input() : -1;
+    if (q.input && in<0) {struct st st; if (statat(AT_CWD,ended,&st,0)) fatal("stdin not open; start with -i");}
     int skip = STAMP, emit=1; char stamp[STAMP];
+    // tail=0 can start halfway through an unterminated line.
+    i64 off=SC(62,fd,0,1,0,0); u8 prev;
+    if (off>0 && SC(67,fd,&prev,1,off-1,0)==1 && prev!='\n') skip=0;
     for (;;) {
         struct st st, cur; int done = !statat(AT_CWD, ended, &st, 0);
         while ((n = read_(fd, b, FRAME)) > 0) {
@@ -1943,7 +2046,11 @@ static void op_logs(void) {
         if (!statat(fd, "", &cur, EMPTY_PATH) && cur.ino != st.ino) {
             close_(fd); fd = (int)open_(path, 0, 0); SC(62, fd, LOG_MAX/2, 0, 0, 0);
         }
-        struct pfd p = {conn, 0, 0}; if (poll_(&p, 1, 100) > 0) break;
+        struct pfd p = {conn, in>=0 ? 1 : 0, 0};
+        if (poll_(&p,1,in>=0 ? 10 : 100)>0) {
+            if (!(p.rev&1)) break;
+            attached_frame(&in);
+        }
     }
     frame_exit(0); leave();
 }
@@ -1970,8 +2077,9 @@ static void serve(void) {
     if (eq(q.op, "exec")) op_run(1);
     if (eq(q.op, "list")) op_list();
     if (eq(q.op, "remove")) op_remove();
+    if (eq(q.op,"resize")) {resize(terminal_input(),q.rows,q.cols); frame_exit(0); leave();}
     if (eq(q.op, "logs")) op_logs();
-    if (eq(q.op,"manual") || eq(q.op,"commit") || eq(q.op,"pause") || eq(q.op,"unpause") || eq(q.op, "meta") || eq(q.op, "stats") || eq(q.op, "signal") || eq(q.op, "restart")) op_manage();
+    if (eq(q.op,"health") || eq(q.op,"manual") || eq(q.op,"commit") || eq(q.op,"pause") || eq(q.op,"unpause") || eq(q.op, "meta") || eq(q.op, "stats") || eq(q.op, "signal") || eq(q.op, "restart")) op_manage();
     if (eq(q.op, "wait")) op_wait();
     if (eq(q.op, "dial")) op_dial();
     fatal("unknown operation");

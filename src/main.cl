@@ -42,7 +42,7 @@ Containers
   stop [-t SECONDS] NAME               stop a running container, otherwise the named VM
   kill [-s SIGNAL] NAME                send a signal (default KILL)
   start NAME                           start an exited detached container
-  attach NAME                          follow new detached output (no stdin)
+  attach NAME                          attach to detached output and open stdin
   pause NAME, unpause NAME             freeze or resume a container
   commit NAME IMAGE                    save writable changes as an image
   restart [-t SECONDS] NAME            restart a detached container
@@ -360,9 +360,34 @@ fn mount_options(text: &str) -> std::collections::HashMap<String,String> {
     out
 }
 
+fn configure_health(a:&Args,cfg:&mut Value,r:&mut Request,detach:bool)->Result<(),String> {
+    if a.has("--no-healthcheck","--no-healthcheck") {cfg["Healthcheck"]=json!({"Test":["NONE"]});return Ok(());}
+    if let Some(cmd)=a.get("--health-cmd","--health-cmd") {cfg["Healthcheck"]["Test"]=json!(["CMD-SHELL",cmd]);}
+    if let Some(raw)=a.get("--health-test","--health-test") {cfg["Healthcheck"]["Test"]=serde_json::from_str(raw.as_str()).map_err(|_|"invalid health test".to_string())?;}
+    if cfg["Healthcheck"]["Test"].is_null() {return Ok(());}
+    let hc=&mut cfg["Healthcheck"];
+    let mut test:Vec<String>=serde_json::from_value(hc["Test"].clone()).map_err(|_|"invalid health test".to_string())?;
+    if test.len()==1 && test[0]=="NONE" {return Ok(());}
+    if test.len()<2 {return Err("healthcheck needs a command".to_string());}
+    let kind=test.remove(0);
+    if kind=="CMD-SHELL" {test=row(&["/bin/sh","-c",test.join(" ").as_str()]);}
+    else if kind!="CMD" {return Err("invalid healthcheck type".to_string());}
+    if !detach {return Ok(());}
+    for x in test {r.add("probe",x.as_str());}
+    for (opt,k,field) in [("--health-interval","Interval","interval"),("--health-timeout","Timeout","timeout"),("--health-start-period","StartPeriod","period")] {
+        if let Some(v)=a.get(opt,opt) {hc[k]=json!(builder::duration_ns(v.as_str())?);}
+        let mut ms=hc[k].as_u64().unwrap_or(0)/1000000;
+        if ms==0 && k!="StartPeriod" {ms=30000;}
+        r.add(field,format!("{}",ms).as_str());
+    }
+    let retries=if let Some(v)=a.get("--health-retries","--health-retries") {v.parse::<i64>().unwrap_or(0)} else {hc["Retries"].as_i64().unwrap_or(3)};
+    if retries<1 || retries>2147483647 {return Err("invalid health retries".to_string());}
+    hc["Retries"]=json!(retries); r.add("retries",format!("{}",retries).as_str()); Ok(())
+}
+
 fn run(args: &[String]) -> Result<i32, String> {
-    let a = Args::parse(args, &["-i", "--interactive", "-t", "--tty", "-d", "--detach", "--rm", "--cold", "--init", "--privileged", "--read-only"],
-    &["-v", "--volume", "-e", "--env", "--env-file", "-w", "--workdir", "-u", "--user", "--name", "--platform", "--network", "--net", "--cpus", "--cpu", "-m", "--memory", "--entrypoint", "-h", "--hostname", "--pull", "--profile", "-p", "--publish", "--network-alias", "--tmpfs", "--add-host", "--restart", "--pids-limit", "--mount", "--label", "-l", "--dns", "--shm-size"], false)?;
+    let a = Args::parse(args, &["-i", "--interactive", "-t", "--tty", "-d", "--detach", "--rm", "--cold", "--init", "--privileged", "--read-only", "--no-healthcheck"],
+    &["-v", "--volume", "-e", "--env", "--env-file", "-w", "--workdir", "-u", "--user", "--name", "--platform", "--network", "--net", "--cpus", "--cpu", "-m", "--memory", "--entrypoint", "-h", "--hostname", "--pull", "--profile", "-p", "--publish", "--network-alias", "--tmpfs", "--add-host", "--restart", "--pids-limit", "--mount", "--label", "-l", "--dns", "--shm-size", "--health-cmd", "--health-test", "--health-retries", "--health-interval", "--health-timeout", "--health-start-period"], false)?;
     if a.rest.is_empty() {
         return Err("run needs an image, for example: linack run alpine:3.20 uname -a".to_string());
     }
@@ -481,7 +506,12 @@ fn run(args: &[String]) -> Result<i32, String> {
 
     let host = a.get("--hostname", "-h").unwrap_or(name.clone());
     if !util::plain_name(host.as_str()) { return Err("invalid hostname".to_string()); }
-    let policy = a.get("--restart", "--restart").unwrap_or("no".to_string());
+    let spec=a.get("--restart","--restart").unwrap_or("no".to_string());
+    let (policy,count)=spec.split_once(':').unwrap_or((spec.as_str(),"0"));
+    let retries=count.parse::<i32>().unwrap_or(-1);
+    if retries<0 || (spec.contains(":") && policy!="on-failure") || (policy!="no" && a.has("--rm","--rm")) {return Err("invalid restart policy or conflict with --rm".to_string());}
+    if retries>0 {r.add("maxretry",count);}
+    let policy=policy.to_string();
     if !["no", "always", "on-failure", "unless-stopped"].contains(&policy.as_str()) || (policy != "no" && !detach) {
         return Err("--restart requires -d and no, always, on-failure or unless-stopped".to_string());
     }
@@ -545,13 +575,15 @@ fn run(args: &[String]) -> Result<i32, String> {
         cfg["Labels"][k]=json!(val);
     }
     cfg["Tty"]=json!(streams.tty);
+    cfg["OpenStdin"]=json!(streams.input); r.flag("input",streams.input);
+    configure_health(&a,&mut cfg,&mut r,detach)?;
     cfg["Image"] = json!(a.rest[0]); cfg["Hostname"] = json!(host);
     cfg["User"] = json!(a.get("--user", "-u").unwrap_or(image.settings.user.clone()));
     cfg["WorkingDir"] = json!(a.get("--workdir", "-w").unwrap_or(image.settings.cwd.clone()));
     cfg["Env"] = json!(env); cfg["Cmd"] = json!(cmd);
     if let Some(ep) = a.get("--entrypoint", "--entrypoint") { cfg["Entrypoint"] = json!([ep]); }
     let mut meta = json!({"Id":util::random_id(), "Name":name, "Image":image.digest, "Config":cfg, "Mounts":mounts, "Architecture":image.platform.replace("linux/", ""), "Layers": image.layers,
-        "NetworkSettings":{"Networks":netmap,"Ports":{}}, "RunArgs":restart, "HostConfig":{"RestartPolicy":{"Name":policy},"ReadonlyRootfs":a.has("--read-only", "--read-only")}});
+        "NetworkSettings":{"Networks":netmap,"Ports":{}}, "RunArgs":restart, "HostConfig":{"RestartPolicy":{"Name":policy,"MaximumRetryCount":retries},"ReadonlyRootfs":a.has("--read-only", "--read-only")}});
     let profile = profile_of(&a);
     let named = a.get("--profile", "--profile").is_some();
     if a.has("--cold", "--cold") && (detach || named) {
@@ -948,6 +980,19 @@ fn rm(args: &[String]) -> Result<i32, String> {
     oci::collect(false);
     if !errors.is_empty() { return Err(errors.join("; ")); }
     Ok(0)
+}
+
+fn attach(args:&[String])->Result<i32,String> {
+    let a=Args::parse(args,&["--no-stdin"],&["--profile"],true)?;
+    if a.rest.len()!=1 {return Err("attach needs a running container".to_string());}
+    let s=session_of(profile_of(&a).as_str())?; let n=a.rest[0].as_str();
+    let v=metadata(&s,n)?;
+    let input=!a.has("--no-stdin","--no-stdin") && v["Config"]["OpenStdin"].as_bool()==Some(true);
+    let tty=input && v["Config"]["Tty"].as_bool()==Some(true);
+    let mut r=Request::new("logs");r.add("name",n);r.flag("follow",true);r.add("tail","0");r.flag("input",input);r.flag("tty",tty);
+    let fd=s.open()?;r.send(fd);
+    let e=attend(fd,&Streams{input:input,tty:tty && std::io::stdin().is_terminal(),signals:input,tar:-1,keep:false});
+    util::close_fd(fd);Ok(e?.code)
 }
 
 fn logs(args: &[String]) -> Result<i32, String> {
@@ -1626,6 +1671,11 @@ fn manage(op: &str, args: &[String]) -> Result<i32, String> {
         let mut v = metadata(&s, n.as_str())?;
         if op == "inspect" {
             v["State"] = json!({"Status": if running { "running" } else { "exited" }, "Running": running, "ExitCode": c[1].strip_prefix("exited ").unwrap_or("0").parse::<i64>().unwrap_or(0)});
+            if v["Config"]["Healthcheck"].is_object() {
+                let mut r=Request::new("health"); r.add("name",n.as_str());
+                let status=String::from_utf8_lossy(&simple(&s,&r,true)?.output).to_string();
+                if let Some((health,count))=status.split_once(' ') {v["State"]["Health"]=json!({"Status":health,"FailingStreak":count.parse::<i64>().unwrap_or(0)});}
+            }
             v.as_object_mut().unwrap().remove("RunArgs"); out.push(v); continue;
         }
         if op == "port" {
@@ -1745,7 +1795,7 @@ fn command(name: &str, rest: &[String]) -> Result<i32, String> {
             start(rest)
         },
         "commit" => commit(rest),
-        "attach" => { let mut a=row(&["--follow","--tail","0"]); for x in rest {a.push(x.clone());} logs(&a) },
+        "attach" => attach(rest),
         "stop" => {
             let a = Args::parse(rest, &["--all", "-a", "-f", "--force"], &["--profile", "--time", "-t", "--timeout", "--signal", "-s"], true)?;
             if !a.has("-a", "--all") && !a.rest.is_empty() {

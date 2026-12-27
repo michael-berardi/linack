@@ -189,6 +189,15 @@ impl Project {
         for (key, opt) in [("hostname","--hostname"),("user","--user"),("working_dir","--workdir"),("restart","--restart"),("shm_size","--shm-size"),("mem_limit","--memory"),("cpus","--cpus"),("pids_limit","--pids-limit"),("platform","--platform")] {
             if let Some(v) = svc[key].as_str() { flag(&mut args,opt,v); }
         }
+        let hc=&svc["healthcheck"];
+        if truth(&hc["disable"]) {args.push("--no-healthcheck".to_string());}
+        else if hc.is_object() {
+            if let Some(cmd)=hc["test"].as_str() {flag(&mut args,"--health-cmd",cmd);}
+            else if hc["test"].is_array() {flag(&mut args,"--health-test",hc["test"].to_string().as_str());}
+            for (k,opt) in [("interval","--health-interval"),("timeout","--health-timeout"),("retries","--health-retries"),("start_period","--health-start-period")] {
+                if let Some(v)=hc[k].as_str() {flag(&mut args,opt,v);}
+            }
+        }
         if truth(&svc["read_only"]) { args.push("--read-only".to_string()); }
         if truth(&svc["init"]) { args.push("--init".to_string()); }
         for f in strings(&svc["env_file"]) { flag(&mut args,"--env-file",absolute(self.dir.as_str(),f.as_str()).as_str()); }

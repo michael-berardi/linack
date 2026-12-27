@@ -63,6 +63,13 @@ fn run_args(name:&str,c:&Value)->Result<Vec<String>,String> {
     for (key,flag) in [("WorkingDir","-w"),("User","-u"),("Hostname","--hostname")] {
         if !text(&c[key]).is_empty() {append(&mut args,flag,text(&c[key]));}
     }
+    if yes(&c["OpenStdin"]) {args.push("-i".to_string());}
+    let hc=&c["Healthcheck"];
+    if hc["Test"].is_array() {append(&mut args,"--health-test",hc["Test"].to_string().as_str());}
+    for (k,opt) in [("Interval","--health-interval"),("Timeout","--health-timeout"),("StartPeriod","--health-start-period"),("Retries","--health-retries")] {
+        let value=hc[k].as_i64().unwrap_or(0);
+        if value>0 {append(&mut args,opt,format!("{}{}",value,if k=="Retries" {""} else {"ns"}).as_str());}
+    }
     if yes(&c["Tty"]) {args.push("-t".to_string());}
     if yes(&h["ReadonlyRootfs"]) {args.push("--read-only".to_string());}
     if yes(&h["Init"]) {args.push("--init".to_string());}
@@ -80,7 +87,10 @@ fn run_args(name:&str,c:&Value)->Result<Vec<String>,String> {
     if cpus>0 {append(&mut args,"--cpus",format!("{}",cpus as f64/1000000000.0).as_str());}
     let pids=h["PidsLimit"].as_i64().unwrap_or(0);
     if pids>0 {append(&mut args,"--pids-limit",format!("{}",pids).as_str());}
-    if !text(&h["RestartPolicy"]["Name"]).is_empty() {append(&mut args,"--restart",text(&h["RestartPolicy"]["Name"]));}
+    let policy=text(&h["RestartPolicy"]["Name"]);
+    let max=h["RestartPolicy"]["MaximumRetryCount"].as_i64().unwrap_or(0);
+    if max>0 {append(&mut args,"--restart",format!("{}:{}",policy,max).as_str());}
+    else if !policy.is_empty() {append(&mut args,"--restart",policy);}
     if let Some(map)=h["PortBindings"].as_object() {for (key,list) in map {if let Some(bindings)=list.as_array() {for b in bindings {
         let ip=text(&b["HostIp"]); let port=text(&b["HostPort"]);
         let spec=if port=="" || port=="0" {key.clone()} else {format!("{}:{}:{}",if ip.is_empty(){"127.0.0.1"}else{ip},port,key)};
@@ -103,15 +113,30 @@ fn stream(fd:i64,tty:bool,channel:u8,b:&Vec<u8>)->bool {
     if !tty && !util::write_fd(fd,&vec![channel,0,0,0,(len>>24) as u8,(len>>16) as u8,(len>>8) as u8,len as u8]) {return false;}
     util::write_fd(fd,b)
 }
-fn relay(fd:i64,r:&client::Request,tty:bool)->i64 {
+fn relay(fd:i64,r:&client::Request,tty:bool,input:bool)->i64 {
     let session=vm::Session{profile:"default".to_string()};
     let Ok(guest)=session.open() else {return 125;};
-    r.send(guest); util::send(guest,b'E',&Vec::new()); let mut code=125;
+    let Some((sr,sw))=util::pipe_open() else {util::close_fd(guest);return 125;};
+    r.send(guest); let mut code=125;
+    let mut reader=None;
+    if input {
+        reader=Some(std::thread::spawn(move || {
+            let mut b=Vec::new();
+            loop {
+                let n=util::poll_read(fd,sr,&mut b,65536);
+                if n==0 {util::send(guest,b'E',&Vec::new());break;}
+                if n<0 || !util::send(guest,b'I',&b) {break;}
+            }
+            0
+        }));
+    } else {util::send(guest,b'E',&Vec::new());}
     while let Some((k,b))=client::next_frame(guest) {
         if k==b'X' && b.len()==4 {code=b[0] as i64;break;}
         if (k==b'O'||k==b'e'||k==b'M') && !stream(fd,tty,if k==b'O'{1}else{2},&b) {break;}
     }
-    util::close_fd(guest); code
+    util::close_fd(sw);util::no_more(guest);
+    if let Some(t)=reader {let _=t.join();}
+    util::close_fd(sr);util::close_fd(guest); code
 }
 fn upgrade(fd:i64) {write(fd,"HTTP/1.1 101 UPGRADED\r\nContent-Type: application/vnd.docker.raw-stream\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n");}
 fn route(fd:i64,store:Store)->Result<(),String> {
@@ -194,6 +219,16 @@ fn route(fd:i64,store:Store)->Result<(),String> {
     let name=list[1].as_str(); if !util::plain_name(name) {return Err("invalid identifier".to_string());}
     let action=if list.len()==3 {list[2].as_str()} else {""};
     let staged=store.lock().unwrap().get(name).cloned().unwrap_or(Value::Null);
+    if action=="resize" && post {
+        let mut r=client::Request::new("resize");r.add(if list[0]=="exec" {"execid"} else {"name"},name);
+        for (k,field) in [("h","rows"),("w","cols")] {
+            if text(&opts[k]).parse::<u16>().is_err() {return Err("invalid terminal size".to_string());}
+            r.add(field,text(&opts[k]));
+        }
+        // The CLI can race exec or container startup with initial resize.
+        for _ in 0..40 {if crate::simple(&session,&r,true).is_ok() {reply(fd,200,json!({}));return Ok(());} std::time::sleep_ms(10);}
+        return Err("no active terminal".to_string());
+    }
     if list[0]=="exec" {
         if staged["exec"].is_null() {reject(fd,404,"no such exec");return Ok(());}
         if action=="json" && get {reply(fd,200,staged);return Ok(());}
@@ -201,7 +236,9 @@ fn route(fd:i64,store:Store)->Result<(),String> {
             let c=&staged["exec"]; let mut r=client::Request::new("exec"); r.add("name",text(&staged["ContainerID"]));
             for (key,field) in [("User","user"),("WorkingDir","cwd")] {if !text(&c[key]).is_empty(){r.add(field,text(&c[key]));}}
             for (key,field) in [("Cmd","arg"),("Env","env")] {if let Some(items)=c[key].as_array(){for item in items {r.add(field,text(item));}}}
-            upgrade(fd); let code=relay(fd,&r,yes(&c["Tty"]));
+            if yes(&body["Detach"]) {return Err("detached exec unsupported".to_string());}
+            let tty=yes(&c["Tty"]);r.flag("tty",tty);if tty {r.add("execid",name);}
+            upgrade(fd); let code=relay(fd,&r,tty,yes(&c["AttachStdin"]));
             let mut done=staged.clone(); done["ExitCode"]=json!(code);done["Running"]=json!(false);
             store.lock().unwrap().insert(name.to_string(),done);return Ok(());
         }
@@ -222,7 +259,12 @@ fn route(fd:i64,store:Store)->Result<(),String> {
     } else if action=="attach" && post {
         upgrade(fd);
         for _ in 0..600 {if !store.lock().unwrap().contains_key(name){break;} std::time::sleep_ms(25);}
-        let mut r=client::Request::new("logs");r.add("name",name);r.add("follow","1");relay(fd,&r,yes(&staged["config"]["Tty"]));return Ok(());
+        let created=!staged["config"].is_null();
+        let cfg=if created {staged["config"].clone()} else {crate::metadata(&session,name)?["Config"].clone()};
+        let tty=yes(&cfg["Tty"]); let input=yes(&cfg["OpenStdin"]) && matches!(text(&opts["stdin"]),"1"|"true");
+        let mut r=client::Request::new("logs");r.add("name",name);r.add("follow","1");r.flag("tty",tty);r.flag("input",input);
+        if !created && !matches!(text(&opts["logs"]),"1"|"true") {r.add("tail","0");}
+        relay(fd,&r,tty,input);return Ok(());
     } else if action=="wait" && post {
         // Docker waits for the headers here before it sends start.
         write(fd,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n");
@@ -246,7 +288,7 @@ fn route(fd:i64,store:Store)->Result<(),String> {
         let mut r=client::Request::new("logs");r.add("name",name); if matches!(text(&opts["follow"]),"true"|"1") {r.add("follow","1");}
         if let Ok(n)=text(&opts["tail"]).parse::<u64>() {r.add("tail",format!("{}",n).as_str());}
         let v=crate::metadata(&session,name)?; let tty=yes(&v["Config"]["Tty"]);
-        write(fd,"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/vnd.docker.raw-stream\r\n\r\n");relay(fd,&r,tty);return Ok(());
+        write(fd,"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/vnd.docker.raw-stream\r\n\r\n");relay(fd,&r,tty,false);return Ok(());
     } else if method=="DELETE" && list.len()==2 {
         if store.lock().unwrap().remove(name).is_none() {
             let mut args=crate::row(&["rm"]); if matches!(text(&opts["force"]),"true"|"1"){args.push("-f".to_string());}
