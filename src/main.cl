@@ -10,6 +10,7 @@ mod vm;
 mod oci;
 mod builder;
 mod compose;
+mod buildkit;
 mod engine;
 mod update;
 

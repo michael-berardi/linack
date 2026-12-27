@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Opt-in local Docker HTTP adapter. No TCP listener, service installation
 // or separate state store. Staged creates and exec handles live only here.
-use crate::{client,oci,util,vm};
+use crate::{buildkit,client,oci,util,vm};
 use std::collections::HashMap;
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixListener;
@@ -31,7 +31,7 @@ fn decode(s:&str) -> Result<String,String> {
 fn write(fd:i64,text:&str) -> bool { util::write_fd(fd,&text.to_string().into_bytes()) }
 fn response(fd:i64,status:i64,kind:&str,body:&str) {
     let reason=match status {200=>"OK",201=>"Created",204=>"No Content",304=>"Not Modified",400=>"Bad Request",404=>"Not Found",409=>"Conflict",_=>"Not Implemented"};
-    write(fd,format!("HTTP/1.1 {} {}\r\nBuilder-Version: 1\r\nApi-Version: 1.45\r\nOstype: linux\r\nDocker-Experimental: false\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",status,reason,kind,body.len(),body).as_str());
+    write(fd,format!("HTTP/1.1 {} {}\r\nBuilder-Version: 2\r\nApi-Version: 1.45\r\nOstype: linux\r\nDocker-Experimental: false\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",status,reason,kind,body.len(),body).as_str());
 }
 fn reply(fd:i64,status:i64,obj:Value) {response(fd,status,"application/json",if status==204 || status==304 {String::new()} else {obj.to_string()}.as_str());}
 fn reject(fd:i64,status:i64,text:&str) {reply(fd,status,json!({"message":text}));}
@@ -351,7 +351,7 @@ fn resources(fd:i64,method:&str,path:&str,body:&Value,opts:&Value)->Result<(),St
     if prune && filters.as_object().unwrap().iter().any(|(key,_)|key!="label" && key!="all") {return Err("unsupported prune filters".to_string());}
     let mut found=Vec::new();let mut deleted=Vec::new();
     for n in names {
-        if !util::plain_name(n.as_str()) {continue;}
+        if !util::plain_name(n.as_str()) || n=="_linack_buildkit_state" {continue;}
         let obj=resource_info(kind,n.as_str())?;
         if !matches_labels(&filters,&obj["Labels"]) || !selected(&filters,"name",n.as_str()) || !selected(&filters,"driver",text(&obj["Driver"])) {continue;}
         if item.is_empty() && method=="GET" {found.push(obj);continue;}
@@ -379,6 +379,7 @@ fn prune(fd:i64,path:&str,opts:&Value,s:&vm::Session)->Result<(),String> {
     if path=="containers/prune" {
         let mut names=Vec::new();
         for c in crate::containers(s)? {
+            if c[0]==buildkit::CONTAINER_NAME {continue;}
             if c[1].starts_with("exited") && matches_labels(&filters,&crate::metadata(s,c[0].as_str())?["Config"]["Labels"]) {
                 cli(&crate::row(&["rm",c[0].as_str()]))?;names.push(c[0].clone());
             }
@@ -475,7 +476,7 @@ fn events(fd:i64,store:&Store,opts:&Value)->Result<(),String> {
     Ok(())
 }
 
-fn route(fd:i64,store:Store)->Result<(),String> {
+fn route(fd:i64,store:Store,bk:Arc<buildkit::Buildkit>)->Result<(),String> {
     let first=line(fd)?; let mut parts=first.split_whitespace();
     let method=parts.next().unwrap_or(""); let raw=parts.next().unwrap_or("");
     let (path,query)=raw.split_once('?').unwrap_or((raw,"")); let mut opts=json!({});
@@ -488,10 +489,12 @@ fn route(fd:i64,store:Store)->Result<(),String> {
     let path=path.trim_start_matches('/');
     let path=if path.starts_with("v1.") {path.split_once('/').map(|p|p.1).unwrap_or("")} else {path};
     let mut size=0; let mut count=0; let mut chunked=false; let mut expect=false;
+    let mut req_headers: Vec<(String, String)> = Vec::new();
     loop {
         let h=line(fd)?; if h.is_empty(){break;} count+=1;
         if count>100 {return Err("too many headers".to_string());}
         if let Some((k,v))=h.split_once(':') {
+            req_headers.push((k.trim().to_string(), v.trim().to_string()));
             if k.eq_ignore_ascii_case("content-length") {size=v.trim().parse::<i64>().unwrap_or(-1);}
             if k.eq_ignore_ascii_case("transfer-encoding") {
                 if !v.trim().eq_ignore_ascii_case("chunked") {return Err("unsupported encoding".to_string());}
@@ -500,6 +503,8 @@ fn route(fd:i64,store:Store)->Result<(),String> {
             if k.eq_ignore_ascii_case("expect") {expect=true;}
         }
     }
+    if method=="POST" && path=="session" { return buildkit::handle_session(fd, &req_headers, &bk); }
+    if method=="POST" && path=="grpc" { return buildkit::handle_grpc(fd, &bk); }
     if size<0 || (size!=0 && chunked) {return Err("invalid body size".to_string());}
     if expect {write(fd,"HTTP/1.1 100 Continue\r\n\r\n");}
     if ((path=="build" || path=="images/load") && method=="POST") || (path.starts_with("containers/") && path.ends_with("/archive") && matches!(method,"GET"|"HEAD"|"PUT")) {
@@ -516,7 +521,7 @@ fn route(fd:i64,store:Store)->Result<(),String> {
     if path=="version" && get {reply(fd,200,json!({"Version":crate::update::VERSION,"ApiVersion":"1.45","MinAPIVersion":"1.41","Os":"linux","Arch":"arm64","Platform":{"Name":"Linack"}}));return Ok(());}
     if path=="info" && get {
         let shape=vm::default_shape(); let p=vm::state("default").map(|p|p.shape).unwrap_or(shape);
-        reply(fd,200,json!({"Name":"linack","OSType":"linux","OperatingSystem":"Linux","Architecture":"aarch64","NCPU":p.cpus,"MemTotal":p.memory*1048576,"Driver":"overlay2","ServerVersion":crate::update::VERSION,"Containers":crate::containers(&session)?.len(),"Images":oci::all().len(),"DockerRootDir":"/run","Warnings":[]}));return Ok(());
+        reply(fd,200,json!({"Name":"linack","OSType":"linux","OperatingSystem":"Linux","Architecture":"aarch64","NCPU":p.cpus,"MemTotal":p.memory*1048576,"Driver":"overlay2","DriverStatus":[["driver-type","io.containerd.snapshotter.v1"]],"ServerVersion":crate::update::VERSION,"Containers":crate::containers(&session)?.len(),"Images":oci::all().len(),"DockerRootDir":"/run","Warnings":[]}));return Ok(());
     }
     if get && path=="events" {return events(fd,&store,&opts);}
     if matches!(path.split('/').next().unwrap_or(""),"networks"|"volumes") {return resources(fd,method,path,&body,&opts);}
@@ -595,6 +600,7 @@ fn route(fd:i64,store:Store)->Result<(),String> {
             }
         }
         for row in crate::containers(&session)? {
+            if row[0]==buildkit::CONTAINER_NAME {continue;}
             if !all && row[1]!="running" {continue;}
             let name=row[0].as_str(); let Ok(v)=crate::metadata(&session,name) else {continue;};
             let labels=&v["Config"]["Labels"];
@@ -746,11 +752,13 @@ pub fn serve()->Result<i32,String> {
     let _held=vm::start_and_hold("default",&vm::default_shape())?;
     eprintln!("export DOCKER_HOST=unix://{}",path);
     let state:Store=Arc::new(Mutex::new(HashMap::new()));
+    let bk=buildkit::Buildkit::new();
     while let Ok((s,_))=listener.accept() {
         let db=state.clone();
+        let bk_ref=bk.clone();
         let _worker=std::thread::spawn(move || {
             let fd=s.as_raw_fd() as i64;
-            if let Err(e)=route(fd,db) {reject(fd,400,e.as_str());}
+            if let Err(e)=route(fd,db,bk_ref) {reject(fd,400,e.as_str());}
         });
     }
     Ok(0)

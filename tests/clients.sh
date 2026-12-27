@@ -3,7 +3,7 @@
 # plugins, Testcontainers Python interpreter and Dev Containers CLI.
 set -eu
 unset DOCKER_CONTEXT
-export DOCKER_BUILDKIT=0 COMPOSE_BAKE=false
+unset DOCKER_BUILDKIT COMPOSE_BAKE
 cd "$1"
 mkdir project dev dev/.devcontainer
 cd project

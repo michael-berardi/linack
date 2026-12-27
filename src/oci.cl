@@ -1544,10 +1544,10 @@ fn live_pid_file(name: &str) -> bool {
 
 fn left_over(name: &str) -> bool {
     // The export and active leases stay untouched while their owner process is alive.
-    if name.starts_with("build-") || name.starts_with("ctx-") || name.starts_with("use-") || name.starts_with("cp-") || name.starts_with("save-") || name.starts_with("load-") || name.starts_with("push-") {
+    if name.starts_with("build-") || name.starts_with("ctx-") || name.starts_with("use-") || name.starts_with("cp-") || name.starts_with("save-") || name.starts_with("load-") || name.starts_with("push-") || name.starts_with("bkreg-") {
         if live_pid_file(name) { return false; }
     }
-    name.ends_with(".tmp") || name.ends_with(".swap") || name.ends_with(".log") || name.ends_with(".tar") || name.starts_with("ctx-") || name.starts_with("use-") || name.starts_with("cp-") || name.starts_with("save-") || name.starts_with("load-") || name.starts_with("push-")
+    name.ends_with(".tmp") || name.ends_with(".swap") || name.ends_with(".log") || name.ends_with(".tar") || name.starts_with("ctx-") || name.starts_with("use-") || name.starts_with("cp-") || name.starts_with("save-") || name.starts_with("load-") || name.starts_with("push-") || name.starts_with("bkreg-")
 }
 
 fn quiet_for(path: &str, seconds: u64) -> bool {
