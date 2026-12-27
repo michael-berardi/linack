@@ -44,6 +44,8 @@ Containers
   start NAME                           start an exited detached container
   attach NAME                          attach to detached output and open stdin
   pause NAME, unpause NAME             freeze or resume a container
+  top NAME, diff NAME                  show processes or writable changes
+  export [-o FILE] NAME                archive the filesystem without volumes
   commit NAME IMAGE                    save writable changes as an image
   restart [-t SECONDS] NAME            restart a detached container
   port NAME                            list published ports
@@ -777,6 +779,36 @@ fn resume(s:&Session, name:&str, current:&mut Value) -> Result<(),String> {
     let end=attend(fd,&Streams{keep:true,..Streams::default()}); util::close_fd(fd);
     if end?.code!=0 { return Err(format!("could not start {}",name)); }
     println!("{}",name); Ok(())
+}
+
+fn export_fs(s:&Session,name:&str,to:i64)->Result<(),String> {
+    let mut r=Request::new("export"); r.add("name",name);
+    let fd=s.open()?; r.send(fd);
+    let result=attend(fd,&Streams{tar:to,..Streams::default()});util::close_fd(fd);
+    if result?.code!=0 {return Err("export failed".to_string());} Ok(())
+}
+fn snapshot(op:&str,args:&[String])->Result<i32,String> {
+    let a=Args::parse(args,&[],&["--profile","-o","--output"],true)?;
+    if a.rest.len()!=1 {return Err(format!("{} needs a container",op));}
+    let name=a.rest[0].as_str();let s=session_of(profile_of(&a).as_str())?;
+    if op=="export" {
+        let path=a.get("--output","-o").unwrap_or("-".to_string());
+        if path=="-" {export_fs(&s,name,1)?;}
+        else {
+            let out=std::fs::File::create(path.as_str()).map_err(|e|e.to_string())?;
+            export_fs(&s,name,out.as_raw_fd() as i64)?;
+        }
+    } else {
+        let v=engine::details(&s,name,op)?;
+        if op=="top" {
+            let mut rows=vec![row(&["UID","PID","PPID","CMD"])];
+            for item in v["Processes"].as_array().unwrap() {rows.push(serde_json::from_value(item.clone()).map_err(|e|e.to_string())?);}
+            table(&rows);
+        } else {for item in v.as_array().unwrap() {
+            println!("{} {}",["C","A","D"][item["Kind"].as_i64().unwrap() as usize],item["Path"].as_str().unwrap());
+        }}
+    }
+    Ok(0)
 }
 
 fn commit(args:&[String]) -> Result<i32,String> {
@@ -1841,6 +1873,7 @@ fn command(name: &str, rest: &[String]) -> Result<i32, String> {
             start(rest)
         },
         "commit" => commit(rest),
+        "top" | "diff" | "export" => snapshot(name,rest),
         "attach" => attach(rest),
         "stop" => {
             let a = Args::parse(rest, &["--all", "-a", "-f", "--force"], &["--profile", "--time", "-t", "--timeout", "--signal", "-s"], true)?;

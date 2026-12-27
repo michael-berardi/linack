@@ -69,6 +69,8 @@ Containers in one warm microVM share a Linux kernel; a cold run shares nothing. 
 
 Use `linack login SERVER -u USER --password-stdin` for a private registry, `linack tag app SERVER/team/app:latest` and `linack push SERVER/team/app:latest` to publish. For offline use, `linack save -o app.tar app` and `linack load -i app.tar`.
 
+`linack top NAME` lists guest processes. `linack diff NAME` shows additions, changes and deletions in the writable layer. `linack export -o root.tar NAME` streams the merged filesystem without mounted volume contents. Stop writes first for a consistent archive.
+
 Detached containers without `--rm` keep their writable changes when stopped. `linack start NAME` resumes one; `linack cp` works while stopped. They also survive `linack vm stop` and `linack vm start` on a sparse, unjournaled 4 GiB profile disk. Stop cleanly and back up important data. `linack vm delete NAME` destroys the profile, including its containers. Use named volumes for data and `linack commit NAME IMAGE` followed by `linack save` for a portable snapshot. The 4 GiB default layer cache can evict unused images, including locally built ones; `LINACK_MAX_CACHE_BYTES=0` disables automatic size eviction.
 
 ## Optional Docker CLI adapter

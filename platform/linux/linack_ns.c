@@ -247,6 +247,7 @@ static struct seen *remember_link(const char *path) {
 // Reopen parents relative to a pinned root, without following symlinks.
 // A directory entry cookie is not a byte offset. Keep the unread part of
 // each getdents block and the post-block cookie while visiting a child.
+static int diff_base=-1;
 static int tar_entry(int dir,const char *name,const char *as,int layer);
 static void tar_children(int root,const char *prefix,int layer) {
     struct level {struct level *up; u64 mark; i64 size,at,next; const char *path; char buf[4096];};
@@ -293,6 +294,17 @@ static int tar_entry(int dir,const char *name,const char *as,int layer) {
     struct st s; i64 r = statat(dir, name, &s, NOFOLLOW);
     if (r < 0) fatal(cat("cannot read ", as, ": ", reason(r), NULL));
     u32 kind = s.mode & S_IFMT;
+    if (diff_base>=0) {
+        u64 how[3]={O_PATH|O_CLOEXEC|O_NOFOLLOW,0,12};
+        int before=SC(437,diff_base,as,how,24,0);
+        int deleted=kind==S_IFCHR && !s.rdev;
+        if (!deleted || before>=0) {
+            char *row=cat(deleted?"D /":before>=0?"C /":"A /",as,NULL);
+            frame('O',row,strlen(row)+1);
+        }
+        close_(before);
+        return kind==S_IFDIR ? (int)SC(56,dir,name,O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC,0,0) : -1;
+    }
     if (kind == S_IFSOCK) return -1;
     if (layer && kind == S_IFCHR && s.rdev == 0) {
         const char *cut = rchr(as, '/'); char *w;
@@ -2065,11 +2077,51 @@ static void op_remove(void) {
     forget(dir); if (!statat(AT_CWD, dir, &s, 0)) fatal(cat("container ", q.name, " could not be removed", NULL));
     frame_exit(0); leave();
 }
+// Reconstruct a read-only view directly from the retained layer and
+// its lowers, never from /proc/PID/root (which includes live mounts).
+static void snapshot(char *dir,int diff) {
+    int guard; lock_run(cat(dir,"/guard",NULL),&guard);
+    restore_request(dir);
+    mount_layers();
+    if (SC(97,NEWNS,0,0,0,0) || mount_(NULL,"/",NULL,MS_REC|MS_PRIVATE,NULL)) fatal("cannot isolate snapshot");
+    close_(layer_gate);
+    char *upper=cat(dir,"/rw/up",NULL), *root=cat(dir,"/root",NULL);
+    const char *layers[257]; memcpy(layers,q.layers,q.nl*sizeof(char *)); layers[q.nl]=upper;
+    if (diff && q.nl==1 ? mount_(layers[0],root,NULL,MS_BIND,NULL) : mount_("overlay",root,"overlay",MS_RDONLY,lower_of(layers,q.nl+!diff))) fatal("cannot mount snapshot");
+    int fd=open_(root,O_DIRECTORY,0); if (fd<0) fatal("cannot open snapshot");
+    if (diff) {
+        diff_base=fd; int changes=open_(upper,O_DIRECTORY,0);
+        if (changes<0) fatal("cannot open writable layer");
+        tar_children(changes,"",1); close_(changes);
+    } else {tar_begin(-1); tar_children(fd,"",0); tar_end();}
+    close_(fd);
+}
+static void processes(void) {
+    char *list=slurp(cat(CG "/",q.name,"/cgroup.procs",NULL),1<<20,NULL);
+    if (!list) fatal("container not running");
+    u64 mark=used;
+    for (char *p=list,*next;p && *p;p=next) {
+        used=mark; next=chr(p,'\n'); if (next) *next++=0;
+        char *path=cat("/proc/",p,NULL), *status=slurp(cat(path,"/status",NULL),8192,NULL);
+        if (!status) continue;
+        i64 parent=0,uid=0;
+        for (char *a=status;a;a=chr(a,'\n')?chr(a,'\n')+1:NULL) {
+            if (after(a,"PPid:\t")) parent=num(a+6);
+            if (after(a,"Uid:\t")) uid=num(a+5);
+        }
+        u64 n=0; char *cmd=slurp(cat(path,"/cmdline",NULL),8192,&n);
+        if (!cmd) continue;
+        for (u64 j=0;j+1<n;j++) if (cmd[j]<32) cmd[j]=' ';
+        frame_text('O',cat(str(uid),"\t",p,"\t",str(parent),"\t",cmd,"\n",NULL));
+    }
+}
 static void op_manage(void) {
     if (!q.name || !plain_name(q.name)) fatal("bad name");
     char *dir = cat("/run/c/", q.name, NULL);
     char *pid = slurp(cat(dir, "/pid", NULL), 32, NULL);
-    if (eq(q.op,"commit")) {
+    if (eq(q.op,"top")) processes();
+    else if (eq(q.op,"export") || eq(q.op,"diff")) snapshot(dir,eq(q.op,"diff"));
+    else if (eq(q.op,"commit")) {
         int fd=open_(cat(dir,"/rw/up",NULL),O_DIRECTORY,0);
         if (fd<0) fatal("no retained layer to commit");
         tar_begin(-1); tar_children(fd,"",1); tar_end(); close_(fd);
@@ -2233,7 +2285,7 @@ static void serve(void) {
     if (eq(q.op, "remove")) op_remove();
     if (eq(q.op,"resize")) {resize(terminal_input(),q.rows,q.cols); frame_exit(0); leave();}
     if (eq(q.op, "logs")) op_logs();
-    if (eq(q.op,"health") || eq(q.op,"manual") || eq(q.op,"commit") || eq(q.op,"pause") || eq(q.op,"unpause") || eq(q.op, "meta") || eq(q.op, "stats") || eq(q.op, "signal") || eq(q.op, "restart")) op_manage();
+    if (eq(q.op,"top") || eq(q.op,"export") || eq(q.op,"diff") || eq(q.op,"health") || eq(q.op,"manual") || eq(q.op,"commit") || eq(q.op,"pause") || eq(q.op,"unpause") || eq(q.op, "meta") || eq(q.op, "stats") || eq(q.op, "signal") || eq(q.op, "restart")) op_manage();
     if (eq(q.op, "wait")) op_wait();
     if (eq(q.op, "dial")) op_dial();
     fatal("unknown operation");

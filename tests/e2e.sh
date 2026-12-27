@@ -417,7 +417,15 @@ if command -v docker >/dev/null; then
   d run -d --name http-test http-test sleep 90 >/dev/null
   d cp http-test:/built "$W/copied"; is 'Docker CLI archive GET' "$(cat "$W/copied")" real
   d cp "$W/copied" http-test:/new; is 'Docker CLI archive PUT' "$(d exec http-test cat /new)" real
+  d exec http-test rm /etc/motd
+  has 'Docker CLI top' "$(d top http-test)" 'sleep 90'
+  has 'native top' "$("$L" top http-test)" 'sleep 90'
+  has 'Docker CLI diff' "$(d diff http-test)" 'D /etc/motd'
+  has 'native diff' "$("$L" diff http-test)" 'A /new'
+  d commit http-test api-commit >/dev/null; is 'Docker CLI commit' "$(d run --rm api-commit cat /new)" real
+  d export http-test >"$W/live.tar"; is 'Docker CLI export' "$(tar -xOf "$W/live.tar" new)" real
   d stop -t 0 http-test >/dev/null; d cp http-test:/new "$W/new"; is 'Docker CLI stopped copy' "$(cat "$W/new")" real
+  "$L" export -o "$W/stopped.tar" http-test; is 'native stopped export' "$(tar -xOf "$W/stopped.tar" new)" real
   d rm http-test >/dev/null
   is 'Docker CLI run' "$(d run --rm "$I" echo hello)" hello
   is 'Docker CLI host' "$("$L" engine --host)" "unix://$sock"

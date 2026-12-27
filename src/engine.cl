@@ -373,6 +373,23 @@ fn prune(fd:i64,path:&str,opts:&Value,s:&vm::Session)->Result<(),String> {
     Ok(())
 }
 
+pub fn details(s:&vm::Session,name:&str,op:&str)->Result<Value,String> {
+    let mut r=client::Request::new(op);r.add("name",name);
+    let data=crate::simple(s,&r,true)?.output;
+    let raw=String::from_utf8_lossy(&data).to_string();let mut rows=Vec::new();
+    if op=="top" {
+        for line in raw.lines() {
+            let fields:Vec<String>=line.split('\t').map(|f|f.to_string()).collect();
+            rows.push(json!(fields));
+        }
+        return Ok(json!({"Titles":["UID","PID","PPID","CMD"],"Processes":rows}));
+    }
+    for change in raw.split('\0') {
+        if let Some((k,path))=change.split_once(' ') {rows.push(json!({"Path":path,"Kind":match k {"A"=>1,"D"=>2,_=>0}}));}
+    }
+    Ok(Value::Array(rows))
+}
+
 fn stats(fd:i64,s:&vm::Session,name:&str,opts:&Value)->Result<(),String> {
     let state=vm::state("default").ok_or("VM stopped".to_string())?;
     let mut prev=json!({});let mut sent=false;
@@ -510,6 +527,16 @@ fn route(fd:i64,store:Store)->Result<(),String> {
         let image=oci::pull(name.as_str(),oci::platform(text(&opts["platform"]))?.as_str(),true)?;
         response(fd,200,"application/json",format!("{}\r\n",json!({"status":"Downloaded","id":image.digest})).as_str()); return Ok(());
     }
+    if post && path=="commit" {
+        let name=text(&opts["container"]);let repo=text(&opts["repo"]);let tag=text(&opts["tag"]);
+        if !util::plain_name(name) || repo.is_empty() || !text(&opts["changes"]).is_empty() {return Err("commit needs a container and repository without --change".to_string());}
+        let target=if tag.is_empty(){repo.to_string()}else{format!("{}:{}",repo,tag)};
+        let pause=!matches!(text(&opts["pause"]),"false"|"0") && crate::containers(&session)?.iter().any(|c|c[0]==name && c[1]=="running");
+        if pause {cli(&crate::row(&["pause",name]))?;}
+        let result=cli(&crate::row(&["commit","--",name,target.as_str()]));
+        if pause {cli(&crate::row(&["unpause",name]))?;}
+        let id=String::from_utf8_lossy(&result?).to_string();reply(fd,201,json!({"Id":id.trim()}));return Ok(());
+    }
     if post && path=="containers/create" {
         let mut name=text(&opts["name"]).to_string();if name.is_empty(){name=util::random_id();}
         let mut args=run_args(name.as_str(),&body)?;
@@ -557,6 +584,14 @@ fn route(fd:i64,store:Store)->Result<(),String> {
     let name=list[1].as_str(); if !util::plain_name(name) {return Err("invalid identifier".to_string());}
     let action=if list.len()==3 {list[2].as_str()} else {""};
     let staged=store.lock().unwrap().get(name).cloned().unwrap_or(Value::Null);
+    if list[0]=="containers" && get && matches!(action,"top"|"changes"|"export") {
+        if !crate::containers(&session)?.iter().any(|c|c[0]==name) {reject(fd,404,"no such container");return Ok(());}
+        if action=="export" {
+            write(fd,"HTTP/1.1 200 OK\r\nContent-Type: application/x-tar\r\nConnection: close\r\n\r\n");
+            if let Err(e)=crate::export_fs(&session,name,fd) {eprintln!("export: {}",e);}
+        } else {reply(fd,200,details(&session,name,if action=="top" {"top"}else{"diff"})?);}
+        return Ok(());
+    }
     if list[0]=="containers" && action=="stats" && get {return stats(fd,&session,name,&opts);}
     if action=="resize" && post {
         let mut r=client::Request::new("resize");r.add(if list[0]=="exec" {"execid"} else {"name"},name);
