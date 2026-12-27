@@ -21,6 +21,12 @@ I=alpine:3.20
 "$L" pull "$I" >/dev/null || exit 1
 has "a cold microVM runs arm64 Linux" "$("$L" run --rm $I uname -a)" "aarch64 Linux"
 is "cold initrd omits Alpine userspace" "$(tar -tf "$LINACK_CACHE_DIR/boot/container.cpio" | grep -c busybox)" 0
+mkdir "$W/sparse"
+printf 'FROM alpine:3.20\nRUN dd if=/dev/zero of=/zero bs=131072 count=8 && echo ok >> /zero\n' >"$W/sparse/Dockerfile"
+"$L" build --no-cache -q -t sparse "$W/sparse" >/dev/null 2>&1
+is 'sparse layer stores only nonzero blocks' "$("$L" run --rm sparse stat -c '%s %b' /zero)" '1048579 1'
+"$L" save -o "$W/sparse.tar" sparse && "$L" load -i "$W/sparse.tar" >/dev/null
+is 'sparse layer reverse export' "$("$L" run --rm sparse tail -c3 /zero)" ok
 is "standard input" "$(echo hello | "$L" run --rm -i $I cat)" hello
 is "large output" "$("$L" run --rm $I head -c 50000000 /dev/zero | wc -c | tr -d ' ')" 50000000
 "$L" run --rm $I sh -c 'exit 42'; is "exit code" $? 42

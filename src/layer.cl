@@ -27,6 +27,7 @@ const CHAR_DEVICE: i64 = 5;
 const FIFO: i64 = 6;
 
 struct Node {
+    holes:Vec<u64>,
     path: String,
     kind: i64,
     mode: i64,
@@ -47,7 +48,7 @@ struct Node {
 
 fn blank(path: &str, kind: i64, mode: i64) -> Node {
     Node {
-        path: path.to_string(), kind: kind, mode: mode, uid: 0, gid: 0, mtime: 0, size: 0, at: 0, target: String::new(), device: 0, links: 1, number: 0, place: -1, attributes: Vec::new(), made: false, whiteout: false
+        holes:Vec::new(),path: path.to_string(), kind: kind, mode: mode, uid: 0, gid: 0, mtime: 0, size: 0, at: 0, target: String::new(), device: 0, links: 1, number: 0, place: -1, attributes: Vec::new(), made: false, whiteout: false
     }
 }
 
@@ -261,7 +262,8 @@ impl Layer {
             if read_full(fd, &mut b, want as i64) != want as i64 {
                 return Err(format!("the data of {} ended early", n.path));
             }
-            self.put(&b)?;
+            if want>=4096 && b.iter().all(|v|*v==0) {n.holes.push(size-left);}
+            else {self.put(&b)?;}
             left -= want;
         }
         Ok(())
@@ -650,11 +652,14 @@ impl Layer {
             } else if kind == FILE {
                 p64(&mut inodes, n.at);
                 p64(&mut inodes, n.size);
-                p64(&mut inodes, 0);
+                let mut sparse=0;
+                for pos in &n.holes {sparse+=(n.size-*pos).min(BLOCK);}
+                p64(&mut inodes,sparse);
                 p32(&mut inodes, n.links);
                 p32(&mut inodes, 4294967295);
                 p32(&mut inodes, 0);
                 p32(&mut inodes, set);
+                let mut hole=0;
                 let mut left = n.size;
                 while left > 0 {
                     let b = if left > BLOCK {
@@ -662,7 +667,8 @@ impl Layer {
                     } else {
                         left
                     };
-                    p32(&mut inodes, b as i64 + 16777216);
+                    if hole<n.holes.len() && n.holes[hole]==n.size-left {p32(&mut inodes,0);hole+=1;}
+                    else {p32(&mut inodes, b as i64 + 16777216);}
                     left -= b;
                 }
             } else {
@@ -1362,17 +1368,20 @@ impl SqfsReader {
             self.seen_inodes.insert(ino, path.to_string());
             write_tar_entry(out_fd, path, b'0', mode, uid, gid, file_size, mtime, "", 0, 0)?;
             let mut left = file_size;
-            let mut fpos = data_start;
+            let mut fpos = data_start;let mut offset=p+56;
             while left > 0 {
-                let chunk = if left > 65536 { 65536 } else { left as usize };
+                let chunk=left.min(BLOCK) as usize;
+                if offset+4>self.inodes.len(){return Err("missing block sizes".to_string());}
+                let stored=g32(&self.inodes,offset);offset+=4;
+                if stored!=0 && stored!=16777216+chunk as u64 {return Err("unsupported squashfs block".to_string());}
                 let mut buf: Vec<u8> = vec![0u8; chunk];
-                if self.file.read_exact_at(&mut buf, fpos).is_err() {
+                if stored!=0 && self.file.read_exact_at(&mut buf, fpos).is_err() {
                     return Err("truncated squashfs file data".to_string());
                 }
                 if !write_fd(out_fd, &buf) {
                     return Err("cannot write tar file data".to_string());
                 }
-                fpos += chunk as u64;
+                if stored!=0 {fpos += chunk as u64;}
                 left -= chunk as u64;
             }
             let rem = (file_size % 512) as usize;
