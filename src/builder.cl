@@ -32,6 +32,7 @@ struct Stage {
 /// Joins continued lines, drops comments and splits each instruction into its word, its `--flags` and the rest.
 pub fn parse(text: &str) -> Result<Vec<Step>, String> {
     let mut out: Vec<Step> = Vec::new();
+    let mut escape="\\";
     let mut whole = String::new();
     let mut from: i64 = 0;
     let mut n: i64 = 0;
@@ -41,15 +42,19 @@ pub fn parse(text: &str) -> Result<Vec<Step>, String> {
         n += 1;
         let line = raw.trim_end().to_string();
         let bare = line.trim_start().to_string();
+        if out.is_empty() && whole.is_empty() && bare.starts_with("#") {
+            if let Some((key,value))=bare[1..].trim().split_once('=') {
+                if key.trim().eq_ignore_ascii_case("escape") { escape=match value.trim() {"`"=>"`", "\\"=>"\\", _=>return Err("invalid escape directive".to_string())}; }
+            }
+        }
         if bare.starts_with("#") || (bare.is_empty() && whole.is_empty()) {
             continue;
         }
         if whole.is_empty() {
             from = n;
         }
-        if line.ends_with("\\") {
+        if line.ends_with(escape) {
             whole.push_str(&line[..(line.len() - 1)]);
-            whole.push(' ');
             continue;
         }
         whole.push_str(line.as_str());
@@ -88,11 +93,18 @@ fn split_step(text: &str, line: i64) -> Result<Step, String> {
     let mut rest = rest;
     let mut flags: Vec<String> = Vec::new();
     while (word == "FROM" || word == "COPY" || word == "ADD" || word == "HEALTHCHECK" || word == "RUN") && rest.starts_with("--") {
-        let (f, r) = match rest.split_once(|c: char| c == ' ' || c == '\t') {
-            Some((a, b)) => (a.to_string(), b.trim().to_string()), None => (rest.clone(), String::new())
-        };
-        flags.push(f);
-        rest = r;
+        let mut quote=' '; let mut escaped=false; let mut end=0;
+        for ch in rest.chars() {
+            if escaped { escaped=false; }
+            else if ch=='\\' { escaped=true; }
+            else if quote!=' ' { if ch==quote {quote=' ';} }
+            else if ch=='"' || ch=='\'' { quote=ch; }
+            else if ch==' ' || ch=='\t' {break;}
+            end+=ch.len_utf8();
+        }
+        if quote!=' ' || escaped {return Err(format!("line {}: unterminated flag",line));}
+        flags.push(words(&rest[..end])[0].clone());
+        rest=rest[end..].trim().to_string();
     }
     if rest.is_empty() {
         return Err(format!("line {}: {} needs a value", line, word));
@@ -598,6 +610,7 @@ impl Build {
                 let image = match self.done.iter().find(|x| x.0.to_lowercase() == from.to_lowercase()) {
                     Some((_, im)) => im.clone(), None => oci::need(from.as_str(), platform, false)?
                 };
+                self.keep_layers(&image.layers);
                 for l in image.layers { key.push_str(l.as_str()); r.add("from", l.as_str()); }
             }
         }
@@ -810,9 +823,6 @@ impl Build {
                             }
                             continue;
                         }
-                        if f.starts_with("--security") {
-                            continue;
-                        }
                         return Err(bad(format!("RUN {} is not supported", f).as_str()));
                     }
                     if image.layers.is_empty() {
@@ -929,6 +939,31 @@ impl Build {
                         r.add("src", x.as_str());
                     }
                     key = format!("{} {:?} {}", key, list, dst);
+                    // Only an empty root has no destination symlinks, directory
+                    // metadata or whiteouts to resolve against lower layers.
+                    if image.layers.is_empty() && s.flags.is_empty() && list.len()==1 {
+                        if let Some((_,entries))=&packed {
+                            if entries.len()==1 && entries[0].kind==2 && entries[0].mode & 0o7000==0 {
+                                let file=&entries[0];
+                                let mut path=layer::clean_path(dst.as_str())?;
+                                if dst.ends_with("/") {
+                                    if !path.is_empty() {path.push('/');}
+                                    path.push_str(file.path.rsplit('/').next().unwrap().as_str());
+                                }
+                                if !path.is_empty() {
+                                    let id=std::crypto::sha256::str(format!("direct-v1 {} {}",key,path).as_str());
+                                    self.keep_layers(&vec![id.clone()]);
+                                    if !util::exists(util::layer_path(id.as_str()).as_str()) {
+                                        let src=std::fs::File::open(format!("{}/{}",self.o.context,file.path)).map_err(|e|e.to_string())?;
+                                        let mut l=layer::Layer::create(util::layer_path(id.as_str()).as_str())?;
+                                        if let Err(e)=l.add_file(path.as_str(),src.as_raw_fd() as i64,file.size,file.mode,file.mtime) {l.abandon(); return Err(e);}
+                                        l.finish()?;
+                                    }
+                                    chain=id.clone(); image.layers.push(id); continue;
+                                }
+                            }
+                        }
+                    }
                     chain = self.layer_step(&mut r, &mut image, key.as_str(), format!("line {}: COPY", s.line).as_str(), packed)?;
                 }
                 _ => {
@@ -1336,6 +1371,9 @@ fn dockerfile_lines() {
     assert_eq!(s[2].flags.len(), 2);
     assert_eq!(s[2].rest, "/x /y".to_string());
     assert!(parse("RUN <<EOF\n").is_err());
+    let flags=parse("# escape=`\nRUN --mount=type=tmpfs,target=\"/two words\"\techo spl`\nit").unwrap();
+    assert_eq!(flags[0].rest,"echo split".to_string());
+    assert_eq!(flags[0].flags[0],"--mount=type=tmpfs,target=/two words".to_string());
     let docs = parse("RUN <<-END\n\t# keep\n\techo hi\n\tEND\nCOPY <<'END' /x\n$X\nEND").unwrap();
     assert_eq!(docs[0].rest, "# keep\necho hi\n".to_string());
     assert_eq!(docs[1].body, Some("$X\n".to_string()));

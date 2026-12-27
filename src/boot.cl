@@ -217,6 +217,7 @@ fn build_initrd(dir: &str, to: &str) -> Result<(), String> {
     }
     let none: Vec<u8> = Vec::new();
     let mut first = String::new();
+    let mut net = String::new();
     let mut second = String::new();
     for d in ["lib/modules".to_string(), format!("lib/modules/{}", KERNEL), "lib/linack".to_string()] {
         cpio(&mut all, d.as_str(), 0o40755, &none);
@@ -232,11 +233,14 @@ fn build_initrd(dir: &str, to: &str) -> Result<(), String> {
             return Err(format!("Alpine's boot files have no module {}", m));
         }
         cpio(&mut all, module_file(m).as_str(), 0o100644, &data);
-        first.push_str(format!("/{}\n", module_file(m)).as_str());
+        if m.starts_with("net/") || m.starts_with("drivers/net/") {
+            net.push_str(format!("/{}\n",module_file(m)).as_str());
+        } else {first.push_str(format!("/{}\n", module_file(m)).as_str());}
     }
     for m in second_modules() {
         second.push_str(format!("modules/{}/kernel/{}.ko\n", KERNEL, m).as_str());
     }
+    cpio(&mut all, "lib/linack/net", 0o100644, &net.into_bytes());
     cpio(&mut all, "lib/linack/first", 0o100644, &first.into_bytes());
     cpio(&mut all, "lib/linack/second", 0o100644, &second.into_bytes());
     cpio(&mut all, "init", 0o100755, &agent());

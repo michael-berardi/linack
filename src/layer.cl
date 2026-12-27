@@ -92,10 +92,8 @@ fn meta_blocks(b: &Vec<u8>) -> Vec<u8> {
             b.len()
         };
         p16(&mut out, 32768 + (end - i) as i64);
-        while i < end {
-            out.push(b[i]);
-            i += 1;
-        }
+        append(&mut out,&b[i..end].to_vec());
+        i=end;
     }
     out
 }

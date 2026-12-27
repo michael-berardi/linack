@@ -572,8 +572,11 @@ pub fn maybe_print_notice() {
     if repository().is_err() {
         return;
     }
+    if crate::util::make_dir(cache_dir().as_str()).is_err() {return;}
+    let Ok(lock)=std::fs::File::create(format!("{}/check.lock",cache_dir())) else {return;};
+    if lock.try_lock().is_err() {return;}
     let mut state = load_state(state_path().as_str());
-    if now() >= state.checked_at + DAY {
+    if now().saturating_sub(state.checked_at)>=DAY {
         state.checked_at = now();
         save_state(state_path().as_str(), &state);
         if let Ok(exe) = current_exe() {

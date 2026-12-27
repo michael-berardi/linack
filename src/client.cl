@@ -82,6 +82,14 @@ pub fn attend(fd: i64, how: &Streams) -> Result<Ended, String> {
     let (stop_r, stop_w) = match util::pipe_open() {
         Some(p) => p, None => (-1, -1)
     };
+    // One frame of credit: a process that stops reading its stdin must
+    // never leave K or W stuck behind a full vsock send buffer.
+    let (credit_r,credit_w)=if how.input {
+        if stop_r<0 {return Err("cannot create input stop pipe".to_string());}
+        match util::pipe_open() {
+            Some(pair)=>pair, None=>{util::close_fd(stop_r);util::close_fd(stop_w);return Err("cannot create input pipe".to_string());}
+        }
+    } else {(-1,-1)};
     let mut in_thread: Option<std::thread::JoinHandle<i32>> = None;
     if how.input {
         let sr = stop_r;
@@ -94,9 +102,8 @@ pub fn attend(fd: i64, how: &Streams) -> Result<Ended, String> {
                     util::read_some(0, &mut b, 65536)
                 };
                 if n > 0 {
-                    if !util::send(fd, b'I', &b) {
-                        break;
-                    }
+                    if !util::send(fd, b'I', &b) {break;}
+                    if util::poll_read(credit_r,sr,&mut b,1)!=1 {break;}
                 } else if n == 0 {
                     util::send(fd, b'E', &Vec::new());
                     break;
@@ -106,7 +113,7 @@ pub fn attend(fd: i64, how: &Streams) -> Result<Ended, String> {
             }
             0
         }));
-    } else {
+    } else if how.tar != -2 { // cp sends its own E after the tar stream
         util::send(fd, b'E', &Vec::new());
     }
     if how.tty {
@@ -160,7 +167,8 @@ pub fn attend(fd: i64, how: &Streams) -> Result<Ended, String> {
     let mut code: i64 = -1;
     let mut head: Vec<u8> = Vec::new();
     while let Some((kind, body)) = next_frame(fd) {
-        if kind == b'O' {
+        if kind==b'A' && credit_w>=0 {util::write_fd(credit_w,&vec![1u8]);}
+        else if kind == b'O' {
             if how.keep {
                 util::append(&mut output, &body);
             } else if !util::write_fd(1, &body) {
@@ -187,12 +195,14 @@ pub fn attend(fd: i64, how: &Streams) -> Result<Ended, String> {
         }
     }
     util::close_fd(stop_w);
+    if how.input { util::no_more(fd); }
     if let Some(t) = in_thread {
         let _ = t.join();
     }
     if let Some(t) = ctrl_thread {
         let _ = t.join();
     }
+    util::close_fd(credit_r);util::close_fd(credit_w);
     util::close_fd(stop_r);
     if sig_fd >= 0 {
         util::sig_unwatch();

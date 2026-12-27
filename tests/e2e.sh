@@ -248,6 +248,27 @@ is "compose releases VM" "$(stopped)" 'default is stopped'
 
 # Retained layers must outlive the process, not depend on an image tag or env file.
 "$L" start >/dev/null
+# Control messages cannot sit behind an unbounded stdin producer.
+"$L" run --rm -i "$I" sh -c 'trap "exit 42" TERM; echo ready; sleep 12 & wait' </dev/zero >"$W/blocked" & blocked=$!
+for _ in $(seq 60); do grep -q ready "$W/blocked" && break; sleep .05; done
+sleep .15; kill -TERM "$blocked" 2>/dev/null; wait "$blocked"; is 'TERM while stdin is full' $? 42
+is 'multiple stdin credits' "$(head -c 524288 /dev/zero | "$L" run --rm -i "$I" wc -c | xargs)" 524288
+"$L" run -d --name guarded "$I" sleep 60 >/dev/null
+"$L" rmi "$I" >/dev/null 2>&1; is 'rmi protects live images' $? 125
+"$L" run -d --name guarded -p 18474:80 "$I" sleep 10 >/dev/null 2>&1; is 'duplicate name rejected' $? 125
+"$L" run -d --name rebound -p 18474:80 "$I" sleep 10 >/dev/null; is 'failed start releases ports' $? 0
+"$L" rm -f guarded rebound >/dev/null
+mkdir "$W/direct"; echo from-scratch >"$W/direct/src"
+cat >"$W/direct/Dockerfile" <<'D'
+# escape=`
+FROM scratch AS payload
+COPY src /payload
+FROM alpine:3.20
+COPY --from=payload /payload /result
+RUN --mount=type=tmpfs,target="/two words" test -d '/two words' && echo spl`
+it >>/result
+D
+"$L" build -q -t direct "$W/direct" >/dev/null; is 'scratch direct COPY, escape and quoted flags' "$("$L" run --rm direct cat /result | xargs)" 'from-scratch split'
 "$L" run --pull never does-not-exist:missing true 2>"$W/never"; is 'never pull absent image' $? 125
 has 'local-only failure' "$(cat "$W/never")" 'no local image'
 "$L" run -dit --name kept --label release=yes --dns 10.0.2.3 --shm-size 32m -p 8080 "$I" sh -c 'echo run >>/count; cat /count; sleep 90' >/dev/null

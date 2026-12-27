@@ -157,10 +157,13 @@ fn route(fd:i64,store:Store)->Result<(),String> {
     }
     if post && path=="containers/create" {
         let mut name=text(&opts["name"]).to_string();if name.is_empty(){name=format!("c-{}",util::random_id());}
-        let args=run_args(name.as_str(),&body)?;
-        if oci::find(text(&body["Image"]),"linux/arm64")?.is_none(){reject(fd,404,"No such image");return Ok(());}
+        let mut args=run_args(name.as_str(),&body)?;
+        let arch=oci::platform(text(&opts["platform"]))?;
+        args.insert(1,format!("--platform={}",arch));
+        if oci::find(text(&body["Image"]),arch.as_str())?.is_none(){reject(fd,404,"No such image");return Ok(());}
         let mut db=store.lock().unwrap();
         if db.contains_key(&name) || crate::containers(&session)?.iter().any(|c|c[0]==name) {reject(fd,409,"name in use");return Ok(());}
+        if db.len()>=512 {return Err("too many staged requests".to_string());}
         db.insert(name.clone(),json!({"args":args,"config":body,"state":"created"}));
         reply(fd,201,json!({"Id":name,"Warnings":[]}));return Ok(());
     }
@@ -234,7 +237,10 @@ fn route(fd:i64,store:Store)->Result<(),String> {
         v["Id"]=json!(name);v["Name"]=json!(format!("/{}",name));v["Created"]=json!("1970-01-01T00:00:00Z");reply(fd,200,v);return Ok(());
     } else if action=="exec" && post {
         if body.to_string().contains("\\u0000") {return Err("invalid exec".to_string());}
-        let id=util::random_id(); store.lock().unwrap().insert(id.clone(),json!({"ID":id,"ContainerID":name,"exec":body,"Running":true}));
+        let id=util::random_id(); let mut db=store.lock().unwrap();
+        if db.len()>=512 {db.retain(|_,item|item["Running"].as_bool()!=Some(false));}
+        if db.len()>=512 {return Err("too many staged requests".to_string());}
+        db.insert(id.clone(),json!({"ID":id,"ContainerID":name,"exec":body,"Running":true}));
         reply(fd,201,json!({"Id":id}));return Ok(());
     } else if action=="logs" && get {
         let mut r=client::Request::new("logs");r.add("name",name); if matches!(text(&opts["follow"]),"true"|"1") {r.add("follow","1");}
@@ -249,7 +255,7 @@ fn route(fd:i64,store:Store)->Result<(),String> {
         reply(fd,204,Value::Null);return Ok(());
     } else if post && ["start","stop","restart","kill","pause","unpause"].contains(&action) {
         if !crate::containers(&session)?.iter().any(|c|c[0]==name) {reject(fd,404,"no such container");return Ok(());}
-        let mut args=crate::row(&[action,name]);
+        let mut args=crate::row(&["_container",action,name]);
         if !text(&opts["t"]).is_empty(){append(&mut args,"-t",text(&opts["t"]));}
         if !text(&opts["signal"]).is_empty(){append(&mut args,"-s",text(&opts["signal"]));}
         cli(&args)?;reply(fd,204,Value::Null);return Ok(());

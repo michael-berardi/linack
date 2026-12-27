@@ -1195,7 +1195,12 @@ pub fn save_archive(names: &Vec<String>, out_path: &str, want_platform: &str) ->
     }
     let work = format!("{}/run/save-{}-{}", util::cache_dir(), std::process::id(), util::random_id());
     util::make_dir(format!("{}/blobs/sha256", work).as_str())?;
+    let mut leases=Vec::new();
+    for name in names {
+        if let Ok(Some(i))=find_any(name.as_str(),want_platform) { leases.push(Lease::acquire(i.name.as_str(),&i.layers)); }
+    }
     let res = save_archive_inner(names, out_path, want_platform, work.as_str());
+    for l in leases {l.release();}
     let _ = std::fs::remove_dir_all(std::path::Path::new(work.as_str()));
     res
 }
@@ -1270,6 +1275,8 @@ pub fn load_archive(in_path: &str) -> Result<Vec<String>, String> {
     util::make_dir(util::image_dir().as_str())?;
     let work = format!("{}/run/load-{}-{}", util::cache_dir(), std::process::id(), util::random_id());
     util::make_dir(work.as_str())?;
+    let lock=std::fs::File::create(format!("{}/gc.lock",util::cache_dir())).map_err(|e|e.to_string())?;
+    lock.lock().map_err(|e|e.to_string())?;
     let res = load_archive_inner(in_path, work.as_str());
     let _ = std::fs::remove_dir_all(std::path::Path::new(work.as_str()));
     res
@@ -1626,6 +1633,8 @@ pub fn collect_in(cache_dir: &str, opts: &GcOptions, base_protected: &Protected)
     if util::is_dir(root) {
         let _ = util::ensure_cache_dir_at(root);
     }
+    let Ok(lock)=std::fs::File::create(format!("{}/gc.lock",root)) else {return 0;};
+    if lock.lock().is_err() {return 0;}
     let mut free = sweep_in(root);
     let blobs = format!("{}/oci/blobs/sha256", root);
     for f in util::files_in(blobs.as_str()) {

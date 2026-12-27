@@ -77,6 +77,36 @@ pub fn port(text: &str) -> Result<Port, String> {
     })
 }
 
+/// Matching bounded host and guest ranges; a guest-only range requests
+/// one ephemeral port per service. Bracketed IPv6 binds are TCP-only.
+pub fn ports_of(spec:&str)->Result<Vec<Port>,String> {
+    let (addr,rest)=if spec.starts_with("[") {
+        let (ip,rest)=spec.split_once("]:").ok_or("invalid IPv6 bind".to_string())?;
+        let addr=format!("{}]",ip);
+        if format!("{}:1",addr).parse::<SocketAddr>().is_err() || rest.ends_with("/udp") {return Err("invalid IPv6 TCP bind".to_string());}
+        (addr,rest.to_string())
+    } else {(String::new(),spec.to_string())};
+    let (nums,proto)=rest.split_once('/').unwrap_or((rest.as_str(),"tcp"));
+    let mut parts:Vec<String>=nums.split(':').map(|s|s.to_string()).collect();
+    let mut width=None;let mut starts=Vec::new();
+    for part in &parts {
+        if let Some((a,b))=part.split_once('-') {
+            let first=a.parse::<i64>().unwrap_or(0);let last=b.parse::<i64>().unwrap_or(0);
+            if first<1 || last>65535 || last<first || last-first>127 || width.unwrap_or(last-first)!=last-first {return Err("invalid port range (limit 128)".to_string());}
+            width=Some(last-first);starts.push(first);
+        } else {starts.push(0);}
+    }
+    if width.is_some() && starts.iter().rev().take(2).any(|n|*n==0) {return Err("port ranges must match".to_string());}
+    let mut result=Vec::new();
+    for i in 0..=width.unwrap_or(0) {
+        for j in 0..parts.len() {if starts[j]>0 {parts[j]=format!("{}",starts[j]+i);}}
+        let mut p=port(format!("{}/{}",parts.join(":"),proto).as_str())?;
+        if !addr.is_empty() {if parts.len()!=2 {return Err("expected [IPv6]:HOST:CONTAINER".to_string());} p.address=addr.clone();}
+        result.push(p);
+    }
+    Ok(result)
+}
+
 fn format_dns(ip: &str) -> String {
     if ip.contains(":") {
         format!("[{}]:53", ip)
@@ -406,7 +436,7 @@ pub fn listen(p: &Port, name: &str) -> Result<Listener, String> {
         }
         0
     });
-    let wake_addr = if p.address == "0.0.0.0" {
+    let wake_addr = if p.address=="[::]" {format!("[::1]:{}",bound_port)} else if p.address == "0.0.0.0" {
         format!("127.0.0.1:{}", bound_port)
     } else {
         format!("{}:{}", p.address, bound_port)
@@ -480,6 +510,9 @@ fn scoped_answers() {
 
 #[test]
 fn ports() {
+    assert_eq!(ports_of("127.0.0.1:8001-8003:81-83").unwrap()[2].inside,83);
+    assert!(ports_of("80-81:8000").is_err());
+    assert_eq!(ports_of("[::1]:8000:80").unwrap()[0].address,"[::1]".to_string());
     let p = port("8080:80").unwrap();
     assert!(p.address == "127.0.0.1" && p.outside == 8080 && p.inside == 80);
     assert_eq!(port("0.0.0.0:1:2/tcp").unwrap().address, "0.0.0.0".to_string());

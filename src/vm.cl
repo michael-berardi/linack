@@ -60,7 +60,7 @@ pub struct Volume {
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct Profile {
-    pub name: String, pub pid: i64, pub shape: Shape, pub started: u64, pub on_demand: bool, pub holds: bool
+    pub name: String, pub pid: i64, pub shape: Shape, pub started: u64, pub on_demand: bool, pub holds: bool, pub credit: bool
 }
 
 /// Where a request goes: the microVM of this process, or that of a profile.
@@ -96,6 +96,8 @@ fn start(shape: &Shape, volumes: &Vec<Volume>, warm_vols: bool) -> Result<(), St
     let dir = format!("{}/run", util::cache_dir());
     util::make_dir(dir.as_str())?;
     let id = util::random_id();
+    let mut locks=Vec::new();
+    for v in volumes { if v.disk { locks.push(lock_disk(v.path.as_str())?); } }
     let swap = format!("{}/{}.swap", dir, id);
     let console = format!("{}/{}.log", dir, id);
     let made = std::fs::File::create(swap.as_str()).and_then(|f| f.set_len(SCRATCH));
@@ -103,8 +105,6 @@ fn start(shape: &Shape, volumes: &Vec<Volume>, warm_vols: bool) -> Result<(), St
         let _ = std::fs::remove_file(swap.as_str());
         return Err(format!("cannot create {}: {}", swap, e));
     }
-    let mut locks=Vec::new();
-    for v in volumes { if v.disk { locks.push(lock_disk(v.path.as_str())?); } }
     let mut shares: Vec<Value> = Vec::new();
     for (i, v) in volumes.iter().enumerate() {
         shares.push(json!( {
@@ -403,7 +403,7 @@ pub fn start_warm(name: &str, shape: &Shape, on_demand: bool) -> Result<Session,
         }
     };
     let p = Profile {
-        name: name.to_string(), pid: 0, shape: shape.clone(), started: 0, on_demand: on_demand, holds: false
+        name: name.to_string(), pid: 0, shape: shape.clone(), started: 0, on_demand: on_demand, holds: false, credit:true
     };
     let payload = serde_json::to_string(&p).unwrap();
     let spawn_one = |exe: &str, payload: &str| {
@@ -811,7 +811,17 @@ fn carry(client_fd: i64, shares: Arc<Mutex<Shares>>, gate: &Arc<Mutex<Gate>>, so
             let up = std::thread::spawn(move || {
                 pump_in(client_fd, vm); 0
             });
-            pump_out(vm, client_fd);
+            if detached {
+                // A rejected duplicate name must not pin that container's
+                // shares or leave the rejected request's ports open.
+                detached=false;
+                while let Some((k,b))=client::next_frame(vm) {
+                    if k==b'S' { detached=true; }
+                    util::send(client_fd,k,&b);
+                    if k==b'X' {break;}
+                }
+                util::hang_up(client_fd);
+            } else {pump_out(vm,client_fd);}
             let _ = up.join();
             util::close_fd(vm);
             break;

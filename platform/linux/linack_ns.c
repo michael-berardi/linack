@@ -447,8 +447,8 @@ static u32 own_uid, own_gid; static i64 own_mode = -1;
 static void __attribute__((noreturn)) stop(const char *m) { say(cat("linack: ", m, NULL)); exit_(1); }
 static void copy_node(int from, const char *name, int to, const char *as);
 static void copy_children(int from, int to) {
-    char *buf = alloc(32768); i64 n;
-    while ((n = SC(61, from, buf, 32768, 0, 0)) > 0)
+    char *buf = alloc(4096); i64 n;
+    while ((n = SC(61, from, buf, 4096, 0, 0)) > 0)
         for (i64 at = 0; at < n;) { struct dent *d = (struct dent *)(buf + at); at += d->len; if (!eq(d->name, ".") && !eq(d->name, "..")) copy_node(from, d->name, to, d->name); }
     if (n < 0) stop(cat("cannot read a source folder: ", reason(n), NULL));
 }
@@ -518,7 +518,7 @@ static int open_in(int root, const char *path, int flags) { u64 how[3] = {(u64)(
 // ---- Requests ----
 #define MAX_ITEMS 4096
 struct req {
-    const char *dns, *since, *networks, *aliases, *hosts, *meta, *policy, *sig, *grace, *tail;
+    const char *credit, *dns, *since, *networks, *aliases, *hosts, *meta, *policy, *sig, *grace, *tail;
     const char *init, *readonly, *memory, *quota, *pids, *follow, *timestamps, *udp;
     const char *tmpfs[64], *binds[64], *secrets[64]; int ntmp, nbind, nsecret, groups[65], ngroups;
     const char *op, *name, *cwd, *user, *internal, *net, *host, *info, *own, *mode, *dst;
@@ -539,7 +539,7 @@ static void parse(char *b, u64 n) {
 #define TEXT(f) else if (eq(k, #f)) q.f = v
 #define LIST(key, f, c, max) else if (eq(k, key)) { if (q.c >= (max)) fatal("the request has too many entries: " key); q.f[q.c++] = v; }
         if (0) {} TEXT(op); TEXT(name); TEXT(cwd); TEXT(user); TEXT(internal); TEXT(net); TEXT(host); TEXT(info); TEXT(own); TEXT(mode); TEXT(dst);
-        TEXT(dns); TEXT(since); TEXT(networks); TEXT(aliases); TEXT(hosts); TEXT(meta); TEXT(policy); TEXT(sig); TEXT(grace); TEXT(tail);
+        TEXT(credit); TEXT(dns); TEXT(since); TEXT(networks); TEXT(aliases); TEXT(hosts); TEXT(meta); TEXT(policy); TEXT(sig); TEXT(grace); TEXT(tail);
         TEXT(init); TEXT(readonly); TEXT(memory); TEXT(quota); TEXT(pids); TEXT(follow); TEXT(timestamps); TEXT(udp);
         else if (eq(k, "group")) { if (q.ngroups == 64) fatal("too many mount sources"); q.groups[q.ngroups++] = q.nf; }
         LIST("secret", secrets, nsecret, 64)
@@ -558,7 +558,8 @@ struct loop_config { u32 fd, block; struct loop_info info; u64 res[8]; };
 static const char *mount_layer(const char *id) {
     if (!plain_name(id)) fatal("a layer has a bad name");
     char *at = cat("/run/l/", id, NULL); struct st s;
-    if (statat(AT_CWD, at, &s, 0) == 0) return at;
+    struct st parent; statat(AT_CWD,"/run/l",&parent,0);
+    if (statat(AT_CWD, at, &s, 0) == 0 && s.dev!=parent.dev) return at;
     int back = (int)open_(cat("/run/store/", id, ".sqfs", NULL), 0, 0);
     if (back < 0) fatal(cat("layer ", id, " is not in the store: ", reason(back), NULL));
     int ctl = (int)open_("/dev/loop-control", O_RDWR, 0); i64 r = ctl;
@@ -583,6 +584,11 @@ static void mount_layers(void) {
         const char *id=i<q.nl ? q.layers[i] : q.from[i-q.nl];
         if (!plain_name(id)) fatal("bad layer");
         if (statat(AT_CWD,cat("/run/l/",id,NULL),&st,0) || st.dev==dir.dev) { lock_run("/run/layers.lock",&l); break; }
+    }
+    if (l<0) {
+        for (int i=0; i<q.nl; i++) q.layers[i]=cat("/run/l/",q.layers[i],NULL);
+        for (int i=0; i<q.nf; i++) q.from[i]=cat("/run/l/",q.from[i],NULL);
+        return;
     }
     for (int i = 0; i < q.nl; i++) q.layers[i] = mount_layer(q.layers[i]);
     for (int i = 0; i < q.nf; i++) q.from[i] = mount_layer(q.from[i]);
@@ -1338,13 +1344,14 @@ static i64 recv_nb(int fd, void *buf, u64 n) {
 }
 static int supervise(i64 pid, int in, int out, int err) {
     static u8 b[FRAME], pend[PEND_CAP], ctrl[FRAME];
-    u32 pn = 0, po = 0;
+    u32 pn = 0, po = 0; int owe=0;
     u8 in_h[5]; u32 ih = 0, want = 0, ib = 0;
     int pidfd = (int)SC(434, pid, 0, 0, 0, 0), eof = 0, gone = 0, status = 0;
     if (in >= 0) SC(25, in, 4, O_NONBLOCK | O_RDWR, 0, 0);
     while (!gone || out >= 0 || err >= 0) {
         if (po > 0 && po == pn) pn = po = 0;
         else if (po > 0 && ih == 5 && in_h[0] == 'I' && pn + want > PEND_CAP) { memmove(pend, pend + po, pn - po); pn -= po; po = 0; }
+        if (owe && pn==po) { frame('A',"",0); owe=0; }
         int can_read = !(ih == 5 && in_h[0] == 'I' && in >= 0 && (pn - po) + want > PEND_CAP);
         int want_out = in >= 0 && (pn > po || (eof && q.tty));
         struct pfd p[5] = {{conn, can_read ? 1 : 0, 0}, {out, 1, 0}, {err, 1, 0}, {gone ? -1 : pidfd, 1, 0}, {want_out ? in : -1, 4, 0}};
@@ -1391,7 +1398,7 @@ static int supervise(i64 pid, int in, int out, int err) {
                     if (pn + want > PEND_CAP) break;
                 }
                 if (ib < want) {
-                    u8 *dst = (in_h[0] == 'I' && in >= 0) ? (pend + pn + ib) : (ctrl + ib);
+                    u8 *dst = ctrl + ib;
                     i64 k = recv_nb(conn, dst, want - ib);
                     if (k == -EAGAIN) break;
                     if (k <= 0) { close_(conn); conn = -1; kill_(pid, SIGKILL); break; }
@@ -1400,7 +1407,7 @@ static int supervise(i64 pid, int in, int out, int err) {
                 }
                 u8 ft = in_h[0]; u32 flen = want;
                 ih = 0; want = 0; ib = 0;
-                if (ft == 'I') { if (in >= 0) pn += flen; }
+                if (ft == 'I') { if (q.credit) owe=1; if (in >= 0) { memcpy(pend+pn,ctrl,flen); pn += flen; } }
                 else if (ft == 'E') {
                     eof = 1;
                     if (pn == po && in >= 0 && !q.tty) { if (in != out) close_(in); in = -1; eof = 0; }
@@ -1617,14 +1624,14 @@ static void restore_request(const char *dir) {
     q.nv=now.nv; memcpy(q.vols,now.vols,sizeof q.vols);
 }
 static void op_run(int inside) {
-    int stopped_copy=0;
+    int stopped_copy=0, guard=-1;
     const char *internal=q.internal, *dst=q.dst;
     if (eq(q.op,"resume") || (inside && internal)) {
         if (!q.name || !plain_name(q.name)) fatal("bad container name");
         char *dir=cat("/run/c/",q.name,NULL); struct st st;
         if (eq(q.op,"resume") || !statat(AT_CWD,cat(dir,"/exit",NULL),&st,0)) {
-            int lock; lock_run(cat(dir,"/guard",NULL),&lock);
-            if (lock<0 || statat(AT_CWD,cat(dir,"/exit",NULL),&st,0)) fatal("not an exited container");
+            lock_run(cat(dir,"/guard",NULL),&guard);
+            if (guard<0 || statat(AT_CWD,cat(dir,"/exit",NULL),&st,0)) fatal("not an exited container");
             restore_request(dir);
             inside=0;
             if (internal) {
@@ -1657,7 +1664,7 @@ static void op_run(int inside) {
         if (r == -EEXIST) fatal(cat("a container named ", q.name, " already exists; remove it with: linack rm -f ", q.name, NULL));
         if (r < 0) fatal(cat("cannot make the container folder: ", reason(r), NULL));
         if (!stopped_copy) c_dir = dir;
-        if (resuming) { unlink_(cat(dir,"/stop",NULL)); unlink_(cat(dir,"/exit",NULL)); }
+        if (resuming) { unlink_(cat(dir,"/stop",NULL)); unlink_(cat(dir,"/exit",NULL)); close_(guard); }
         if (!stopped_copy && !resuming && q.detach && q.keep && spill(cat(dir,"/request",NULL),request_data,request_size)) fatal("cannot save request");
         if (!stopped_copy && q.meta) spill_text(cat(dir, "/meta", NULL), q.meta);
         const char *host = q.host ? q.host : q.name; q.host = host;
@@ -2030,15 +2037,16 @@ __attribute__((used)) void agent_main(void) {
     mount_("devpts", "/dev/pts", "devpts", MS_NOSUID | MS_NOEXEC, "ptmxmode=0666,mode=620,gid=5"); mount_("shm", "/dev/shm", "tmpfs", MS_NOSUID | MS_NODEV, "mode=1777");
     SC(36, "/proc/self/fd", AT_CWD, "/dev/fd", 0, 0); net_up("lo"); SC(161, "linack", 6, 0, 0, 0);
     setup_groups();
+    char *cmd = slurp("/proc/cmdline", 4096, NULL); int net = 0, ros = 0; if (cmd) for (char *p = cmd; p; p = chr(p, ' ') ? chr(p, ' ') + 1 : NULL) { if (after(p, "linack.net=1")) net = 1; if (after(p, "linack.net=2")) net = 2; if (after(p, "linack.rosetta=1")) ros = 1; }
+    if (net==1) load_list("/lib/linack/net", "");
     load_list("/lib/linack/first", "");
     mkdir_("/run/modloop", 0755); mkdir_("/run/store", 0755); mkdir_("/run/l", 0755); i64 r = -1; for (int i = 0; i < 200 && (r = mount_("/dev/vda", "/run/modloop", "squashfs", MS_RDONLY, NULL)) < 0; i++) sleep_ms(1);
     if (r < 0) note(cat("the module disk: ", reason(r), NULL));
     load_list("/lib/linack/second", "/run/modloop/");
     char *rel = slurp("/proc/sys/kernel/osrelease", 128, NULL); if (rel && chr(rel, '\n')) *chr(rel, '\n') = 0;
     if (r == 0 && rel) mount_(cat("/run/modloop/modules/", rel, NULL), cat("/lib/modules/", rel, NULL), NULL, MS_BIND, NULL);  // for modprobe
-    swap_disk("/dev/vdb");
+    if (!fork_(0)) {swap_disk("/dev/vdb"); exit_(0);}
     if ((r = mount_("store", "/run/store", "virtiofs", MS_RDONLY, NULL)) < 0) note(cat("the image store: ", reason(r), NULL));
-    char *cmd = slurp("/proc/cmdline", 4096, NULL); int net = 0, ros = 0; if (cmd) for (char *p = cmd; p; p = chr(p, ' ') ? chr(p, ' ') + 1 : NULL) { if (after(p, "linack.net=1")) net = 1; if (after(p, "linack.net=2")) net = 2; if (after(p, "linack.rosetta=1")) ros = 1; }
     if (ros) {
         mkdir_("/run/rosetta", 0755); r = mount_("rosetta", "/run/rosetta", "virtiofs", 0, NULL); if (r == 0) r = mount_("binfmt_misc", "/proc/sys/fs/binfmt_misc", "binfmt_misc", 0, NULL);
         if (r == 0) r = spill_text("/proc/sys/fs/binfmt_misc/register", ":rosetta:M::\\x7fELF\\x02\\x01\\x01\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x02\\x00\\x3e\\x00:\\xff\\xff\\xff\\xff\\xff\\xfe\\xfe\\x00\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\xfe\\xff\\xff\\xff:/run/rosetta/rosetta:OCF");

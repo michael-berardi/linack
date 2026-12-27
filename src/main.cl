@@ -38,9 +38,13 @@ Containers
   exec [OPTIONS] NAME COMMAND...       run a command in a running container (--vm: in the warm microVM)
   shell [IMAGE]                        open a shell
   ps [-a]                              list containers
-  logs [-ft] [--tail N] NAME           show the output of a detached container
+  logs [-ft] [--tail N] [--since AGE] NAME           show the output of a detached container
   stop [-t SECONDS] NAME               stop a running container, otherwise the named VM
   kill [-s SIGNAL] NAME                send a signal (default KILL)
+  start NAME                           start an exited detached container
+  attach NAME                          follow new detached output (no stdin)
+  pause NAME, unpause NAME             freeze or resume a container
+  commit NAME IMAGE                    save writable changes as an image
   restart [-t SECONDS] NAME            restart a detached container
   port NAME                            list published ports
   stats [--no-stream] [NAME]           show CPU, RSS and process counts
@@ -62,7 +66,8 @@ Images
   rmi IMAGE...                         remove images
 
 Projects and storage
-  compose [-f FILE] [-p PROJECT] up [-d] [--build] | down [-v] | ps | logs | exec | stop | restart | build
+  engine                               serve a Docker HTTP subset in the foreground
+  compose [--profile NAME] [-f FILE] [-p PROJECT] up [-d] [--build] | down [-v] | ps | logs | exec | stop | restart | build
   network create|ls|inspect|rm         manage user-defined networks
   volume create|ls|inspect|rm|prune    manage named volumes
   system prune [-f] [--volumes]        clean up unused resources
@@ -89,10 +94,10 @@ Options of run
   -p [IP:]PORT:PORT    open a port of the Mac         --network user | nat | none | NAME
   --platform linux/arm64 | linux/amd64
   --cpus N  --memory SIZE                             --entrypoint PROGRAM
-  --hostname NAME  --pull always                      --rm             remove after exit
+  --hostname NAME  --pull always|missing|never        --rm             remove after exit
   --network-alias NAME  --add-host NAME:IP            -p HOST:PORT/udp publish UDP
   --read-only  --init  --pids-limit N  --tmpfs PATH[:OPTS]  --mount type=bind|volume|tmpfs,...
-  --restart no|always|unless-stopped|on-failure
+  --restart no|always|unless-stopped|on-failure  --shm-size SIZE  --dns IP  --label KEY=VALUE
   --cold               use a new microVM also when a warm one runs
   --profile NAME       use this warm microVM
 start takes --cpus, --memory, --network and --no-rosetta. build takes --secret id=NAME,src=FILE, --build-arg, --target, --platform, --no-cache, --network,
@@ -405,7 +410,7 @@ fn run(args: &[String]) -> Result<i32, String> {
     }
     let mut ports: Vec<Port> = Vec::new();
     for p in a.all("--publish", "-p") {
-        ports.push(net::port(p.as_str())?);
+        for port in net::ports_of(p.as_str())? {ports.push(port);}
     }
     if !ports.is_empty() && shape.net != "user" {
         return Err("-p works with --network user only".to_string());
@@ -555,6 +560,7 @@ fn run(args: &[String]) -> Result<i32, String> {
     let own_vm = a.has("--cold", "--cold");
     // A held connection: the microVM of a profile cannot end between here and the request.
     let mut held: i64 = -1;
+    let lease = oci::Lease::acquire(image.name.as_str(), &image.layers);
     let session = if detach {
         held = vm::start_and_hold(profile.as_str(), &Shape {
             net: if shape.net == "none" {
@@ -602,12 +608,18 @@ fn run(args: &[String]) -> Result<i32, String> {
     };
     let setup_err=connect_mounts(&session,fd,&volumes,&ports,name.as_str(),&mut meta,&mut r);
     if !setup_err.is_empty() {
+        lease.release();
         util::close_fd(fd);
         session.end();
         return Err(setup_err);
     }
+    if !detach && streams.input {
+        if !session.is_cold() && !vm::state(session.profile.as_str()).map(|p|p.credit).unwrap_or(false) {
+            util::close_fd(fd);lease.release();return Err("restart the VM to update its agent before using interactive input".to_string());
+        }
+        r.flag("credit",true);
+    }
     r.add("meta", meta.to_string().as_str());
-    let lease = oci::Lease::acquire(image.name.as_str(), &image.layers);
     r.send(fd);
     let ended = attend(fd, &if detach {
         Streams {
@@ -675,7 +687,7 @@ fn resume(s:&Session, name:&str, v:&mut Value) -> Result<(),String> {
     if let Some(map)=v["NetworkSettings"]["Ports"].as_object() {
         for (key,bindings) in map {
             if let Some(list)=bindings.as_array() { for b in list {
-                ports.push(net::port(format!("{}:{}:{}",b["HostIp"].as_str().unwrap_or(""),b["HostPort"].as_str().unwrap_or(""),key).as_str())?);
+                ports.push(net::ports_of(format!("{}:{}:{}",b["HostIp"].as_str().unwrap_or(""),b["HostPort"].as_str().unwrap_or(""),key).as_str())?[0].clone());
             } }
         }
     }
@@ -736,6 +748,10 @@ fn exec(args: &[String]) -> Result<i32, String> {
     if let Some(u) = a.get("--user", "-u") {
         r.add("user", u.as_str());
     }
+    if streams.input {
+        if !vm::state(s.profile.as_str()).map(|p|p.credit).unwrap_or(false) {return Err("restart the VM to update its agent before using interactive input".to_string());}
+        r.flag("credit",true);
+    }
     let _ = oci::touch_container_image(s.profile.as_str(), a.rest[0].as_str());
     let fd = s.open()?;
     r.send(fd);
@@ -769,7 +785,7 @@ fn shell(args: &[String]) -> Result<i32, String> {
     let mut r = Request::new("run");
     let t = Args::parse(&["-it".to_string()], &["-i", "-t"], &[], false)?;
     let streams = terminal(&mut r, &t)?;
-    r.add("arg", "/bin/sh");
+    r.add("arg", "/bin/sh"); r.flag("credit",true);
     let fd = match s.open() {
         Ok(f) => f,
         Err(e) => { s.end(); return Err(e); }
@@ -1067,6 +1083,7 @@ fn receive_copy(fd:i64,file:&std::fs::File,from:&str) -> Result<(),String> {
 fn copy_in(s: &Session, r: &Request, from: &str, name: &str, work: &str) -> Result<(), String> {
     let full=if from.starts_with("/") { from.to_string() } else { format!("{}/{}",std::env::current_dir().map_err(|e|e.to_string())?.display(),from) };
     let full=full.trim_end_matches('/');
+    if full.is_empty() || name==".." {return Err("invalid copy path".to_string());}
     let (dir, base) = full.rsplit_once('/').unwrap();
     let mut top = dir.to_string();
     let mut item = base.to_string();
@@ -1078,6 +1095,7 @@ fn copy_in(s: &Session, r: &Request, from: &str, name: &str, work: &str) -> Resu
     if top.is_empty() {
         top = "/".to_string();
     }
+    util::quiet_pipes();
     let mut child = match Command::new("tar").args(["--format", "gnutar", "--no-xattrs", "--no-mac-metadata", "-cf", "-", "-C", top.as_str(), "--"]).arg(format!("./{}", item)).env("COPYFILE_DISABLE", "1").stdout(Stdio::piped()).spawn() {
         Ok(c) => c, Err(e) => {
             return Err(format!("cannot run tar: {}", e));
@@ -1086,20 +1104,23 @@ fn copy_in(s: &Session, r: &Request, from: &str, name: &str, work: &str) -> Resu
     let out = child.stdout.take().unwrap();
     let fd = s.open()?;
     r.send(fd);
-    let mut b: Vec<u8> = Vec::new();
-    while util::read_some(out.as_raw_fd() as i64, &mut b, 65536) > 0 {
-        if !util::send(fd, b'I', &b) {
-            break;
+    let sender=std::thread::spawn(move || {
+        let mut b: Vec<u8> = Vec::new();
+        while util::read_some(out.as_raw_fd() as i64, &mut b, 65536) > 0 {
+            if !util::send(fd, b'I', &b) {
+                break;
+            }
         }
-    }
-    drop(out);
+        drop(out);
+        util::send(fd,b'E',&Vec::new()); 0
+    });
+    let e=attend(fd,&Streams{input:false,tty:false,tar:-2,keep:false,signals:false});
+    util::no_more(fd);
+    let _=sender.join();
+    util::close_fd(fd);
     let packed = match child.wait() {
         Ok(x) => x.success(), Err(_) => false
     };
-    let e = attend(fd, &Streams {
-        input: false, tty: false, tar: -1, keep: false, signals: false
-    });
-    util::close_fd(fd);
     let e = e?;
     if e.code != 0 || !packed {
         return Err(format!("cannot copy {}", from));
@@ -1635,6 +1656,7 @@ fn command(name: &str, rest: &[String]) -> Result<i32, String> {
     match name {
         "compose" => compose::run(rest),
         "engine" if rest.is_empty() => engine::serve(),
+        "_container" if rest.len()>=2 && ["start","stop","restart","pause","unpause","kill"].contains(&rest[0].as_str()) => manage(rest[0].as_str(),&rest[1..]),
         "run" => run(rest),
         "exec" => exec(rest),
         "shell" => shell(rest),
@@ -1731,6 +1753,7 @@ fn command(name: &str, rest: &[String]) -> Result<i32, String> {
 }
 
 fn main() {
+    util::quiet_pipes();
     let args: Vec<String> = std::env::args().collect::<Vec<String>>();
     let name = if args.len() > 1 {
         args[1].clone()
