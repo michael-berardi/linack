@@ -381,7 +381,7 @@ pub fn carry(fd: i64, sockets: &Sockets) {
         util::close_fd(fd);
         return;
     }
-    if h[0]==2 {unsafe {lk_echo(fd,&h);}util::close_fd(fd);return;}
+    if h[0]==2 || h[0]==66 {unsafe {lk_echo(fd,&h);}util::close_fd(fd);return;}
     let list = if h[0]&64!=0 {
         let mut addr=Vec::new();
         if util::read_full(fd,&mut addr,16)!=16 {util::close_fd(fd);return;}

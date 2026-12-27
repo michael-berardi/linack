@@ -79,8 +79,25 @@ int64_t lk_lookup(ClackString name,int64_t v6,ClackVec *out) {
 // Unprivileged datagram ICMP only. Confirm the exact target, id, sequence and payload.
 void lk_echo(int64_t fd,const ClackVec *h) {
     uint16_t size; uint8_t query[4096],reply[4200];
-    if (h->len!=7 || recv(fd,&size,2,MSG_WAITALL)!=2 || size<8 || size>sizeof query ||
-        recv(fd,query,size,MSG_WAITALL)!=size || query[0]!=8 || query[1]) return;
+    if (h->len!=7) return;
+    int v6 = ((uint8_t *)h->data)[0] == 66;
+    uint8_t addr6[16];
+    if (v6 && recv(fd,addr6,16,MSG_WAITALL)!=16) return;
+    if (recv(fd,&size,2,MSG_WAITALL)!=2 || size<8 || size>sizeof query ||
+        recv(fd,query,size,MSG_WAITALL)!=size) return;
+    if (v6) {
+        if (query[0]!=128 || query[1]) return;
+        struct sockaddr_in6 target={.sin6_family=AF_INET6};memcpy(&target.sin6_addr,addr6,16);
+        int s=socket(AF_INET6,SOCK_DGRAM,IPPROTO_ICMPV6); if (s<0) return;
+        fcntl(s,F_SETFD,FD_CLOEXEC);struct pollfd p={s,POLLIN,0};
+        if (!connect(s,(void *)&target,sizeof target) && send(s,query,size,0)==size && poll(&p,1,2200)>0) {
+            ssize_t n=recv(s,reply,sizeof reply,0);
+            if (n==size && reply[0]==129 && !reply[1] && !memcmp(query+4,reply+4,size-4)) lk_put(fd,(uint8_t *)"\1",1);
+        }
+        close(s);
+        return;
+    }
+    if (query[0]!=8 || query[1]) return;
     struct sockaddr_in target={.sin_family=AF_INET};memcpy(&target.sin_addr,(uint8_t *)h->data+1,4);
     int s=socket(AF_INET,SOCK_DGRAM,IPPROTO_ICMP); if (s<0) return;
     fcntl(s,F_SETFD,FD_CLOEXEC);struct pollfd p={s,POLLIN,0};

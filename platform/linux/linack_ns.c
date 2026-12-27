@@ -1121,23 +1121,98 @@ static u16 checksum(u8 *b,int n) {
     u32 sum=0;for (int i=0;i<n;i+=2) sum+=b[i]+(i+1<n?b[i+1]*256:0);
     while (sum>>16) sum=(sum&65535)+(sum>>16);return ~sum;
 }
+struct echo_req { int up, v6, n; i64 until; u8 addr[28], dst[16], pkt[1500]; };
+static void echo_reply(int raw, int raw6, struct echo_req *e) {
+    if (!e->v6) {
+        u16 size = (u16)(e->n - 20);
+        memcpy(e->pkt+16, e->pkt+12, 4); memcpy(e->pkt+12, e->addr+4, 4); memcpy(e->addr+4, e->pkt+16, 4);
+        e->pkt[20]=e->pkt[22]=e->pkt[23]=0; u16 sum=checksum(e->pkt+20, size); memcpy(e->pkt+22, &sum, 2);
+        sc6(206, raw, (i64)e->pkt, e->n, 0, (i64)e->addr, 16);
+    } else if (raw6 >= 0) {
+        e->pkt[0]=129; e->pkt[1]=e->pkt[2]=e->pkt[3]=0;
+        struct { u64 len; int lvl, typ; u8 addr[16]; u32 ifi; } out_c={36,41,50,{0},1};
+        memcpy(out_c.addr, e->dst, 16);
+        struct {void *b; u64 n;} oiv={e->pkt,(u64)e->n};
+        struct {void *name; u32 nl,p1; void *iov; u64 ni; void *ctl; u64 cl; int fl,p2;} om={e->addr,28,0,&oiv,1,&out_c,40,0,0};
+        SC(211, raw6, &om, 0, 0, 0);
+    }
+}
 static void echo_out(void) {
-    int raw=SC(198,2,3|O_CLOEXEC,1,0,0);u8 ip[4096];
+    int raw=SC(198,2,3|O_CLOEXEC,1,0,0);
+    int raw6=SC(198,10,3|O_CLOEXEC,58,0,0);
     if (raw<0) exit_(1);
     set_opt(raw,0,3,1);
+    if (raw6>=0) { set_opt(raw6,41,49,1); set_opt(raw6,41,78,1); }
+    static struct echo_req pend[16];
+    static u8 ip[1500];
     for (;;) {
-        int n=read_(raw,ip,sizeof ip);if (n<0) exit_(0);
-        if (n<28 || ip[0]!=0x45 || ip[20]!=8 || ip[21] || checksum(ip+20,n-20)) continue;
-        if (ip[16]==10 && ip[17]==89) continue;
-        u8 addr[16]={2};memcpy(addr+4,ip+16,4);
-        int up=to_mac(2,addr);if (up<0) continue;
-        u16 size=n-20;u8 ok=0;struct pfd p={up,1,0};
-        if (!write_all(up,&size,2) && !write_all(up,ip+20,size) && poll_(&p,1,3000)>0) read_(up,&ok,1);
-        close_(up);if (!ok) continue;
-        // Return only confirmed echo replies. Preserve the original id and payload.
-        memcpy(ip+16,ip+12,4);memcpy(ip+12,addr+4,4);memcpy(addr+4,ip+16,4);
-        ip[20]=ip[22]=ip[23]=0;u16 sum=checksum(ip+20,size);memcpy(ip+22,&sum,2);
-        sc6(206,raw,(i64)ip,n,0,(i64)addr,16);
+        struct pfd w[18]={{raw,1,0},{raw6>=0?raw6:-1,1,0}};
+        int idx[16], cnt=0;
+        for (int i=0;i<16;i++) if (pend[i].up>=0 && pend[i].n>0) { idx[cnt]=i; w[2+cnt]=(struct pfd){pend[i].up,1,0}; cnt++; }
+        if (poll_(w, 2+cnt, cnt ? 200 : -1)<0) continue;
+        i64 now=now_ms();
+        for (int i=0;i<cnt;i++) {
+            struct echo_req *e=&pend[idx[i]];
+            if (w[2+i].rev) {
+                u8 ok=0; if (read_(e->up,&ok,1)==1 && ok) echo_reply(raw,raw6,e);
+                close_(e->up); e->up=-1; e->n=0;
+            } else if (now>=e->until) { close_(e->up); e->up=-1; e->n=0; }
+        }
+        if (w[0].rev) {
+            int n=read_(raw,ip,sizeof ip);if (n<0) exit_(0);
+            if (n>=28 && ip[0]==0x45 && ip[20]==8 && !ip[21] && !checksum(ip+20,n-20) && !(ip[16]==10 && ip[17]==89)) {
+                int slot=-1; for (int i=0;i<16;i++) if (!pend[i].n) { slot=i; break; }
+                if (slot>=0) {
+                    u8 addr[16]={2};memcpy(addr+4,ip+16,4);
+                    int up=to_mac(2,addr);
+                    if (up>=0) {
+                        u16 size=(u16)(n-20);
+                        if (!write_all(up,&size,2) && !write_all(up,ip+20,size)) {
+                            struct echo_req *e=&pend[slot];
+                            e->up=up; e->v6=0; e->n=n; e->until=now_ms()+3000;
+                            memcpy(e->addr,addr,16); memcpy(e->pkt,ip,(u64)n);
+                        } else close_(up);
+                    }
+                }
+            }
+        }
+        if (raw6>=0 && w[1].rev) {
+            u8 src[28]={0}, ctl[128]={0}, dst[16]={0};
+            struct {void *b; u64 n;} iv={ip,sizeof ip};
+            struct {void *name; u32 nl,p1; void *iov; u64 ni; void *ctl; u64 cl; int fl,p2;} m={src,28,0,&iv,1,ctl,sizeof ctl,0,0};
+            i64 n=SC(212,raw6,&m,0,0,0);
+            if (n<8 || n>(i64)sizeof ip || ip[0]!=128 || ip[1]) continue;
+            int got_dst=0;
+            for (u64 off=0; off+36<=m.cl;) {
+                u64 clen; int clvl, ctyp;
+                memcpy(&clen,ctl+off,8); memcpy(&clvl,ctl+off+8,4); memcpy(&ctyp,ctl+off+12,4);
+                if (clen<16 || off+clen>m.cl) break;
+                if (clvl==41 && ctyp==50 && clen>=36) { memcpy(dst,ctl+off+16,16); got_dst=1; break; }
+                off += (clen+7)&~7ull;
+            }
+            if (!got_dst) continue;
+            u8 lo6[16]={0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1};
+            u8 own6[16]={0xfd,0x42,0,0,0,0,0,0,0,0,0,0,0,0,0,1};
+            if (!memcmp(dst,lo6,16) || !memcmp(dst,own6,16)) {
+                struct echo_req tmp; tmp.v6=1; tmp.n=(int)n;
+                memcpy(tmp.addr,src,28); memcpy(tmp.dst,dst,16); memcpy(tmp.pkt,ip,(u64)n);
+                echo_reply(raw,raw6,&tmp);
+            } else if ((dst[0]&0xe0)==0x20) {
+                int slot=-1; for (int i=0;i<16;i++) if (!pend[i].n) { slot=i; break; }
+                if (slot>=0) {
+                    u8 addr6[28]={10,0}; memcpy(addr6+8,dst,16);
+                    int up=to_mac(2,addr6);
+                    if (up>=0) {
+                        u16 size=(u16)n;
+                        if (!write_all(up,&size,2) && !write_all(up,ip,size)) {
+                            struct echo_req *e=&pend[slot];
+                            e->up=up; e->v6=1; e->n=(int)n; e->until=now_ms()+3000;
+                            memcpy(e->addr,src,28); memcpy(e->dst,dst,16); memcpy(e->pkt,ip,(u64)n);
+                        } else close_(up);
+                    }
+                }
+            }
+        }
     }
 }
 // Sets up the current network namespace. Its workers end with this one.
@@ -1145,6 +1220,7 @@ static const char *net_user(void) {
     net_up("lo"); u8 r[40]; int f = (int)SC(198, 2, 2 | O_CLOEXEC, 0, 0, 0); memset(r, 0, 40); memcpy(r, "lo:0", 4); r[16] = 2; memcpy(r + 20, OWN, 4); SC(29, f, 0x8916, r, 0, 0); memset(r + 16, 0, 24); r[16] = 2; memset(r + 20, 255, 4); SC(29, f, 0x891C, r, 0, 0); close_(f);
     i64 e = add_route(); if (e < 0) return cat("route: ", reason(e), NULL);
     spill_text("/proc/sys/net/ipv4/icmp_echo_ignore_all", "1");
+    spill_text("/proc/sys/net/ipv6/icmp/echo_ignore_all", "1");
     u8 any[16] = {2, 0, 0, 0, 127, 254, 254, 254}; int t = (int)SC(198, 2, 1 | O_CLOEXEC, 0, 0, 0), u = (int)SC(198, 2, 2 | O_CLOEXEC, 0, 0, 0); set_opt(u, 0, 20, 1); set_opt(u, 1, 8, 4 << 20);
     if ((e = SC(200, t, any, 16, 0, 0)) < 0 || (e = SC(201, t, 4096, 0, 0, 0)) < 0 || (e = SC(200, u, any, 16, 0, 0)) < 0) { close_(t); close_(u); return cat("sockets: ", reason(e), NULL); }
     int nf = syn_queue();
