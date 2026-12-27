@@ -58,7 +58,8 @@ fn add_list(args:&mut Vec<String>,flag:&str,values:&Value) {
 fn run_args(name:&str,c:&Value)->Result<Vec<String>,String> {
     let h=&c["HostConfig"]; let image=text(&c["Image"]);
     if !util::plain_name(name) || image.is_empty() || image.starts_with("-") || c.to_string().contains("\\u0000") {return Err("invalid name, image or NUL in configuration".to_string());}
-    if !h["SecurityOpt"].as_array().map(|a|a.is_empty()).unwrap_or(true) || !h["Devices"].as_array().map(|a|a.is_empty()).unwrap_or(true) {return Err("unsupported isolation options".to_string());}
+    if let Some(opts) = h["SecurityOpt"].as_array() { for o in opts { let s = text(o); if !matches!(s, "seccomp=unconfined"|"seccomp:unconfined"|"apparmor=unconfined"|"apparmor:unconfined"|"label=disable"|"label:disable") { return Err("unsupported isolation options".to_string()); } } }
+    if !h["Devices"].as_array().map(|a|a.is_empty()).unwrap_or(true) {return Err("unsupported isolation options".to_string());}
     let mut args=crate::row(&["run","-d","--name",name,"--pull","never"]);
     if yes(&h["Privileged"]) {args.push("--privileged".to_string());}
     add_list(&mut args,"--cap-add",&h["CapAdd"]); add_list(&mut args,"--cap-drop",&h["CapDrop"]);
@@ -258,14 +259,35 @@ fn archive(fd:i64,method:&str,name:&str,path:&str,file:&str)->Result<(),String> 
     Ok(())
 }
 
-fn transfer(fd:i64,method:&str,path:&str,opts:&Value,size:i64,chunked:bool,work:&str)->Result<(),String> {
+fn transfer(fd:i64,store:&Store,method:&str,path:&str,opts:&Value,size:i64,chunked:bool,work:&str)->Result<(),String> {
     let file=format!("{}/payload.tar",work);
     if method=="PUT" || method=="POST" {
         let out=std::fs::File::create(file.as_str()).map_err(|e|e.to_string())?;
         receive(fd,size,chunked,out.as_raw_fd() as i64)?;
     }
     if path=="build" {return build_context(fd,opts,file.as_str(),work);}
+    if path=="images/load" {
+        let loaded = oci::load_archive(file.as_str())?;
+        let mut body = String::new();
+        for img in &loaded { body.push_str(format!("{}\r\n", json!({"stream": format!("Loaded image: {}\n", img)})).as_str()); }
+        response(fd, 200, "application/json", body.as_str());
+        return Ok(());
+    }
     let name=path.split('/').nth(1).unwrap_or("");
+    if method=="PUT" && store.lock().unwrap().get(name).map(|v|!v["args"].is_null()).unwrap_or(false) {
+        let dst = text(&opts["path"]);
+        if !util::plain_name(name) || !dst.starts_with("/") || dst.contains('\0') { return Err("invalid copy path".to_string()); }
+        let saved = format!("{}/run/seed-{}-{}.tar", util::cache_dir(), name, util::random_id());
+        util::make_dir(format!("{}/run", util::cache_dir()).as_str())?;
+        std::fs::copy(file.as_str(), saved.as_str()).map_err(|e|e.to_string())?;
+        let mut db = store.lock().unwrap();
+        if let Some(entry) = db.get_mut(name) {
+            if !entry["seeds"].is_array() { entry["seeds"] = json!([]); }
+            entry["seeds"].as_array_mut().unwrap().push(json!(format!("{}:{}", saved, dst)));
+        }
+        reply(fd, 200, json!({}));
+        return Ok(());
+    }
     archive(fd,method,name,text(&opts["path"]),file.as_str())
 }
 
@@ -480,10 +502,10 @@ fn route(fd:i64,store:Store)->Result<(),String> {
     }
     if size<0 || (size!=0 && chunked) {return Err("invalid body size".to_string());}
     if expect {write(fd,"HTTP/1.1 100 Continue\r\n\r\n");}
-    if (path=="build" && method=="POST") || (path.starts_with("containers/") && path.ends_with("/archive") && matches!(method,"GET"|"HEAD"|"PUT")) {
+    if ((path=="build" || path=="images/load") && method=="POST") || (path.starts_with("containers/") && path.ends_with("/archive") && matches!(method,"GET"|"HEAD"|"PUT")) {
         let work=format!("{}/run/http-{}-{}",util::cache_dir(),std::process::id(),util::random_id());
         util::make_dir(work.as_str())?;
-        let result=transfer(fd,method,path,&opts,size,chunked,work.as_str());
+        let result=transfer(fd,&store,method,path,&opts,size,chunked,work.as_str());
         let _=std::fs::remove_dir_all(std::path::Path::new(work.as_str()));return result;
     }
     let bytes=receive(fd,size,chunked,-1)?;
@@ -627,8 +649,19 @@ fn route(fd:i64,store:Store)->Result<(),String> {
             store.lock().unwrap().insert(name.to_string(),done);return Ok(());
         }
     } else if action=="start" && post && !staged["args"].is_null() {
-        let args:Vec<String>=serde_json::from_value(staged["args"].clone()).map_err(|e|e.to_string())?;
-        cli(&args)?;store.lock().unwrap().remove(name);
+        let mut args:Vec<String>=serde_json::from_value(staged["args"].clone()).map_err(|e|e.to_string())?;
+        let mut seed_files: Vec<String> = Vec::new();
+        if let Some(seeds) = staged["seeds"].as_array() {
+            for s in seeds {
+                let spec = text(s);
+                if let Some((f, _)) = spec.rsplit_once(':') { seed_files.push(f.to_string()); }
+                args.insert(2, "--seed".to_string());
+                args.insert(3, spec.to_string());
+            }
+        }
+        let res = cli(&args);
+        for f in &seed_files { let _ = std::fs::remove_file(f.as_str()); }
+        res?;store.lock().unwrap().remove(name);
         event(&store,name,"start",&staged["config"]);
         {
             let db=store.clone();let cfg=staged["config"].clone();

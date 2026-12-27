@@ -694,6 +694,13 @@ impl Layer {
             p32(&mut id_bytes, *id);
         }
         let id_table = self.table(&id_bytes)?;
+        if nsets == 0 {
+            pairs.push(0);
+            p64(&mut sets, 0);
+            p32(&mut sets, 0);
+            p32(&mut sets, 0);
+            nsets = 1;
+        }
         let mut set_table = NONE;
         if nsets > 0 {
             let first = self.at;

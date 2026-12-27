@@ -408,19 +408,19 @@ static void parse_pax_in(const char *buf, i64 len, char **path, char **link, i64
         at += rec;
     }
 }
-static void tar_in(int dir) {
+static void tar_in(int in_fd, int dir) {
     char h[512], *name = NULL, *link = NULL, *gname = NULL, *glink = NULL;
     i64 psize = -1, gsize = -1;
     static u8 b[FRAME];
     u64 entry_mark = used;
-    while (read_all(0, h, 512) == 512) {
+    while (read_all(in_fd, h, 512) == 512) {
         if (all_zero(h, 512)) break;
         i64 size = oct(h + 124); char type = h[156];
         if (type == 'L' || type == 'K' || type == 'x' || type == 'g') {
             if (size < 0 || size > (4l << 20)) fatal("a header of the archive is too large");
             i64 padded = (size + 511) & ~511l;
             char *tmp = alloc((u64)padded + 1);
-            if (read_all(0, tmp, (u64)padded) != padded) fatal("the archive ended early");
+            if (read_all(in_fd, tmp, (u64)padded) != padded) fatal("the archive ended early");
             tmp[size] = 0;
             if (type == 'L') name = tmp;
             else if (type == 'K') link = tmp;
@@ -444,7 +444,7 @@ static void tar_in(int dir) {
         u64 l = strlen(n); while (l > 1 && n[l - 1] == '/') n[--l] = 0;
         u32 mode = (u32)oct(h + 100); i64 r = 0;
         if (!*n || eq(n, ".")) {
-            for (i64 left = (size + 511) & ~511l; left > 0;) { i64 k = read_all(0, b, (u64)(left > FRAME ? FRAME : left)); if (k <= 0) fatal("the archive ended early"); left -= k; }
+            for (i64 left = (size + 511) & ~511l; left > 0;) { i64 k = read_all(in_fd, b, (u64)(left > FRAME ? FRAME : left)); if (k <= 0) fatal("the archive ended early"); left -= k; }
             used = entry_mark; continue;
         }
         const char *leaf = NULL;
@@ -472,7 +472,7 @@ static void tar_in(int dir) {
             SC(35, pfd, leaf, 0, 0, 0);
             int fd = (int)openat_(pfd, leaf, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, mode); r = fd < 0 ? fd : 0;
             for (i64 left = (size + 511) & ~511l, data = size; left > 0;) {
-                i64 k = read_all(0, b, (u64)(left > FRAME ? FRAME : left)); if (k <= 0) fatal("the archive ended early");
+                i64 k = read_all(in_fd, b, (u64)(left > FRAME ? FRAME : left)); if (k <= 0) fatal("the archive ended early");
                 i64 w = data > k ? k : data; if (w > 0 && r == 0) r = write_all(fd, b, (u64)w);
                 data -= w; left -= k;
             }
@@ -633,7 +633,7 @@ struct req {
     const char *tmpfs[64], *binds[64], *secrets[64]; int ntmp, nbind, nsecret, groups[65], ngroups;
     const char *op, *name, *cwd, *user, *internal, *net, *host, *info, *own, *mode, *dst;
     const char *layers[256], *from[256], *vols[64], *src[1024], *args[MAX_ITEMS], *env[MAX_ITEMS];
-    int nl, nf, nv, ns, na, ne, tty, detach, keep, export, loose; int rows, cols, port; i64 time;
+    int nl, nf, nv, ns, na, ne, tty, detach, keep, export, loose, priv; int rows, cols, port; i64 time;
 };
 static struct req q;
 static void set_env(const char *kv) {
@@ -659,7 +659,7 @@ static void parse(char *b, u64 n) {
         LIST("tmpfs", tmpfs, ntmp, 64) LIST("bind", binds, nbind, 64)
         LIST("layer", layers, nl, 256) LIST("from", from, nf, 256) LIST("vol", vols, nv, 64) LIST("src", src, ns, 1024) LIST("arg", args, na, MAX_ITEMS - 1)
         else if (eq(k, "env")) set_env(v);
-        else if (eq(k, "tty")) q.tty = 1; else if (eq(k, "detach")) q.detach = 1; else if (eq(k, "keep")) q.keep = 1; else if (eq(k, "export")) q.export = 1; else if (eq(k, "loose")) q.loose = 1;
+        else if (eq(k, "tty")) q.tty = 1; else if (eq(k, "detach")) q.detach = 1; else if (eq(k, "keep")) q.keep = 1; else if (eq(k, "export")) q.export = 1; else if (eq(k, "loose")) q.loose = 1; else if (eq(k, "priv")) q.priv = 1;
         else if (eq(k, "rows")) q.rows = (int)num(v); else if (eq(k, "cols")) q.cols = (int)num(v); else if (eq(k, "time")) q.time = num(v); else if (eq(k, "port")) q.port = (int)num(v);
     }
 }
@@ -1209,6 +1209,8 @@ static void __attribute__((noreturn)) refuse(int code, const char *m) { char c =
 static void node(const char *p, int major, int minor) { SC(33, AT_CWD, p, S_IFCHR | 0666, (major << 8) | minor, 0); SC(53, AT_CWD, p, 0666, 0, 0); }
 struct tree { int fd; const char *to; int file; };
 static struct tree trees[196]; static int ntrees;
+static struct tree seeds[16]; static int nseeds;
+static void apply_seeds(void) { for (int i = 0; i < nseeds; i++) { mkdirs(seeds[i].to, 0755); int d = (int)open_(seeds[i].to, O_DIRECTORY, 0); if (d >= 0) { tar_in(seeds[i].fd, d); close_(d); } close_(seeds[i].fd); } nseeds = 0; }
 static void take_tree(const char *path, const char *to, int ro) {
     i64 fd = SC(428, AT_CWD, path, 1 | O_CLOEXEC, 0, 0); struct st s;
     if (fd < 0 || statat(AT_CWD, path, &s, 0)) fatal(cat("cannot share ", to, ": ", reason(fd), NULL));
@@ -1247,7 +1249,8 @@ static void container_mounts(void) {
     mkdir_("/proc", 0555); mkdir_("/sys", 0555); mkdir_("/dev", 0755); mkdir_("/tmp", 01777); mkdir_("/etc", 0755);
     i64 r = mount_("proc", "/proc", "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL);
     if (r < 0) refuse(125, cat("cannot mount /proc: ", reason(r), NULL));
-    mount_("sysfs", "/sys", "sysfs", MS_NOSUID | MS_NODEV | MS_NOEXEC | MS_RDONLY, NULL);
+    mount_("sysfs", "/sys", "sysfs", MS_NOSUID | MS_NODEV | MS_NOEXEC | (q.priv ? 0 : MS_RDONLY), NULL);
+    if (q.priv) { mkdir_("/sys/fs/cgroup", 0755); mount_("cgroup2", "/sys/fs/cgroup", "cgroup2", MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL); mount_("binfmt_misc", "/proc/sys/fs/binfmt_misc", "binfmt_misc", MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL); }
     mount_("tmpfs", "/dev", "tmpfs", MS_NOSUID, "mode=755,size=65536k");
     node("/dev/null", 1, 3); node("/dev/zero", 1, 5); node("/dev/full", 1, 7); node("/dev/random", 1, 8); node("/dev/urandom", 1, 9); node("/dev/tty", 5, 0);
     mkdir_("/dev/pts", 0755); mkdir_("/dev/shm", 01777); mkdir_("/dev/mqueue", 01777);
@@ -1436,7 +1439,7 @@ static void __attribute__((noreturn)) run_child(int in, int out, int err, int fr
             write_all(1,data,strlen(data));
         } else if (eq(q.internal, "tarin")) {
             struct st s; int d; if (statat(AT_CWD, q.dst, &s, 0) || (s.mode & S_IFMT) != S_IFDIR) stop(cat(q.dst, ": no such folder in the container", NULL));
-            d = (int)open_(q.dst, O_DIRECTORY, 0); tar_in(d);
+            d = (int)open_(q.dst, O_DIRECTORY, 0); tar_in(0, d);
         } else if (eq(q.internal, "isdir")) { struct st s; exit_(statat(AT_CWD, q.dst, &s, 0) == 0 && (s.mode & S_IFMT) == S_IFDIR ? 0 : 1); }
         exit_(0);
     }
@@ -1843,6 +1846,7 @@ static void mount_volume(const char *v) {  // tag|name in the share|guest path|r
         if (nmounted_tags < 64) memcpy(mounted_tags[nmounted_tags++], tag, strlen(tag) + 1);
     }
     if (*name) at = cat(at, "/", name, NULL);
+    if (eq(how, "seed")) { if (nseeds >= 16) fatal("too many archive seeds"); int fd = (int)open_(at, O_CLOEXEC, 0); if (fd < 0) fatal("cannot open archive seed"); seeds[nseeds].fd = fd; seeds[nseeds].to = to; seeds[nseeds++].file = 1; return; }
     if (eq(how,"disk") || eq(how,"diskro")) at=linux_volume(at);
     take_tree(at, to, eq(how, "ro") || eq(how,"diskro"));
 }
@@ -1909,7 +1913,18 @@ static void join_group(int inside) {
             (q.pids && spill_text(cat(path, "/pids.max", NULL), q.pids)) ||
             (q.quota && spill_text(cat(path, "/cpu.max", NULL), q.quota))) refuse(125, "cannot apply cgroup limit");
     }
-    if (spill_text(cat(path, "/cgroup.procs", NULL), "0") && (required || inside)) refuse(125, "cannot join cgroup");
+    if (spill_text(cat(path, "/cgroup.procs", NULL), "0")) {
+        int joined = 0;
+        if (inside) {
+            char *cpid = slurp(cat("/run/c/", q.name, "/pid", NULL), 32, NULL);
+            char *cg = cpid ? slurp(cat("/proc/", cpid, "/cgroup", NULL), 4096, NULL) : NULL;
+            if (cg) {
+                const char *sub = after(cg, "0::");
+                if (sub) { char *copy = cat(sub, NULL); char *nl = chr(copy, '\n'); if (nl) *nl = 0; if (!spill_text(cat("/sys/fs/cgroup", copy, "/cgroup.procs", NULL), "0")) joined = 1; }
+            }
+        }
+        if (!joined && (required || inside)) refuse(125, "cannot join cgroup");
+    }
 }
 static char *request_data; static u32 request_size;
 // Retain the immutable request and upper in /run. Volume handles are
@@ -2094,7 +2109,7 @@ again:;
         if (inside) { r = SC(268, ns[4], 0, 0, 0, 0); for (int i = 0; i < nns; i++) close_(ns[i]); if (r < 0) refuse(125, cat("cannot join the container: ", reason(r), NULL)); }
         else if (!base) {
             if ((r = SC(49, root, 0, 0, 0, 0)) < 0 || (r = mount_(".", "/", NULL, MS_MOVE, NULL)) < 0 || (r = SC(51, ".", 0, 0, 0, 0)) < 0 || (r = SC(49, "/", 0, 0, 0, 0)) < 0) refuse(125, cat("cannot enter the image: ", reason(r), NULL));
-            if (!stopped_copy) { container_mounts(); temporary_mounts(); place_trees(); }
+            if (!stopped_copy) { container_mounts(); temporary_mounts(); place_trees(); apply_seeds(); }
             if (q.readonly && mount_(NULL, "/", NULL, 32 | MS_BIND | MS_RDONLY, NULL) < 0) refuse(125, "cannot make root read-only");
         }
         run_child(pi[0], po[1], pe[1], from);
@@ -2102,6 +2117,8 @@ again:;
     for (int i = 0; i < nns; i++) close_(ns[i]);
     close_(pt[1]); close_(ph[0]); close_(pi[0]); close_(po[1]); close_(pe[1]); if (from >= 0) close_(from);
     for (int i = 0; i < ntrees; i++) close_(trees[i].fd);
+    for (int i = 0; i < nseeds; i++) close_(seeds[i].fd);
+    nseeds = 0;
     int in = pi[1], out = po[0], err = pe[0]; char c; i64 n;
     while ((n = read_(pt[0], &c, 1)) == 1) {
         if (c == 'P') { int m = -1, p; read_all(pt[0], &m, 4); p = (int)SC(434, pid, 0, 0, 0, 0); in = out = (int)SC(438, p, m, 0, 0, 0); err = -1; close_(p); write_(ph[1], "k", 1); if (in < 0) { kill_(pid, SIGKILL); fatal("cannot take over the terminal"); } continue; }

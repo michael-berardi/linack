@@ -270,7 +270,7 @@ fn volume(text: &str) -> Result<Volume, String> {
     };
     if util::is_dir(full.as_str()) {
         return Ok(Volume {
-            path: full, name: String::new(), guest: p[1].clone(), ro: ro, disk:false
+            path: full, name: String::new(), guest: p[1].clone(), ro: ro, disk:false, seed:false
         });
     }
     let (dir, name) = full.rsplit_once('/').unwrap();
@@ -282,7 +282,7 @@ fn volume(text: &str) -> Result<Volume, String> {
             "/".to_string()
         } else {
             dir.to_string()
-        }, name: name.to_string(), guest: p[1].clone(), ro: ro, disk:false
+        }, name: name.to_string(), guest: p[1].clone(), ro: ro, disk:false, seed:false
     })
 }
 
@@ -409,6 +409,7 @@ fn limits(a:&Args,r:&mut Request)->Result<Value,String> {
         opts[key]=json!(values);
     }
     r.add("caps",format!("{}",caps).as_str());
+    r.flag("priv",privileged);
     let mut limits=Vec::new();
     let mut wire=Vec::new();
     for spec in a.all("--ulimit","--ulimit") {
@@ -425,7 +426,7 @@ fn limits(a:&Args,r:&mut Request)->Result<Value,String> {
 
 fn run(args: &[String]) -> Result<i32, String> {
     let a = Args::parse(args, &["-i", "--interactive", "-t", "--tty", "-d", "--detach", "--rm", "--cold", "--init", "--privileged", "--read-only", "--no-healthcheck"],
-    &["-v", "--volume", "-e", "--env", "--env-file", "-w", "--workdir", "-u", "--user", "--name", "--platform", "--network", "--net", "--cpus", "--cpu", "-m", "--memory", "--entrypoint", "-h", "--hostname", "--pull", "--profile", "-p", "--publish", "--network-alias", "--tmpfs", "--add-host", "--restart", "--pids-limit", "--mount", "--label", "-l", "--dns", "--shm-size", "--health-cmd", "--health-test", "--health-retries", "--health-interval", "--health-timeout", "--health-start-period","--cap-add","--cap-drop","--ulimit"], false)?;
+    &["-v", "--volume", "-e", "--env", "--env-file", "-w", "--workdir", "-u", "--user", "--name", "--platform", "--network", "--net", "--cpus", "--cpu", "-m", "--memory", "--entrypoint", "-h", "--hostname", "--pull", "--profile", "-p", "--publish", "--network-alias", "--tmpfs", "--add-host", "--restart", "--pids-limit", "--mount", "--seed", "--label", "-l", "--dns", "--shm-size", "--health-cmd", "--health-test", "--health-retries", "--health-interval", "--health-timeout", "--health-start-period","--cap-add","--cap-drop","--ulimit"], false)?;
     if a.rest.is_empty() {
         return Err("run needs an image, for example: linack run alpine:3.20 uname -a".to_string());
     }
@@ -439,6 +440,11 @@ fn run(args: &[String]) -> Result<i32, String> {
         volumes.push(volume(v.as_str())?);
     }
     let mut tmpfs = a.all("--tmpfs", "--tmpfs");
+    for spec in a.all("--seed", "--seed") {
+        let mut v = volume(spec.as_str())?;
+        v.ro = true; v.seed = true;
+        volumes.push(v);
+    }
     for m in a.all("--mount", "--mount") {
         let opts = mount_options(m.as_str());
         let kind = opts.get("type").map(|x| x.as_str()).unwrap_or("volume");
@@ -741,7 +747,7 @@ fn connect_mounts(session:&Session, fd:i64, volumes:&Vec<Volume>, ports:&Vec<Por
                 } else {
                     format!("{}/{}", tag, v.name)
                 };
-                r.add("vol", format!("vols|{}|{}|{}", sub, v.guest, if v.disk { if v.ro {"diskro"} else {"disk"} } else if v.ro {
+                r.add("vol", format!("vols|{}|{}|{}", sub, v.guest, if v.seed { "seed" } else if v.disk { if v.ro {"diskro"} else {"disk"} } else if v.ro {
                     "ro"
                 } else {
                     "rw"

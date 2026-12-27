@@ -54,7 +54,7 @@ pub struct Shape {
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct Volume {
-    pub path: String, pub name: String, pub guest: String, pub ro: bool, pub disk:bool
+    pub path: String, pub name: String, pub guest: String, pub ro: bool, pub disk:bool, pub seed:bool
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
