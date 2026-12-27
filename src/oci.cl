@@ -2,6 +2,8 @@
 // Images: names, records on the disk, private registry auth, pull/push/tag/save/load/inspect.
 
 use std::collections::HashMap;
+use std::sync::{Arc,Mutex};
+use std::sync::atomic::{AtomicBool,Ordering};
 use std::os::fd::AsRawFd;
 use std::process:: {
     Command, Stdio
@@ -1001,7 +1003,7 @@ pub fn inspect_json(image: &Image) -> Value {
     })
 }
 
-fn fetch_layer(base: String, path: String, auth: Vec<String>, allow_http: bool, cacert: String, digest: String) -> Result<(), String> {
+fn fetch_layer(base: String, path: String, auth: Vec<String>, allow_http: bool, cacert: String, digest: String,cancel:&AtomicBool) -> Result<(), String> {
     let id = hex(digest.as_str())?;
     let done = util::layer_path(id.as_str());
     if util::exists(done.as_str()) {
@@ -1011,7 +1013,7 @@ fn fetch_layer(base: String, path: String, auth: Vec<String>, allow_http: bool, 
         base: base, path: path, auth: auth, allow_http: allow_http, cacert: cacert
     };
     let packed = util::partial(format!("{}/{}", util::blob_dir(), id).as_str());
-    r.blob(digest.as_str(), packed.as_str())?;
+    boot::download(format!("{}/{}/blobs/{}",r.base,r.path,digest).as_str(),&r.auth,id.as_str(),packed.as_str(),r.allow_http,r.cacert.as_str(),cancel)?;
     let made = layer::convert(packed.as_str(), done.as_str());
     let _ = std::fs::remove_file(packed.as_str());
     made?;
@@ -1087,27 +1089,27 @@ fn pull_once(name:&str, platform:&str, quiet:bool) -> Result<Image,String> {
         }
     }
     let lease = Lease::acquire(r.full().as_str(), &ids);
-    let mut started: Vec<String> = Vec::new();
-    let mut jobs: Vec<std::thread::JoinHandle<Result<(), String>>> = Vec::new();
-    let mut failed = String::new();
-    for (digest, id) in digests {
-        if !started.contains(&id) {
-            started.push(id);
-            let (b, p, a, ah, ca) = (reg.base.clone(), reg.path.clone(), reg.auth.clone(), reg.allow_http, reg.cacert.clone());
-            if jobs.len() >= 3 {
-                let j = jobs.remove(0);
-                if let Err(e) = j.join().unwrap_or(Err("a download stopped".to_string())) {
-                    failed = e;
+    let count=digests.len().min(3);digests.reverse();
+    let queue=Arc::new(Mutex::new(digests));let cancel=Arc::new(AtomicBool::new(false));
+    let mut jobs=Vec::new();
+    for _ in 0..count {
+        let queue=queue.clone();let cancel=cancel.clone();
+        let (b,p,a,ah,ca)=(reg.base.clone(),reg.path.clone(),reg.auth.clone(),reg.allow_http,reg.cacert.clone());
+        jobs.push(std::thread::spawn(move || {
+            while !cancel.load(Ordering::SeqCst) {
+                let entry=queue.lock().unwrap().pop();let Some((digest,_))=entry else {break;};
+                if let Err(e)=fetch_layer(b.clone(),p.clone(),a.clone(),ah,ca.clone(),digest,&cancel) {
+                    if !cancel.swap(true,Ordering::SeqCst) {return e;}
+                    break;
                 }
             }
-            if !failed.is_empty() { break; }
-            jobs.push(std::thread::spawn(move || fetch_layer(b, p, a, ah, ca, digest)));
-        }
+            String::new()
+        }));
     }
+    let mut failed=String::new();
     for j in jobs {
-        if let Err(e) = j.join().unwrap_or(Err("a download stopped".to_string())) {
-            failed = e;
-        }
+        let e=j.join().unwrap_or("a download stopped".to_string());
+        if !e.is_empty() {failed=e;}
     }
     if !failed.is_empty() {
         lease.release();

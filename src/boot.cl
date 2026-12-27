@@ -3,6 +3,7 @@
 // The files belong to one fixed Alpine release, are fetched once over HTTPS and must have the SHA-256 written here.
 
 use std::os::fd::AsRawFd;
+use std::sync::atomic::{AtomicBool,Ordering};
 use std::process:: {
     Command, Stdio
 };
@@ -78,6 +79,10 @@ pub fn fetch(url: &str, headers: &Vec<String>, sum: &str, to: &str) -> Result<()
 
 /// Fetches one file with optional HTTP loopback allowance and custom CA cert.
 pub fn fetch_with(url: &str, headers: &Vec<String>, sum: &str, to: &str, allow_http: bool, cacert: &str) -> Result<(), String> {
+    download(url,headers,sum,to,allow_http,cacert,&AtomicBool::new(false))
+}
+
+pub fn download(url:&str,headers:&Vec<String>,sum:&str,to:&str,allow_http:bool,cacert:&str,cancel:&AtomicBool)->Result<(),String> {
     let tmp = partial(to);
     let mut c = Command::new("curl");
     let protos = if allow_http { "=http,https" } else { "=https" };
@@ -89,22 +94,24 @@ pub fn fetch_with(url: &str, headers: &Vec<String>, sum: &str, to: &str, allow_h
         c.args(["-K", "-"]);
     }
     c.arg("--output").arg(tmp.as_str()).arg("--").arg(url);
-    let out = if headers.is_empty() {
-        c.output()
-    } else {
-        c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        match c.spawn() {
-            Ok(mut child) => {
-                if let Some(sin) = child.stdin.take() {
-                    let cfg = curl_headers_config(headers);
-                    let _ = write_fd(sin.as_raw_fd() as i64, &cfg);
-                    drop(sin);
-                }
-                child.wait_with_output()
-            }
-            Err(e) => Err(e),
+    c.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped());
+    let mut child=c.spawn().map_err(|e|format!("cannot run curl: {}",e))?;
+    if let Some(sin)=child.stdin.take() {
+        if !headers.is_empty() {write_fd(sin.as_raw_fd() as i64,&curl_headers_config(headers));}
+    }
+    // Only the worker which spawned this child may cancel and reap it.
+    loop {
+        if cancel.load(Ordering::SeqCst) {
+            let _=child.kill();let _=child.wait();let _=std::fs::remove_file(tmp.as_str());
+            return Err("download cancelled".to_string());
         }
-    };
+        match child.try_wait() {
+            Ok(Some(_))=>break,
+            Ok(None)=>std::time::sleep_ms(10),
+            Err(e)=>{let _=child.kill();let _=child.wait();let _=std::fs::remove_file(tmp.as_str());return Err(e.to_string());}
+        }
+    }
+    let out=child.wait_with_output();
     let result = match out {
         Ok(o) => if o.status.success() {
             Ok(())

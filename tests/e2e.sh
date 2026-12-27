@@ -430,6 +430,7 @@ D
 "$L" rm -f node >/dev/null
 is 'TCP connect reports refusal before first write' "$("$L" exec python python -c "import socket; s=socket.socket();s.settimeout(3); print(s.connect_ex(('host.docker.internal',${host##*:})))")" 111
 "$L" rm -f python >/dev/null
+python3 tests/cancellation.py "$L"; is "cancel stalled registry peer on checksum failure" $? 0
 # Only a loopback registry, short-lived credentials and a private client config.
 mkdir "$W/auth" "$W/docker"
 password=$(openssl rand -hex 16)
