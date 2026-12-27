@@ -1427,7 +1427,7 @@ fn load_archive_inner(in_path: &str, work: &str) -> Result<Vec<String>, String> 
         };
         let mut queue: Vec<(Value, String)> = Vec::new();
         for desc in mans {
-            let t = desc["annotations"]["org.opencontainers.image.ref.name"].as_str().unwrap_or("").to_string();
+            let t = desc["annotations"]["io.containerd.image.name"].as_str().or(desc["annotations"]["org.opencontainers.image.ref.name"].as_str()).unwrap_or("").to_string();
             queue.push((desc.clone(), t));
         }
         let mut qi: usize = 0;
@@ -1441,7 +1441,7 @@ fn load_archive_inner(in_path: &str, work: &str) -> Result<Vec<String>, String> 
             let mval: Value = serde_json::from_str(mtext.as_str()).map_err(|_| "invalid OCI manifest blob".to_string())?;
             if let Some(sub) = mval["manifests"].as_array() {
                 for sdesc in sub {
-                    let st = sdesc["annotations"]["org.opencontainers.image.ref.name"].as_str().unwrap_or("");
+                    let st = sdesc["annotations"]["io.containerd.image.name"].as_str().or(sdesc["annotations"]["org.opencontainers.image.ref.name"].as_str()).unwrap_or("");
                     let tag = if !st.is_empty() { st.to_string() } else { inherited_tag.clone() };
                     queue.push((sdesc.clone(), tag));
                 }
@@ -1467,7 +1467,7 @@ fn load_archive_inner(in_path: &str, work: &str) -> Result<Vec<String>, String> 
                 }
             }
             if layer_ids.is_empty() { return Err("OCI archive has no filesystem layers".to_string()); }
-            let tag_name = if !inherited_tag.is_empty() { inherited_tag.as_str() } else { desc["annotations"]["org.opencontainers.image.ref.name"].as_str().unwrap_or("") };
+            let tag_name = if !inherited_tag.is_empty() { inherited_tag.as_str() } else { desc["annotations"]["io.containerd.image.name"].as_str().or(desc["annotations"]["org.opencontainers.image.ref.name"].as_str()).unwrap_or("") };
             let ref_str = if tag_name.is_empty() { format!("loaded:{}", &mhex[..12]) } else { tag_name.to_string() };
             let r = Reference::parse(ref_str.as_str())?;
             let img = Image {
