@@ -586,6 +586,7 @@ fn reg_read_body(fd: i64, size: i64, chunked: bool, out_file: Option<&mut std::f
     let mut f_opt = out_file;
     loop {
         let mut left = size;
+        if left < 0 { return Err("invalid body length".to_string()); }
         if chunked {
             let Some(h) = reg_http_line(fd) else { return Err("truncated chunk".to_string()); };
             let digits = h.split(';').next().unwrap_or("");
@@ -595,6 +596,7 @@ fn reg_read_body(fd: i64, size: i64, chunked: bool, out_file: Option<&mut std::f
                 break;
             }
         }
+        if left < 0 || (f_opt.is_none() && left > 16777216 - mem.len() as i64) { return Err("invalid registry body length".to_string()); }
         while left > 0 {
             let n = if left > 65536 { 65536 } else { left };
             if util::read_full(fd, &mut buf, n) != n { return Err("truncated body".to_string()); }
@@ -611,63 +613,78 @@ fn reg_read_body(fd: i64, size: i64, chunked: bool, out_file: Option<&mut std::f
     Ok(mem)
 }
 
-fn import_manifest_into_oci(reg: &RegState, work: &str, mval: &Value, mdigest: &str, tags: &Vec<String>) -> Result<String, String> {
-    let cdig = mval["config"]["digest"].as_str().unwrap_or("");
-    let chex = cdig.strip_prefix("sha256:").ok_or("missing config digest")?;
-    let cpath = format!("{}/blobs/{}", work, chex);
-    let ctext = std::fs::read_to_string(cpath.as_str()).map_err(|e| format!("missing config blob: {}", e))?;
-    let cval: Value = serde_json::from_str(ctext.as_str()).map_err(|_| "invalid image config".to_string())?;
-    let arch = cval["architecture"].as_str().unwrap_or("arm64");
-    let plat = oci::platform(arch)?;
-    let mut layer_ids: Vec<String> = Vec::new();
-    util::make_dir(util::store_dir().as_str())?;
-    util::make_dir(util::image_dir().as_str())?;
-    if let Some(layers) = mval["layers"].as_array() {
-        for l in layers {
-            let ldig = l["digest"].as_str().unwrap_or("");
-            let Some(lhex) = ldig.strip_prefix("sha256:") else { continue; };
-            let lpath = format!("{}/blobs/{}", work, lhex);
-            let target = util::layer_path(lhex);
-            if !util::exists(target.as_str()) {
-                layer::convert(lpath.as_str(), target.as_str())?;
-            }
-            layer_ids.push(lhex.to_string());
-        }
+// A load succeeds only after all non-attestation manifests and their blobs
+// were processed. In particular, don't silently turn a missing amd64 child
+// into a successful arm64-only build. Delay tag publication until then.
+fn prepare_image(work: &str, manifest: &Value, digest: &str, lease: &oci::Lease, pinned: &mut Vec<String>) -> Result<(oci::Image, String), String> {
+    let config = manifest["config"]["digest"].as_str().unwrap_or("");
+    let cfg = oci::hex(config)?;
+    let text = std::fs::read_to_string(format!("{}/blobs/{}", work, cfg)).map_err(|e| format!("missing config {}: {}", config, e))?;
+    let val: Value = serde_json::from_str(text.as_str()).map_err(|_| "invalid image config".to_string())?;
+    if val["os"].as_str() != Some("linux") { return Err("expected a Linux image".to_string()); }
+    let plat = oci::platform(val["architecture"].as_str().ok_or("missing image architecture")?)?;
+    let layers = manifest["layers"].as_array().ok_or("missing image layers")?;
+    let mut ids = Vec::new();
+    for l in layers { ids.push(oci::hex(l["digest"].as_str().unwrap_or(""))?); }
+    if ids.is_empty() {
+        // A config-only scratch image still needs a lowerdir for overlayfs.
+        let empty = "\0".repeat(1024);
+        let id = std::crypto::sha256::str(empty.as_str());
+        util::write_file(format!("{}/blobs/{}", work, id).as_str(), empty.as_str())?;
+        ids.push(id);
     }
-    if layer_ids.is_empty() {
-        // Scratch image with config only: synthesize an empty layer so Linack can run it.
-        let empty_tar = format!("{}/empty.tar", work);
-        if !util::exists(empty_tar.as_str()) {
-            let zeros = vec![0u8; 1024];
-            std::fs::write(empty_tar.as_str(), &zeros).map_err(|e| e.to_string())?;
-        }
-        let eid = std::crypto::sha256::file(empty_tar.as_str())?;
-        let target = util::layer_path(eid.as_str());
+    for id in &ids { pinned.push(id.clone()); }
+    lease.update("", pinned);
+    for id in &ids {
+        let target = util::layer_path(id.as_str());
         if !util::exists(target.as_str()) {
-            layer::convert(empty_tar.as_str(), target.as_str())?;
+            layer::convert(format!("{}/blobs/{}", work, id).as_str(), target.as_str())?;
         }
-        layer_ids.push(eid);
     }
-    let settings = oci::settings_of(&cval);
-    let mut save_tags = tags.clone();
-    if save_tags.is_empty() {
-        save_tags.push(format!("sha256-load:{}", &chex[..12]));
+    Ok((oci::Image {
+        name: String::new(), platform: plat, digest: digest.to_string(), layers: ids,
+        settings: oci::settings_of(&val), created: util::now(), built: true,
+    }, config.to_string()))
+}
+
+fn image_manifests(work: &str, manifest: &Value, digest: &str) -> Result<Vec<(Value, String)>, String> {
+    let Some(sub) = manifest["manifests"].as_array() else { return Ok(vec![(manifest.clone(), digest.to_string())]); };
+    let mut children = Vec::new();
+    for desc in sub {
+        if desc["annotations"]["vnd.docker.reference.type"].as_str() == Some("attestation-manifest")
+            || desc["platform"]["os"].as_str() == Some("unknown") { continue; }
+        let d = desc["digest"].as_str().unwrap_or("");
+        let path = format!("{}/manifests/{}", work, oci::hex(d)?);
+        let text = std::fs::read_to_string(path.as_str()).map_err(|e| format!("missing image manifest {}: {}", d, e))?;
+        let m: Value = serde_json::from_str(text.as_str()).map_err(|_| "invalid child manifest".to_string())?;
+        children.push((m, d.to_string()));
     }
-    for t in &save_tags {
-        let Ok(r) = oci::Reference::parse(t.as_str()) else { continue; };
-        let img = oci::Image {
-            name: r.full(),
-            platform: plat.clone(),
-            digest: mdigest.to_string(),
-            layers: layer_ids.clone(),
-            settings: settings.clone(),
-            created: util::now(),
-            built: true,
-        };
-        oci::save(&img)?;
+    if children.is_empty() { return Err("image index contains no runnable manifest".to_string()); }
+    Ok(children)
+}
+
+fn import_index(work: &str, manifest: &Value, digest: &str, tags: &Vec<String>, lease: &oci::Lease) -> Result<String, String> {
+    let children = image_manifests(work, manifest, digest)?;
+    util::make_dir(util::store_dir().as_str())?;
+    let mut images: Vec<oci::Image> = Vec::new();
+    let mut pinned = Vec::new();
+    let mut first = String::new();
+    for (m, d) in children {
+        let (img, config) = prepare_image(work, &m, d.as_str(), lease, &mut pinned)?;
+        if images.iter().any(|i| i.platform == img.platform) { return Err(format!("duplicate {} in image index", img.platform)); }
+        if first.is_empty() { first = config; }
+        images.push(img);
     }
-    let _ = reg;
-    Ok(cdig.to_string())
+    let mut names = Vec::new();
+    for t in tags { names.push(oci::Reference::parse(t.as_str())?.full()); }
+    if names.is_empty() { names.push(format!("docker.io/library/sha256-load:{}", &first[7..19])); }
+    for name in names {
+        for img in &mut images {
+            img.name = name.clone();
+            oci::save(img)?;
+        }
+    }
+    Ok(first)
 }
 
 fn mirror_manifest_for(reg: &RegState, repo: &str, reference: &str) -> Option<(String, String, Vec<u8>)> {
@@ -791,128 +808,76 @@ fn reg_query_digest(query: &str) -> String {
     String::new()
 }
 
+fn commit_blob(fd: i64, repo: &str, work: &str, path: &str, dig: &str) -> bool {
+    let actual = std::crypto::sha256::file(path);
+    if actual.is_err() || actual.as_ref().ok() != oci::hex(dig).as_ref().ok() {
+        let _ = std::fs::remove_file(path);
+        return reg_reply(fd, 400, "", "application/json", b"{\"errors\":[{\"code\":\"DIGEST_INVALID\"}]}", false);
+    }
+    let dst = format!("{}/blobs/{}", work, actual.unwrap());
+    if std::fs::rename(path, dst.as_str()).is_err() { return false; }
+    let hdr = format!("Docker-Content-Digest: {}\r\nLocation: /v2/{}/blobs/{}\r\n", dig, repo, dig);
+    reg_reply(fd, 201, hdr.as_str(), "application/octet-stream", b"", false)
+}
+
 fn reg_handle_upload(fd: i64, method: &str, repo: &str, tail: &str, query: &str, size: i64, chunked: bool, head: bool, work: &str, load_prefix: &str) -> bool {
-    if !repo.starts_with(load_prefix) {
-        let _ = reg_read_body(fd, size, chunked, None);
-        return reg_reply(fd, 400, "", "application/json", b"{\"errors\":[]}", head);
+    if !repo.starts_with(load_prefix) { return false; }
+    let start = method == "POST" && tail.is_empty();
+    if !start && !matches!(method, "PUT" | "PATCH") { return false; }
+    let uuid = if start { util::random_id() } else { tail.trim_end_matches('/').to_string() };
+    if uuid.len() != 12 || !uuid.chars().all(|c| c.is_ascii_hexdigit()) { return false; }
+    let path = format!("{}/uploads/{}", work, uuid);
+    let Ok(mut f) = std::fs::OpenOptions::new().create(start).append(true).open(path.as_str()) else { return false; };
+    if reg_read_body(fd, size, chunked, Some(&mut f)).is_err() { return false; }
+    drop(f);
+    let dig = reg_query_digest(query);
+    if method == "PUT" || (start && !dig.is_empty()) {
+        return commit_blob(fd, repo, work, path.as_str(), dig.as_str());
     }
-    if method == "POST" && tail.is_empty() {
-        let uuid = util::random_id();
-        let upath = format!("{}/uploads/{}", work, uuid);
-        let _ = util::make_dir(format!("{}/uploads", work).as_str());
-        let Ok(mut f) = std::fs::File::create(upath.as_str()) else { return false; };
-        let _ = reg_read_body(fd, size, chunked, Some(&mut f));
-        drop(f);
-        let qdig = reg_query_digest(query);
-        if !qdig.is_empty() {
-            if let Some(hex) = qdig.strip_prefix("sha256:") {
-                let _ = util::make_dir(format!("{}/blobs", work).as_str());
-                let dst = format!("{}/blobs/{}", work, hex);
-                let _ = std::fs::rename(upath.as_str(), dst.as_str());
-                let hdr = format!("Docker-Content-Digest: {}\r\nLocation: /v2/{}/blobs/{}\r\n", qdig, repo, qdig);
-                return reg_reply(fd, 201, hdr.as_str(), "application/octet-stream", b"", head);
-            }
-            return reg_reply(fd, 400, "", "application/json", b"{}", head);
+    let sz = util::size_of(path.as_str());
+    let end = if sz > 0 { sz - 1 } else { 0 };
+    let hdr = format!("Location: /v2/{}/blobs/uploads/{}\r\nDocker-Upload-UUID: {}\r\nRange: 0-{}\r\n", repo, uuid, uuid, end);
+    reg_reply(fd, 202, hdr.as_str(), "application/octet-stream", b"", head)
+}
+
+fn store_manifest(reg: &RegState, id: &str, reference: &str, work: &str, text: &str) -> Result<String, String> {
+    let tags = reg.lock().unwrap().jobs.get(id).map(|j| j.tags.clone()).ok_or("unknown BuildKit load")?;
+    let value: Value = serde_json::from_str(text).map_err(|_| "invalid manifest JSON".to_string())?;
+    let hex = std::crypto::sha256::str(text);
+    let digest = format!("sha256:{}", hex);
+    if reference.starts_with("sha256:") && digest != reference { return Err("manifest checksum mismatch".to_string()); }
+    util::write_file(format!("{}/manifests/{}", work, hex).as_str(), text)?;
+    if !reference.starts_with("sha256:") {
+        let lease = oci::Lease::acquire("", &Vec::new());
+        let result = import_index(work, &value, digest.as_str(), &tags, &lease);
+        lease.release();
+        let config = result?;
+        if let Some(job) = reg.lock().unwrap().jobs.get_mut(id) {
+            job.manifest_digest = digest.clone();
+            job.config_digest = config;
         }
-        let hdr = format!("Location: /v2/{}/blobs/uploads/{}\r\nDocker-Upload-UUID: {}\r\nRange: 0-0\r\n", repo, uuid, uuid);
-        return reg_reply(fd, 202, hdr.as_str(), "application/octet-stream", b"", head);
     }
-    if method == "PATCH" || method == "PUT" {
-        let uuid = tail.trim_end_matches('/');
-        let upath = format!("{}/uploads/{}", work, uuid);
-        let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(upath.as_str()) else { return false; };
-        if reg_read_body(fd, size, chunked, Some(&mut f)).is_err() { return false; }
-        drop(f);
-        let sz = util::size_of(upath.as_str());
-        if method == "PATCH" {
-            let end = if sz > 0 { sz - 1 } else { 0 };
-            let hdr = format!("Location: /v2/{}/blobs/uploads/{}\r\nDocker-Upload-UUID: {}\r\nRange: 0-{}\r\n", repo, uuid, uuid, end);
-            return reg_reply(fd, 202, hdr.as_str(), "application/octet-stream", b"", head);
-        }
-        let qdig = reg_query_digest(query);
-        if let Some(hex) = qdig.strip_prefix("sha256:") {
-            let actual = std::crypto::sha256::file(upath.as_str()).unwrap_or(String::new());
-            if actual != hex {
-                let _ = std::fs::remove_file(upath.as_str());
-                return reg_reply(fd, 400, "", "application/json", b"{\"errors\":[{\"code\":\"DIGEST_INVALID\"}]}", head);
-            }
-            let _ = util::make_dir(format!("{}/blobs", work).as_str());
-            let dst = format!("{}/blobs/{}", work, hex);
-            let _ = std::fs::rename(upath.as_str(), dst.as_str());
-            let hdr = format!("Docker-Content-Digest: {}\r\nLocation: /v2/{}/blobs/{}\r\n", qdig, repo, qdig);
-            return reg_reply(fd, 201, hdr.as_str(), "application/octet-stream", b"", head);
-        }
-        return reg_reply(fd, 400, "", "application/json", b"{}", head);
-    }
-    let _ = reg_read_body(fd, size, chunked, None);
-    reg_404(fd, "BLOB_UPLOAD_UNKNOWN", head)
+    Ok(digest)
 }
 
 fn reg_handle_manifest_put(fd: i64, reg: &RegState, repo: &str, reference: &str, size: i64, chunked: bool, head: bool, work: &str, load_prefix: &str) -> bool {
+    let Some(id) = repo.strip_prefix(load_prefix) else { return false; };
     let Ok(body) = reg_read_body(fd, size, chunked, None) else { return false; };
-    let Some(solve_id) = repo.strip_prefix(load_prefix) else {
-        return reg_reply(fd, 400, "", "application/json", b"{}", head);
-    };
-    let mtext = String::from_utf8_lossy(&body).to_string();
-    let mhex = std::crypto::sha256::str(mtext.as_str());
-    let mdig = format!("sha256:{}", mhex);
-    let _ = util::make_dir(format!("{}/manifests", work).as_str());
-    let _ = std::fs::write(format!("{}/manifests/{}", work, mhex).as_str(), &body);
-    let mut import_err = String::new();
-    if !reference.starts_with("sha256:") {
-        let tags = reg.lock().unwrap().jobs.get(solve_id).map(|j| j.tags.clone()).unwrap_or(Vec::new());
-        if let Ok(mval) = serde_json::from_str::<Value>(mtext.as_str()) {
-            if let Some(sub) = mval["manifests"].as_array() {
-                let mut first_cfg = String::new();
-                for desc in sub {
-                    if desc["annotations"]["vnd.docker.reference.type"].as_str() == Some("attestation-manifest")
-                        || desc["platform"]["os"].as_str() == Some("unknown")
-                    {
-                        continue;
-                    }
-                    let sdig = desc["digest"].as_str().unwrap_or("");
-                    if let Some(shex) = sdig.strip_prefix("sha256:") {
-                        let spath = format!("{}/manifests/{}", work, shex);
-                        if let Ok(stxt) = std::fs::read_to_string(spath.as_str()) {
-                            if let Ok(sval) = serde_json::from_str::<Value>(stxt.as_str()) {
-                                match import_manifest_into_oci(reg, work, &sval, sdig, &tags) {
-                                    Ok(cd) => { if first_cfg.is_empty() { first_cfg = cd; } }
-                                    Err(e) => { import_err = e; break; }
-                                }
-                            }
-                        }
-                    }
-                }
-                if let Some(job) = reg.lock().unwrap().jobs.get_mut(solve_id) {
-                    job.manifest_digest = mdig.clone();
-                    job.config_digest = first_cfg;
-                }
-            } else {
-                match import_manifest_into_oci(reg, work, &mval, mdig.as_str(), &tags) {
-                    Ok(cd) => {
-                        if let Some(job) = reg.lock().unwrap().jobs.get_mut(solve_id) {
-                            job.manifest_digest = mdig.clone();
-                            job.config_digest = cd;
-                        }
-                    }
-                    Err(e) => { import_err = e; }
-                }
-            }
-        } else {
-            import_err = "invalid manifest JSON".to_string();
+    let Ok(text) = String::from_utf8(body) else { return false; };
+    match store_manifest(reg, id, reference, work, text.as_str()) {
+        Ok(digest) => {
+            let hdr = format!("Docker-Content-Digest: {}\r\n", digest);
+            reg_reply(fd, 201, hdr.as_str(), "application/json", b"", head)
         }
-    }
-    if import_err.is_empty() {
-        let hdr = format!("Docker-Content-Digest: {}\r\n", mdig);
-        reg_reply(fd, 201, hdr.as_str(), "application/json", b"", head)
-    } else {
-        let err_body = json!({"errors": [{"code": "MANIFEST_INVALID", "message": import_err}]}).to_string();
-        reg_reply(fd, 400, "", "application/json", err_body.as_bytes(), head)
+        Err(e) => {
+            let body = json!({"errors": [{"code": "MANIFEST_INVALID", "message": e}]}).to_string();
+            reg_reply(fd, 400, "", "application/json", body.as_bytes(), head)
+        }
     }
 }
 
 fn reg_handle_manifest_get(fd: i64, reg: &RegState, repo: &str, reference: &str, head: bool, work: &str, load_prefix: &str) -> bool {
-    if let Some(hex) = reference.strip_prefix("sha256:") {
+    if let Ok(hex) = oci::hex(reference) {
         let ip = format!("{}/mirror/idx-{}", work, hex);
         if util::exists(ip.as_str()) {
             let hdr = format!("Docker-Content-Digest: {}\r\n", reference);
@@ -950,7 +915,7 @@ fn reg_serve_conn(fd: i64, reg: RegState) {
             if h.is_empty() { break; }
             if let Some((k, v)) = h.split_once(':') {
                 let vl = v.trim();
-                if k.eq_ignore_ascii_case("content-length") { size = vl.parse::<i64>().unwrap_or(0); }
+                if k.eq_ignore_ascii_case("content-length") { size = vl.parse::<i64>().unwrap_or(-1); }
                 else if k.eq_ignore_ascii_case("transfer-encoding") && vl.eq_ignore_ascii_case("chunked") { chunked = true; }
                 else if k.eq_ignore_ascii_case("expect") { expect = true; }
                 else if k.eq_ignore_ascii_case("connection") && vl.eq_ignore_ascii_case("close") { close_after = true; }
@@ -973,7 +938,7 @@ fn reg_serve_conn(fd: i64, reg: RegState) {
                 reg_handle_upload(fd, method, repo, tail, query, size, chunked, head, work.as_str(), load_prefix.as_str())
             } else if let Some((repo, dig)) = rest.split_once("/blobs/") {
                 let _ = reg_read_body(fd, size, chunked, None);
-                if let Some(hex) = dig.strip_prefix("sha256:") {
+                if let Ok(hex) = oci::hex(dig) {
                     let p1 = format!("{}/blobs/{}", work, hex);
                     let p2 = format!("{}/mirror/{}", work, hex);
                     let hdr = format!("Docker-Content-Digest: {}\r\n", dig);
@@ -1012,6 +977,7 @@ fn start_registry() -> Result<RegState, String> {
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
     let work = format!("{}/run/bkreg-{}-{}", util::cache_dir(), std::process::id(), util::random_id());
     util::make_dir(work.as_str())?;
+    for folder in ["blobs", "manifests", "uploads"] { util::make_dir(format!("{}/{}", work, folder).as_str())?; }
     let state: RegState = Arc::new(Mutex::new(RegInner {
         port,
         token: util::random_id(),
@@ -1754,4 +1720,13 @@ fn hpack_and_solve_rewrite() {
     assert_eq!(rw.orig_names, "docker.io/library/app:latest".to_string());
     assert!(rw.internal_ref.starts_with("10.0.2.2:43210/linack-load-tok123/"));
     assert!(String::from_utf8_lossy(&rewritten).contains("10.0.2.2:43210/linack-load-tok123/"));
+}
+
+#[test]
+fn load_rejects_incomplete_indexes() {
+    let dir = format!("{}/run/missing-{}", util::cache_dir(), util::random_id());
+    let unknown = json!({"platform":{"os":"unknown"}});
+    assert!(image_manifests(dir.as_str(), &json!({"manifests":[unknown]}), "").is_err());
+    let child = json!({"digest":format!("sha256:{}", "a".repeat(64)),"platform":{"os":"linux","architecture":"amd64"}});
+    assert!(image_manifests(dir.as_str(), &json!({"manifests":[child]}), "").is_err());
 }

@@ -815,7 +815,7 @@ impl Registry {
     }
 }
 
-fn hex(digest: &str) -> Result<String, String> {
+pub fn hex(digest: &str) -> Result<String, String> {
     let h = digest.strip_prefix("sha256:").unwrap_or("").to_string();
     if h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit()) {
         Ok(h)
