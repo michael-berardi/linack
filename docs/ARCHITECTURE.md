@@ -15,7 +15,7 @@ The Clack side: `main.cl` (commands), `engine.cl` (optional HTTP adapter), `vm.c
 
 `linack init`, or the first command that needs it, downloads four files of the Alpine Linux 3.21.10 release: kernel, module disk, first modules and the small root file system. Their SHA-256 sums are in `src/boot.cl`. They come from the release folder, whose files do not change; packages in Alpine's repository are replaced with each security fix, so a fixed version would stop being available. Linack unpacks the kernel, because the framework starts only a plain one, and adds the agent to the root file system.
 
-The agent loads the modules, mounts Rosetta and the image store, and listens on a virtio socket. Swap setup runs independently; the network interface modules load only for NAT.
+Cold containers and builds use an agent-only initramfs without Alpine userspace or VM-level network workers. Warm profiles and shells keep Alpine. The agent loads the modules, mounts Rosetta and the image store, and listens on a virtio socket. Swap setup runs independently; the network interface modules load only for NAT.
 
 - **Cold:** the microVM belongs to the `linack` process. When that ends, also by `kill -9`, macOS ends the microVM.
 - **Warm:** `linack start` leaves a process in the background that owns the microVM and passes connections on from a private Unix socket. `run` uses the warm microVM `default` when it is there, unless `--cold` asks for a new one. `run -d` starts it if needed, and it ends when the last `--rm` container exits and the last client disconnects. Detached containers without `--rm` retain their logs and keep the VM until removed. An explicit `linack start` keeps the VM up until stopped.

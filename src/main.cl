@@ -932,7 +932,7 @@ fn shell(args: &[String]) -> Result<i32, String> {
         list.push("/bin/sh".to_string());
         return exec(&list);
     }
-    let s = vm::cold(&vm::default_shape(), &Vec::new())?;
+    let s = vm::shell_vm(&vm::default_shape())?;
     let mut r = Request::new("run");
     let t = Args::parse(&["-it".to_string()], &["-i", "-t"], &[], false)?;
     let streams = terminal(&mut r, &t)?;
@@ -1601,7 +1601,7 @@ fn doctor() -> Result<i32, String> {
     let since = std::time::Instant::now();
     let mut shape = vm::default_shape();
     shape.net = "none".to_string();
-    let booted = vm::cold(&shape, &Vec::new()).and_then(|s| {
+    let booted = vm::shell_vm(&shape).and_then(|s| {
         let mut r = Request::new("run"); r.add("arg", "/bin/true"); let e = simple(&s, &r, true); let ms = since.elapsed().as_millis(); s.end(); e.map(|x| (x.code, ms))
     });
     match booted {

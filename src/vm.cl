@@ -90,7 +90,7 @@ pub fn default_shape() -> Shape {
     }
 }
 
-fn start(shape: &Shape, volumes: &Vec<Volume>, profile: &str, sockets:net::Sockets) -> Result<(), String> {
+fn start(shape: &Shape, volumes: &Vec<Volume>, profile: &str, sockets:net::Sockets,lean:bool) -> Result<(), String> {
     boot::prepare(false)?;
     util::make_dir(util::store_dir().as_str())?;
     let dir = format!("{}/run", util::cache_dir());
@@ -124,7 +124,7 @@ fn start(shape: &Shape, volumes: &Vec<Volume>, profile: &str, sockets:net::Socke
         }));
     }
     let config = json!( {
-        "kernel": boot::kernel(), "initrd": boot::initrd(), "modules": boot::modules(), "swap": swap.clone(), "console": console.clone(),
+        "kernel": boot::kernel(), "initrd": if lean {boot::lean()}else{boot::initrd()}, "modules": boot::modules(), "swap": swap.clone(), "console": console.clone(),
         "persistent":attach.clone(),
         "cmdline": format!("console=hvc0 quiet panic=1 root=/dev/ram0 rdinit=/init linack.disk={} linack.net={} linack.rosetta={}",if fresh {2} else if warm_vols {1} else {0}, if shape.net == "nat" {
             1
@@ -212,12 +212,17 @@ fn start(shape: &Shape, volumes: &Vec<Volume>, profile: &str, sockets:net::Socke
     result
 }
 
+pub fn shell_vm(shape:&Shape)->Result<Session,String> {
+    start(shape,&Vec::new(),"",net::Sockets::default(),false)?;
+    Ok(Session{profile:String::new()})
+}
+
 pub fn cold(shape: &Shape, volumes: &Vec<Volume>) -> Result<Session, String> {
     cold_with_sockets(shape,volumes,net::Sockets::default())
 }
 
 pub fn cold_with_sockets(shape:&Shape,volumes:&Vec<Volume>,sockets:net::Sockets)->Result<Session,String> {
-    start(shape, volumes, "",sockets)?;
+    start(shape, volumes, "",sockets,true)?;
     Ok(Session {
         profile: String::new()
     })
@@ -919,7 +924,7 @@ pub fn host(text: &str) -> Result<(), String> {
     let socket = socket_path(p.name.as_str());
     let _ = std::fs::remove_file(socket.as_str());
     let sockets=net::Sockets::default();
-    start(&p.shape, &Vec::new(), p.name.as_str(),sockets.clone())?;
+    start(&p.shape, &Vec::new(), p.name.as_str(),sockets.clone(),false)?;
     let listener = match UnixListener::bind(socket.as_str()) {
         Ok(l) => l, Err(e) => {
             return Err(format!("cannot listen on {}: {}", socket, e));

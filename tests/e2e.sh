@@ -9,7 +9,7 @@ if [ "$(uname -s)" = Darwin ]; then
 fi
 DIR="${LINACK_E2E_DIR:-$(mktemp -d)}"
 export LINACK_CACHE_DIR="$DIR/cache" LINACK_DATA_DIR="$DIR/data" LINACK_CONFIG_DIR="$DIR/config" LINACK_NO_UPDATE_CHECK=1
-W="$(mktemp -d)"
+W="$(mktemp -d "${TMPDIR:-/tmp}/lk.XXXXXX")"
 passed=0; failed=0
 finish() { if [ -n "${api:-}" ]; then kill "$api" 2>/dev/null; fi; "$L" stop --all >/dev/null 2>&1; rm -rf "$W"; [ -n "${LINACK_E2E_DIR:-}" ] || rm -rf "$DIR"; }
 trap finish EXIT
@@ -20,6 +20,7 @@ I=alpine:3.20
 "$L" init >/dev/null || exit 1
 "$L" pull "$I" >/dev/null || exit 1
 has "a cold microVM runs arm64 Linux" "$("$L" run --rm $I uname -a)" "aarch64 Linux"
+is "cold initrd omits Alpine userspace" "$(tar -tf "$LINACK_CACHE_DIR/boot/container.cpio" | grep -c busybox)" 0
 is "standard input" "$(echo hello | "$L" run --rm -i $I cat)" hello
 is "large output" "$("$L" run --rm $I head -c 50000000 /dev/zero | wc -c | tr -d ' ')" 50000000
 "$L" run --rm $I sh -c 'exit 42'; is "exit code" $? 42

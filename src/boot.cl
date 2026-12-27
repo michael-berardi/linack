@@ -56,6 +56,8 @@ pub fn initrd() -> String {
     format!("{}/initramfs.cpio", boot_dir())
 }
 
+pub fn lean()->String {format!("{}/container.cpio",boot_dir())}
+
 pub fn modules() -> String {
     format!("{}/modloop-virt", boot_dir())
 }
@@ -69,7 +71,7 @@ fn stamp() -> String {
 }
 
 pub fn ready() -> bool {
-    std::fs::read_to_string(format!("{}/stamp", boot_dir())).unwrap_or(String::new()) == stamp() && exists(kernel().as_str()) && exists(initrd().as_str()) && exists(modules().as_str())
+    std::fs::read_to_string(format!("{}/stamp", boot_dir())).unwrap_or(String::new()) == stamp() && exists(kernel().as_str()) && exists(initrd().as_str()) && exists(lean().as_str()) && exists(modules().as_str())
 }
 
 /// Fetches one file over HTTPS and refuses it when its SHA-256 is another one.
@@ -223,6 +225,11 @@ fn build_initrd(dir: &str, to: &str) -> Result<(), String> {
         all.push(0u8);
     }
     let none: Vec<u8> = Vec::new();
+    // Cold containers and builds need neither Alpine userspace nor its
+    // shell. Keep those for explicit VM commands and interactive shells.
+    let mut minimal=Vec::new();
+    for d in ["dev","proc","sys","run","mnt","tmp","etc","lib"] {cpio(&mut minimal,d,0o40755,&none);}
+    let common=all.len();
     let mut first = String::new();
     let mut net = String::new();
     let mut second = String::new();
@@ -255,6 +262,10 @@ fn build_initrd(dir: &str, to: &str) -> Result<(), String> {
     while all.len() % 512 != 0 {
         all.push(0u8);
     }
+    append(&mut minimal,&all[common..].to_vec());
+    let small=lean();let temp=partial(small.as_str());
+    std::fs::write(temp.as_str(),&minimal).map_err(|e|e.to_string())?;
+    std::fs::rename(temp,small).map_err(|e|e.to_string())?;
     let tmp = partial(to);
     if let Err(e) = std::fs::write(tmp.as_str(), &all) {
         return Err(format!("cannot write {}: {}", to, e));

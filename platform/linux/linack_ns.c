@@ -2565,7 +2565,7 @@ __attribute__((used)) void agent_main(void) {
         if (r < 0) note(cat("Rosetta: ", reason(r), NULL));
     }
     if (net == 1 && !fork_(0)) dhcp();
-    if (net == 2) { const char *bad = net_user(); if (bad) note(cat("the network: ", bad, NULL)); spill_text("/etc/resolv.conf", USER_DNS); }
+    if (net == 2 && !statat(AT_CWD,"/bin/sh",&(struct st){0},0)) { const char *bad = net_user(); if (bad) note(cat("the network: ", bad, NULL)); spill_text("/etc/resolv.conf", USER_DNS); }
     int s = (int)SC(198, 40, 1 | O_CLOEXEC, 0, 0, 0); u32 addr[4] = {40, PORT, 0xffffffffu, 0};
     if (s < 0 || SC(200, s, addr, 16, 0, 0) < 0 || SC(201, s, 128, 0, 0, 0) < 0) { note("cannot listen for the host"); sleep_ms(100); SC(142, 0xfee1dead, 672274793, 0x4321fedc, 0, 0); }
     spill_text("/run/boot-ms", str(now_ms())); signal_(SIGCHLD, 1);
