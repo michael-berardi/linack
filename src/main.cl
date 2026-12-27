@@ -103,7 +103,7 @@ Options of run
   --restart no|always|unless-stopped|on-failure  --shm-size SIZE  --dns IP  --label KEY=VALUE
   --cold               use a new microVM also when a warm one runs
   --profile NAME       use this warm microVM
-start takes --cpus, --memory, --network and --no-rosetta. build takes --secret id=NAME,src=FILE, --build-arg, --target, --platform, --no-cache, --network,
+start takes --cpus, --memory, --network and --no-rosetta. build takes --ssh default[=SOCKET], --secret id=NAME,src=FILE, --build-arg, --target, --platform, --no-cache, --network,
 --cpus and --memory.";
 
 /// Options and the words after them. Options end at the first other word unless `mixed`.
@@ -360,7 +360,7 @@ fn mount_options(text: &str) -> std::collections::HashMap<String,String> {
     let mut out = std::collections::HashMap::new();
     for opt in text.split(',') {
         let (k, v) = opt.split_once('=').unwrap_or((opt.as_str(), "true"));
-        let key = match k { "dst" | "destination" => "target", "src" => "source", "readonly" => "ro", _ => k };
+        let key = match k { "dst" | "dest" | "destination" => "target", "src" => "source", "readonly" => "ro", _ => k };
         out.insert(key.to_string(), v.to_string());
     }
     out
@@ -1297,7 +1297,7 @@ fn platforms(spec:&str)->Result<Vec<String>,String> {
 }
 
 fn build(args: &[String]) -> Result<i32, String> {
-    let a = Args::parse(args, &["--no-cache", "--pull", "-q", "--quiet", "--push"], &["-t", "--tag", "-f", "--file", "--build-arg", "--target", "--platform", "--network", "--net", "--cpus", "--cpu", "-m", "--memory", "--progress", "--secret", "--iidfile"], true)?;
+    let a = Args::parse(args, &["--no-cache", "--pull", "-q", "--quiet", "--push"], &["-t", "--tag", "-f", "--file", "--build-arg", "--target", "--platform", "--network", "--net", "--cpus", "--cpu", "-m", "--memory", "--progress", "--secret", "--ssh", "--cache-from", "--cache-to", "--iidfile"], true)?;
     if a.rest.len() != 1 {
         return Err("build needs the folder with the files, for example: linack build -t app .".to_string());
     }
@@ -1341,7 +1341,7 @@ fn build(args: &[String]) -> Result<i32, String> {
     if !["auto","plain","quiet"].contains(&progress.as_str()) { return Err("--progress expects auto, plain or quiet".to_string()); }
     let quiet = a.has("--quiet", "-q") || progress=="quiet";
     let image = builder::build(&builder::Options {
-        secrets: a.all("--secret", "--secret"), context: context, file: file, tags: a.all("--tag", "-t"), platform: platform, target: a.get("--target", "--target").unwrap_or(String::new()), args: a.all("--build-arg", "--build-arg"), no_cache: a.has("--no-cache", "--no-cache"), pull: a.has("--pull", "--pull"), quiet: quiet, shape: shape
+        import:a.all("--cache-from","--cache-from"),export:a.all("--cache-to","--cache-to"),ssh:a.all("--ssh","--ssh"), secrets: a.all("--secret", "--secret"), context: context, file: file, tags: a.all("--tag", "-t"), platform: platform, target: a.get("--target", "--target").unwrap_or(String::new()), args: a.all("--build-arg", "--build-arg"), no_cache: a.has("--no-cache", "--no-cache"), pull: a.has("--pull", "--pull"), quiet: quiet, shape: shape
     })?;
     if !quiet {
         eprintln!("linack: built {} in {:.1} s", oci::short(image.name.as_str()), since.elapsed().as_millis() as f64 / 1000.0);

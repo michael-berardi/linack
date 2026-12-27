@@ -16,7 +16,7 @@ use crate::vm::Session;
 
 #[derive(Clone, Debug, Default)]
 pub struct Options {
-    pub secrets: Vec<String>, pub context: String, pub file: String, pub tags: Vec<String>, pub platform: String, pub target: String, pub args: Vec<String>, pub no_cache: bool, pub pull: bool, pub quiet: bool, pub shape: vm::Shape
+    pub import:Vec<String>,pub export:Vec<String>,pub ssh:Vec<String>, pub secrets: Vec<String>, pub context: String, pub file: String, pub tags: Vec<String>, pub platform: String, pub target: String, pub args: Vec<String>, pub no_cache: bool, pub pull: bool, pub quiet: bool, pub shape: vm::Shape
 }
 
 #[derive(Clone, Debug)]
@@ -450,10 +450,58 @@ fn healthcheck(step: &Step) -> Result<Option<oci::Healthcheck>, String> {
 }
 
 struct Build {
+    records:HashMap<String,String>, sockets:crate::net::Sockets, agents:HashMap<String,String>,
     shares: Vec<vm::Volume>, secrets: HashMap<String, String>, temp: Vec<String>, o: Options, session: Option<Session>, rules: Vec<String>, done: Vec<(String, Image)>, step: i64, steps: i64, lease: oci::Lease, leased: Vec<String>
 }
 
 impl Build {
+    // Registry caches are regular OCI images with a key -> layer index
+    // label. Import is explicit and scoped to this build, not a global scan.
+    fn import_cache(&mut self,spec:&str)->Result<(),String> {
+        let opts=crate::mount_options(spec);
+        let name=opts.get("ref").map(|s|s.as_str()).unwrap_or(spec);
+        let image=if spec.starts_with("type=local,") {
+            let path=opts.get("source").ok_or("cache needs src".to_string())?;
+            let names=oci::load_archive(format!("{}/cache.tar",path).as_str())?;
+            if names.len()!=1 {return Err("expected one cache image".to_string());}
+            oci::find(names[0].as_str(),self.o.platform.as_str())?.ok_or("cache platform mismatch".to_string())?
+        } else {oci::pull(name,self.o.platform.as_str(),self.o.quiet)?};
+        let label=image.settings.labels.get("org.linack.cache.v1").ok_or("not a Linack cache".to_string())?;
+        let map:HashMap<String,usize>=serde_json::from_str(label.as_str()).map_err(|e|e.to_string())?;
+        self.keep_layers(&image.layers);
+        for (key,index) in map {
+            if key.len()!=64 || !key.chars().all(|c|c.is_ascii_hexdigit()) || index>image.layers.len() {return Err("invalid cache record".to_string());}
+            self.records.insert(key,if index==0 {String::new()}else{image.layers[index-1].clone()});
+        }
+        Ok(())
+    }
+    fn export_cache(&self,spec:&str)->Result<(),String> {
+        let opts=crate::mount_options(spec);
+        let local=spec.starts_with("type=local,");
+        let name=if local {format!("linack-cache:{}",util::random_id())} else {opts.get("ref").cloned().unwrap_or(spec.to_string())};
+        let mut img=Image::default();img.name=oci::Reference::parse(name.as_str())?.full();img.platform=self.o.platform.clone();img.created=util::now();img.built=true;
+        let mut keys:Vec<String>=self.records.keys().cloned().collect();keys.sort();
+        let mut map=HashMap::new();
+        for key in keys {
+            let id=&self.records[&key];
+            let index=if id.is_empty(){0}else{if !img.layers.contains(id){img.layers.push(id.clone());} img.layers.iter().position(|x|x==id).unwrap()+1};
+            map.insert(key,index);
+        }
+        if img.layers.is_empty(){img.layers.push(empty_layer()?);}
+        let data=serde_json::to_string(&map).unwrap();
+        img.digest=format!("sha256:{}",std::crypto::sha256::str(format!("{} {:?}",data,img.layers).as_str()));
+        img.settings.labels.insert("org.linack.cache.v1".to_string(),data);
+        oci::save(&img)?;
+        if local {
+            let dest=opts.get("target").ok_or("cache needs dest".to_string())?;
+            util::make_dir(dest.as_str())?;
+            let path=format!("{}/cache.tar",dest);let tmp=util::partial(path.as_str());
+            let result=oci::save_archive(&vec![name.clone()],tmp.as_str(),self.o.platform.as_str());
+            let _=oci::remove(name.as_str());result?;
+            std::fs::rename(tmp,path).map_err(|e|e.to_string())?;
+        } else {oci::push(name.as_str(),self.o.platform.as_str(),self.o.quiet)?;}
+        Ok(())
+    }
     fn keep_layers(&mut self, layers: &Vec<String>) {
         let mut added = false;
         for l in layers {
@@ -469,7 +517,7 @@ impl Build {
 
     fn vm(&mut self) -> Result<Session, String> {
         if self.session.is_none() {
-            self.session = Some(vm::cold(&self.o.shape, &self.shares)?);
+            self.session = Some(vm::cold_with_sockets(&self.o.shape, &self.shares,self.sockets.clone())?);
         }
         Ok(self.session.clone().unwrap())
     }
@@ -576,6 +624,7 @@ impl Build {
         if self.o.no_cache {
             return None;
         }
+        if let Some(id)=self.records.get(key) {return Some(id.clone());}
         let path = format!("{}/{}", util::build_dir(), key);
         let id = std::fs::read_to_string(path.as_str()).ok()?;
         if id == "empty-v1" {
@@ -607,6 +656,18 @@ impl Build {
             let opts = crate::mount_options(text.as_str());
             let kind = opts.get("type").map(|v| v.as_str()).unwrap_or("bind");
             let id = opts.get("id").cloned().unwrap_or(String::new());
+            if kind=="ssh" {
+                let key=if id.is_empty(){"default"}else{id.as_str()};
+                let path=opts.get("target").cloned().unwrap_or("/run/buildkit/ssh_agent.0".to_string());
+                if !path.starts_with("/") || path.contains("|") || layer::clean_path(path.as_str())?.is_empty() {return Err("invalid SSH socket target".to_string());}
+                if let Some(agent)=self.agents.get(key) {
+                    if self.o.shape.net!="user" {return Err("--ssh requires a user-network build VM".to_string());}
+                    let token=crate::net::grant(&self.sockets,agent.as_str());
+                    r.add("vol",format!("socket|{}|{}|rw",token,path).as_str());
+                    r.add("env",format!("SSH_AUTH_SOCK={}",path).as_str());
+                } else if opts.get("required").map(|x|x!="false").unwrap_or(false) {return Err(format!("missing --ssh {}",key));}
+                continue;
+            }
             let target = opts.get("target").cloned().unwrap_or(if kind == "secret" { format!("/run/secrets/{}", id) } else { String::new() });
             if !target.starts_with("/") || target.contains("|") || layer::clean_path(target.as_str())?.is_empty() { return Err(format!("invalid mount target: {}", target)); }
             match kind {
@@ -900,7 +961,7 @@ impl Build {
                     let mut from = String::new();
                     let mut r = Request::new("run");
                     r.add("internal", "copy");
-                    let mut key = format!("{}\nCOPY-v2", chain);
+                    let mut key = format!("{}\nCOPY-v3", chain);
                     let mut excludes=Vec::new();let mut checksum=String::new();let mut link=false;
                     let mut parents=false;
                     for f in &s.flags {
@@ -914,7 +975,7 @@ impl Build {
                                 r.add("own", v.as_str());
                                 key = format!("{} own {}", key, v);
                             } "--chmod" => {
-                                if v.is_empty() || v.len()>4 || !v.chars().all(|x|x>='0' && x<='7') {return Err(bad("--chmod needs octal permissions"));}
+                                if v.is_empty() || !(v.len()<=4 && v.chars().all(|x|x>='0' && x<='7') || v.chars().all(|x|"ugoa+-=rwxXst,".contains(x))) {return Err(bad("invalid --chmod permissions"));}
                                 r.add("mode", v.as_str());
                                 key = format!("{} mode {}", key, v);
                             } "--link" if matches!(v.as_str(),""|"true"|"false") => {link=v!="false";}
@@ -954,7 +1015,7 @@ impl Build {
                     r.flag("parents",parents);
                     key=format!("{} link={} parents={} exclude={:?}",key,link,parents,excludes);
                     if !checksum.is_empty() && (list.len()!=1 || !(list[0].starts_with("https://") || list[0].starts_with("http://"))) {return Err(bad("--checksum needs one HTTP(S) URL"));}
-                    if !excludes.is_empty() && !from.is_empty() {return Err(bad("--exclude requires a local context"));}
+                    if !from.is_empty() {for pattern in &excludes {r.add("exclude",pattern.as_str());}}
                     r.add("dst", dst.as_str());
                     let mut packed: Option<(String, Vec<Entry>)> = None;
                     let special = if from.is_empty() && list.len() == 1 { self.special_source(s, &vars, list[0].as_str(), &mut r)? } else { None };
@@ -1056,6 +1117,7 @@ impl Build {
                 id
             }
         };
+        self.records.insert(hash.clone(),id.clone());
         if !id.is_empty() {
             self.keep_layers(&vec![id.clone()]);
             image.layers.push(id);
@@ -1265,7 +1327,17 @@ pub fn build(o: &Options) -> Result<Image, String> {
         if !util::plain_name(id.as_str()) { return Err("invalid secret id".to_string()); }
         secrets.insert(id.clone(),path);
     }
+    let mut agents=HashMap::new();
+    for spec in &o.ssh {
+        let path=std::env::var("SSH_AUTH_SOCK").unwrap_or(String::new());
+        let (id,agent)=spec.split_once('=').unwrap_or((spec.as_str(),path.as_str()));
+        if !util::plain_name(id) || !agent.starts_with("/") || std::os::unix::net::UnixStream::connect(agent).is_err() {
+            return Err("--ssh needs ID and a listening SSH agent socket (ID=/path or SSH_AUTH_SOCK)".to_string());
+        }
+        agents.insert(id.to_string(),agent.to_string());
+    }
     let mut b = Build {
+        records:HashMap::new(),agents:agents,sockets:crate::net::Sockets::default(),
         shares: shares, secrets: secrets, temp: Vec::new(),
         o: o.clone(), session: None, rules: ignore_rules(context.as_str(), o.file.as_str()), done: Vec::new(), step: 0, steps: 0, lease: oci::Lease::acquire("", &Vec::new()), leased: Vec::new()
     };
@@ -1339,6 +1411,7 @@ pub fn build(o: &Options) -> Result<Image, String> {
     }
     // Only the stages that the goal needs.
     let mut needed: Vec<bool> = vec![false; stages.len()];
+    let mut deps:Vec<Vec<usize>>=vec![Vec::new();stages.len()];
     needed[goal] = true;
     let mut i = goal + 1;
     while i > 0 {
@@ -1348,38 +1421,79 @@ pub fn build(o: &Options) -> Result<Image, String> {
         }
         b.steps += stages[i].steps.len() as i64;
         let mut wants = vec![stages[i].from.to_lowercase()];
+        let mut vars=first.clone();
         for s in &stages[i].steps {
+            if s.word=="ARG" || s.word=="ENV" {
+                for arg in words(s.rest.as_str()) {
+                    let (name,value)=arg.split_once('=').unwrap_or((arg.as_str(),""));
+                    let val=expand(value,&vars);
+                    if s.word=="ARG" && given.contains_key(name) {vars.insert(name.to_string(),given[name].clone());}
+                    else if arg.contains("=") {vars.insert(name.to_string(),val);}
+                }
+            }
             for f in &s.flags {
                 if let Some(v) = f.strip_prefix("--mount=") {
-                    if let Some(name) = crate::mount_options(v).get("from") { wants.push(expand(name.as_str(), &first).to_lowercase()); }
+                    if let Some(name) = crate::mount_options(v).get("from") { wants.push(expand(name.as_str(), &vars).to_lowercase()); }
                 }
                 if let Some(v) = f.strip_prefix("--from=") {
-                    wants.push(expand(v, &first).to_lowercase());
+                    wants.push(expand(v, &vars).to_lowercase());
                 }
             }
         }
         let mut j: usize = 0;
         while j < i {
             if wants.contains(&stages[j].name.to_lowercase()) || wants.contains(&format!("{}", j)) {
-                needed[j] = true;
+                needed[j] = true;deps[i].push(j);
             } j += 1;
         }
     }
+    for spec in &o.import {b.import_cache(spec.as_str())?;}
     let mut result: Result<Image, String> = Err("nothing to build".to_string());
-    i = 0;
-    while i <= goal {
-        if needed[i] {
-            result = b.run_stage(&stages[i], &first);
-            match &result {
-                Ok(im) => {
-                    b.done.push((stages[i].name.clone(), im.clone()));
-                    b.done.push((format!("{}", i), im.clone()));
-                } Err(_) => {
-                    break;
+    let mut finished=vec![false;stages.len()];
+    // A bounded ready set shares one VM. Workers own leases and temporary
+    // files until the coordinator has pinned their outputs. Join even on error.
+    while !finished[goal] {
+        let mut ready=Vec::new();
+        for n in 0..=goal {
+            if needed[n] && !finished[n] && deps[n].iter().all(|d|finished[*d]) {
+                ready.push(n);if ready.len()==3 {break;}
+            }
+        }
+        if ready.is_empty() {result=Err("cyclic stage dependencies".to_string());break;}
+        if ready.len()==1 {
+            let n=ready[0];result=b.run_stage(&stages[n],&first);
+            if let Ok(im)=&result {
+                b.done.push((stages[n].name.clone(),im.clone()));b.done.push((format!("{}",n),im.clone()));
+                finished[n]=true;
+            } else {break;}
+            continue;
+        }
+        let session=b.vm()?;let mut jobs=Vec::new();
+        for n in ready {
+            let stage=stages[n].clone();let args=first.clone();
+            let mut worker=Build{records:b.records.clone(),sockets:b.sockets.clone(),agents:b.agents.clone(),shares:b.shares.clone(),secrets:b.secrets.clone(),temp:Vec::new(),o:b.o.clone(),session:Some(session.clone()),rules:b.rules.clone(),done:b.done.clone(),step:b.step,steps:b.steps,lease:oci::Lease::acquire("",&Vec::new()),leased:Vec::new()};
+            b.step+=stage.steps.len() as i64;
+            jobs.push(std::thread::spawn(move || {
+                let res=worker.run_stage(&stage,&args);
+                for tmp in &worker.temp {let _=std::fs::remove_file(tmp.as_str());}
+                (n,res,worker.lease,worker.records,worker.leased)
+            }));
+        }
+        let mut failure=None;
+        for job in jobs {
+            match job.join() {
+                Err(_)=>failure=Some("stage worker stopped".to_string()),
+                Ok((n,res,lease,records,layers))=>{
+                    b.keep_layers(&layers);lease.release();
+                    for (key,value) in records {b.records.insert(key,value);}
+                    match res {
+                        Ok(im)=>{b.done.push((stages[n].name.clone(),im.clone()));b.done.push((format!("{}",n),im));finished[n]=true;}
+                        Err(e)=>failure=Some(e)
+                    }
                 }
             }
         }
-        i += 1;
+        if let Some(e)=failure {result=Err(e);break;}
     }
     if let Some(s) = &b.session {
         s.end();
@@ -1404,6 +1518,7 @@ pub fn build(o: &Options) -> Result<Image, String> {
         oci::save(&image)?;
     }
     image.name = tag_names[0].clone();
+    for spec in &o.export {b.export_cache(spec.as_str())?;}
     b.lease.release();
     oci::collect(false);
     oci::maybe_auto_prune(Some(image.name.as_str()));

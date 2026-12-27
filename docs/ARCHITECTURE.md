@@ -48,9 +48,11 @@ In the default and user-defined networks `host.linack.internal` (also `host.dock
 
 ## Dockerfiles
 
-`FROM` with `AS` and `--platform`, `ARG`, `ENV`, `WORKDIR`, `COPY` with `--from`, `--chown`, octal `--chmod`, `--link`, `--parents` and `--exclude` (local context paths), `ADD` of local files, `RUN`, `CMD`, `ENTRYPOINT`, `USER`, `SHELL`, `LABEL` and `EXPOSE`. `.dockerignore` is read. Stages that the result does not need are left out. `build --platform linux/arm64,linux/amd64 -t REGISTRY/NAME:TAG --push .` builds sequentially, uploads each manifest by digest, then updates the tag with an OCI index. For already-built variants use `push --platform linux/arm64,linux/amd64 REGISTRY/NAME:TAG`.
+`FROM` with `AS` and `--platform`, `ARG`, `ENV`, `WORKDIR`, `COPY` with `--from`, `--chown`, octal or symbolic `--chmod`, `--link`, `--parents` and `--exclude` (local context paths and stage files), `ADD` of local files, `RUN`, `CMD`, `ENTRYPOINT`, `USER`, `SHELL`, `LABEL` and `EXPOSE`. `.dockerignore` is read. Stages that the result does not need are left out. `build --platform linux/arm64,linux/amd64 -t REGISTRY/NAME:TAG --push .` builds sequentially, uploads each manifest by digest, then updates the tag with an OCI index. For already-built variants use `push --platform linux/arm64,linux/amd64 REGISTRY/NAME:TAG`.
 
 A simple single-file COPY into an empty scratch stage can write a layer directly on the host. Other filesystem steps use one cold microVM with tar frames streamed directly into the layer writer. After each step the agent sends back what changed, which becomes a layer. A step runs again only if its text, its variables, the files it copies or a step before it have changed; `--no-cache` runs all.
+
+Up to three independent stages run concurrently on one build VM. Use `build --ssh default` to authorize `RUN --mount=type=ssh,required` to use the agent at `SSH_AUTH_SOCK` (or `--ssh ID=/socket` with `id=ID`). No private key files are copied. Only forward an agent to trusted builds. Use `--cache-to type=local,dest=DIR` and `--cache-from type=local,src=DIR` or `type=registry,ref=REGISTRY/NAME:TAG` to transfer build layers. This format is Linack-specific, not BuildKit. Import only trusted caches: they supply executable layers and image tags. Exports include intermediate layers, not cache-mount contents.
 
 `RUN` and `COPY` accept here-documents. `ADD` unpacks local tar archives (gzip, bzip2 and xz via the corresponding host tools) and downloads HTTP(S) files with optional `--checksum=sha256:HEX`. `RUN --mount` supports cache, bind from the context or a stage, tmpfs and secret (`build --secret id=KEY,src=FILE`). Cache contents persist under `~/.cache/linack/build-cache`; mount contents themselves are not committed. As with any build secret, use trusted Dockerfiles and keep the input outside the context. `HEALTHCHECK`, `VOLUME`, `STOPSIGNAL` and `ONBUILD` are retained in image metadata. A child stage executes inherited triggers.
 
@@ -70,4 +72,4 @@ A frame is one byte for its kind, four for the length and the content. The first
 
 ## Not there
 
-Linux and Intel hosts, full Docker Engine/BuildKit parity, SSH agent mounts, remote build caches, parallel build stages, YAML anchors and advanced Compose extensions.
+Linux and Intel hosts, full Docker Engine/BuildKit parity, YAML anchors and advanced Compose extensions.

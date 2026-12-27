@@ -55,6 +55,8 @@ linack build -t app .
 linack run --rm app
 ```
 
+Independent build stages can run together. Use `linack build --ssh default .` for `RUN --mount=type=ssh` with a trusted Dockerfile. Save build layers with `--cache-to type=local,dest=DIR` and reuse them with `--cache-from type=local,src=DIR`.
+
 Keep one microVM ready for many short commands or for a server:
 
 ```sh

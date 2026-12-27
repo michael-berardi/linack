@@ -485,8 +485,47 @@ static void tar_in(int dir) {
 }
 
 // ---- Copying for COPY ----
-static u32 own_uid, own_gid; static i64 own_mode = -1;
+static u32 own_uid, own_gid; static const char *own_mode;
+static const char *patterns[64], *source_prefix; static int npatterns;
+static int match(const char *,const char *);
+static int excluded(const char *path,const char *name) {
+    if (!npatterns) return 0;
+    const char *rel=after(path,source_prefix); if (!rel) rel=path;
+    while (*rel=='/') rel++;
+    for (int i=0;i<npatterns;i++) {
+        const char *p=patterns[i]; while (*p=='/') p++;
+        if (match(p,rel) || (!chr(p,'/') && match(p,name)) || (after(p,"**/") && match(p+3,name))) return 1;
+    }
+    return 0;
+}
 static void __attribute__((noreturn)) stop(const char *m) { say(cat("linack: ", m, NULL)); exit_(1); }
+static u32 copy_mode(u32 orig) {
+    u32 mode=orig&07777;
+    if (!own_mode) return mode;
+    if (*own_mode>='0' && *own_mode<='7') return oct(own_mode);
+    for (const char *p=own_mode; *p;) {
+        u32 who=0;
+        while (*p && chr("ugoa",*p)) {who |= *p=='u'?04700:*p=='g'?02070:*p=='o'?01007:07777;p++;}
+        if (!who) who=07777;
+        if (!*p || !chr("+-=",*p)) stop("invalid symbolic chmod");
+        do {
+            char op=*p++;u32 bits=0;
+            while (*p && !chr(",+-=",*p)) {
+                switch (*p++) {
+                case 'r':bits|=0444;break;case 'w':bits|=0222;break;case 'x':bits|=0111;break;
+                case 'X':if ((orig&S_IFMT)==S_IFDIR || (mode&0111)) bits|=0111;break;
+                case 's':bits|=06000;break;case 't':bits|=01000;break;
+                case 'u':bits|=((mode>>6)&7)*0111;break;case 'g':bits|=((mode>>3)&7)*0111;break;case 'o':bits|=(mode&7)*0111;break;
+                default:stop("invalid symbolic chmod");
+                }
+            }
+            bits&=who;
+            mode=op=='='?(mode&~who)|bits:op=='+'?mode|bits:mode&~bits;
+        } while (*p && *p!=',');
+        if (*p) p++;
+    }
+    return mode;
+}
 static void copy_node(int from, const char *name, int to, const char *as,const char *path);
 // Preserve application attributes only. Never import kernel-owned
 // overlay markers, security labels, capabilities or trusted attributes.
@@ -508,8 +547,9 @@ static void copy_children(int from, int to,const char *path) {
     if (n < 0) stop(cat("cannot read a source folder: ", reason(n), NULL));
 }
 static void copy_node(int from, const char *name, int to, const char *as,const char *path) {
+    if (excluded(path,name)) return;
     u64 mark = used; struct st s, t; i64 r = statat(from, name, &s, NOFOLLOW); if (r < 0) stop(cat(name, ": ", reason(r), NULL));
-    u32 kind = s.mode & S_IFMT, mode = own_mode >= 0 ? (u32)own_mode : s.mode & 07777;
+    u32 kind = s.mode & S_IFMT, mode = copy_mode(s.mode);
     struct ts times[2] = {{s.mtime, 0}, {s.mtime, 0}};
     if (kind == S_IFDIR) {
         r = SC(34, to, as, mode, 0, 0); if (r < 0 && r != -EEXIST) stop(cat("cannot make ", as, ": ", reason(r), NULL));
@@ -610,6 +650,7 @@ static void parse(char *b, u64 n) {
 #define LIST(key, f, c, max) else if (eq(k, key)) { if (q.c >= (max)) fatal("the request has too many entries: " key); q.f[q.c++] = v; }
         if (0) {} TEXT(op); TEXT(name); TEXT(cwd); TEXT(user); TEXT(internal); TEXT(net); TEXT(host); TEXT(info); TEXT(own); TEXT(mode); TEXT(dst);
         TEXT(caps); TEXT(rlimits); TEXT(parents); TEXT(input); TEXT(execid); TEXT(interval); TEXT(timeout); TEXT(period); TEXT(retries); TEXT(maxretry);
+        else if (eq(k,"exclude")) {if (npatterns>=64) fatal("too many COPY exclusions");patterns[npatterns++]=v;}
         LIST("probe",probe,nprobe,256)
         TEXT(credit); TEXT(dns); TEXT(since); TEXT(networks); TEXT(aliases); TEXT(hosts); TEXT(meta); TEXT(policy); TEXT(sig); TEXT(grace); TEXT(tail);
         TEXT(init); TEXT(readonly); TEXT(memory); TEXT(quota); TEXT(pids); TEXT(follow); TEXT(timestamps); TEXT(udp);
@@ -1231,7 +1272,7 @@ static void do_copy(int from) {
         find_user(q.own, &own_uid, &own_gid, g, &gn, &h);
         if (!chr(q.own, ':') && own_gid == 0 && own_uid != 0 && eq(h, "/")) own_gid = own_uid;
     }
-    if (q.mode && *q.mode) own_mode = oct(q.mode);
+    if (q.mode && *q.mode) own_mode=q.mode;
     const char **list = alloc(sizeof(char *) * 8192); int n = 0;
     for (int i = 0; i < q.ns; i++) {
         const char *p = q.src[i]; while (*p == '/') p++;
@@ -1246,7 +1287,7 @@ static void do_copy(int from) {
     if (n > 1 && !is_dir) stop("COPY of several files needs a folder ending in / as its target");
     if (!is_dir && statat(AT_CWD, dst, &s, 0) == 0 && (s.mode & S_IFMT) == S_IFDIR) is_dir = 1;
     for (int i = 0; i < n; i++) {
-        dst=q.dst;
+        dst=q.dst; source_prefix=dst;
         if (q.parents) {
             const char *rel=list[i];
             for (const char *p=rel; *p; p++) {
@@ -1260,7 +1301,8 @@ static void do_copy(int from) {
         if ((s.mode & S_IFMT) == S_IFDIR) {
             i64 r = mkdirs_own(dst, 0755, has_own, own_uid, own_gid); if (r < 0) stop(cat("cannot make ", dst, ": ", reason(r), NULL));
             int a = open_in(from, list[i], O_DIRECTORY), b = (int)open_(dst, O_DIRECTORY, 0); if (a < 0 || b < 0) stop(cat("cannot open ", list[i], NULL));
-            copy_children(a, b,dst); close_(a); close_(b);
+            if (own_mode && SC(52,b,copy_mode(s.mode),0,0,0)) stop("cannot set directory mode");
+            source_prefix=dst;copy_children(a, b,dst); close_(a); close_(b);
         } else {
             const char *b = rchr(list[i], '/'); b = b ? b + 1 : list[i]; const char *to = is_dir && !q.parents ? cat(dst, "/", b, NULL) : dst;
             char *up = cat(to, NULL), *cut = rchr(up, '/'); if (cut && cut != up) { *cut = 0; i64 r = mkdirs_own(up, 0755, has_own, own_uid, own_gid); if (r < 0) stop(cat("cannot make ", up, ": ", reason(r), NULL)); }
@@ -1284,7 +1326,7 @@ static void do_copy(int from) {
                     if (out < 0) { close_(in); stop(cat("cannot copy ", list[i], ": ", reason(out), NULL)); }
                     while ((k = read_(in, bb, FRAME)) > 0) if (write_all(out, bb, (u64)k)) stop("cannot write: no space left on device");
                     if (k < 0) { close_(in); close_(out); SC(35, d, tail, 0, 0, 0); stop(cat("cannot copy ", list[i], ": ", reason(k), NULL)); }
-                    SC(55, out, own_uid, own_gid, 0, 0); SC(52, out, own_mode >= 0 ? (u32)own_mode : ts.mode & 07777, 0, 0, 0);
+                    SC(55, out, own_uid, own_gid, 0, 0); SC(52, out, copy_mode(ts.mode), 0, 0, 0);
                     close_(in); close_(out);
                 }
             } else copy_node(sd, b, d, tail,to);

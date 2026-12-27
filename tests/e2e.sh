@@ -373,6 +373,38 @@ is 'Node on ephemeral port' "$(curl --retry 12 --retry-delay 1 --retry-all-error
 pyhost=$("$L" port python | awk '{print $3}')
 has 'Python HTTP server' "$(curl --retry 12 --retry-all-errors --retry-delay 1 --max-time 3 -fsS "http://$pyhost" 2>/dev/null)" 'Directory listing'
 is 'outbound to host publisher' "$("$L" exec python python -c "import urllib.request;print(urllib.request.urlopen('http://host.docker.internal:${host##*:}',timeout=4).read().decode())")" node-ok
+mkdir -p "$W/ssh"
+cat >"$W/ssh/Dockerfile" <<'D'
+FROM python:3.12-alpine
+RUN --mount=type=ssh,required python -c 'import os,socket; s=socket.socket(socket.AF_UNIX); s.connect(os.environ["SSH_AUTH_SOCK"]); s.sendall(bytes([0,0,0,1,11])); assert s.recv(9)==bytes([0,0,0,5,12,0,0,0,0])'
+RUN test ! -S /run/buildkit/ssh_agent.0 && test -z "$SSH_AUTH_SOCK"
+D
+# Empty throwaway agent. Only ask it to list public identities.
+ssh-agent -a "$W/agent" "$L" build --no-cache --ssh default -t ssh-test "$W/ssh" >/dev/null; is 'RUN ssh agent protocol and lifetime' $? 0
+"$L" build --no-cache -t ssh-test "$W/ssh" >/dev/null 2>&1; is 'required SSH is opt-in' $? 125
+mkdir -p "$W/dag"
+cat >"$W/dag/Dockerfile" <<'D'
+FROM alpine:3.20 AS a
+RUN --mount=type=cache,id=dag,target=/sync touch /sync/a; for n in 1 2 3 4 5; do test -f /sync/b && break; sleep 1; done; test -f /sync/b && echo a >/a
+FROM alpine:3.20 AS b
+RUN --mount=type=cache,id=dag,target=/sync touch /sync/b; for n in 1 2 3 4 5; do test -f /sync/a && break; sleep 1; done; test -f /sync/a && echo b >/b
+FROM alpine:3.20
+COPY --from=a /a /a
+COPY --from=b /b /b
+D
+"$L" build --no-cache --cache-to "type=local,dest=$W/cache-out" -q -t dag "$W/dag" >/dev/null; is 'independent stages rendezvous in cache mount' $? 0
+"$L" gc --all >/dev/null
+has 'local build cache import' "$("$L" build --cache-from "type=local,src=$W/cache-out" -t dag "$W/dag" 2>&1)" 'cached'
+is 'parallel stage results' "$("$L" run --rm dag cat /a /b | xargs)" 'a b'
+cat >"$W/dag/Dockerfile" <<'D'
+FROM alpine:3.20 AS prep
+RUN mkdir -p /x/y && touch /x/y/keep /x/y/omit.tmp
+FROM alpine:3.20
+ARG STAGE=prep
+COPY --from=$STAGE --chmod=u=rwX,go=rX --chown=12:23 --exclude=*.tmp /x /tree
+RUN test ! -e /tree/y/omit.tmp && test "$(stat -c '%u:%g:%a' /tree/y/keep)" = 12:23:644 && test "$(stat -c %a /tree/y)" = 755
+D
+"$L" build -q -t tree "$W/dag" >/dev/null; is 'COPY stage exclude, chown and symbolic chmod' $? 0
 "$L" rm -f node >/dev/null
 is 'TCP connect reports refusal before first write' "$("$L" exec python python -c "import socket; s=socket.socket();s.settimeout(3); print(s.connect_ex(('host.docker.internal',${host##*:})))")" 111
 "$L" rm -f python >/dev/null
@@ -386,6 +418,9 @@ if [[ "$server" == 127.0.0.1:* ]]; then
   for _ in $(seq 40); do [ "$(curl -s -o /dev/null -w '%{http_code}' --max-time 1 "http://$server/v2/")" = 401 ] && break; sleep .1; done
   printf '%s\n' "$password" | "$L" login "$server" -u demo --password-stdin >/dev/null; is 'registry login' $? 0
   ref=$server/check:v1
+  "$L" build --no-cache -q --cache-to "type=registry,ref=$server/check:cache" -t tree "$W/dag" >/dev/null; is "registry cache export" $? 0
+  "$L" gc --all >/dev/null
+  has "registry cache import" "$("$L" build --cache-from "type=registry,ref=$server/check:cache" -t tree "$W/dag" 2>&1)" cached
   "$L" tag "$I" "$ref" && "$L" push -q "$ref" >/dev/null; is 'private push' $? 0
   "$L" rmi "$ref" >/dev/null; "$L" pull -q "$ref" >/dev/null; is 'private pull' $? 0
   is 'round-trip registry' "$("$L" run --rm "$ref" echo published)" published
