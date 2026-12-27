@@ -4,18 +4,18 @@ Run Linux containers on Apple silicon without a permanent daemon. Linack has its
 
 One program starts a Linux VM for your command and shuts it down when the command exits. No background service is required. For a test suite, keep a VM warm with `linack start` and stop it with `linack stop`.
 
-Measured stock defaults on an Apple M5 Max (macOS 27.0.1, 4 CPUs / 2 GiB, medians of 9 alternating runs before vs. after Wave 5):
+Stock defaults on an Apple M5 Max (macOS 27.0.1, 4 CPUs / 2 GiB), medians of seven alternating pairs:
 
-| Workload (`alpine:3.20`, stock defaults) | Before Wave 5 | After Wave 5 |
+| Workload (`alpine:3.20`, arm64) | Before Wave 5 | After Wave 5 |
 | --- | ---: | ---: |
-| Warm arm64 container | 8.17 ms | 8.96 ms |
-| Warm x86-64 container (Rosetta) | 14.39 ms | 13.71 ms |
-| Bind-mount work (200 create/read/delete) | 201.8 ms | 200.4 ms |
-| Native `linack build --no-cache` | 1139.4 ms | 1122.5 ms |
-| BuildKit `docker build --no-cache` | — | 1011.6 ms |
-| Combined rootfs on disk (`alpine` + `debian:13-slim`) | 112.5 MiB | 51.3 MiB (−54.4%) |
+| Pull + first cold run | 6.19 s | 5.23 s |
+| Warm container | 8.50 ms | 8.57 ms |
+| Bind mount (200 files written, read and deleted) | 135.5 ms | 137.3 ms |
+| Native `linack build --no-cache` | 598.5 ms | 587.2 ms |
+| Cached image on disk | 8,648 KiB | 5,408 KiB |
+| Idle guest RAM used | 103.36 MiB | 114.25 MiB |
 
-No claims are made about Docker Desktop or Colima without a run of them. [Full comparison table, memory, disk and raw timings](docs/BENCHMARKS.md).
+[Memory, disk, methods and raw timings](docs/BENCHMARKS.md). These numbers compare two Linack builds on a shared Mac, not Docker Desktop or Colima.
 
 ## Install
 
@@ -81,14 +81,14 @@ Detached containers without `--rm` keep their writable changes when stopped. `li
 
 ## Optional Docker CLI adapter
 
-In one terminal, run `linack engine`. In another, run `export DOCKER_HOST="$(linack engine --host)"`, then try `docker run --rm alpine:3.20 echo hello`. Stop the adapter with Ctrl-C. Only trusted local clients should access this socket: they can run commands and request host mounts. It supports interactive containers, network and volume operations, `docker cp`, and full BuildKit builds with unmodified `docker build`, `docker buildx build` (default `docker` driver and `docker-container` driver, including cache/secret/SSH mounts, heredocs, multi-stage, `--target`, `--platform linux/arm64,linux/amd64`, `--output`, and `--load`), and `docker compose build` / `up --build` with no environment variables. BuildKit starts on demand inside the guest VM via `/grpc` and `/session` (classic `DOCKER_BUILDKIT=0` builds remain available). Tested with Docker CLI 29.9.2, Buildx 0.38.1, Compose 5.8.1, Python Testcontainers 4.16.0 including Ryuk, and Dev Containers CLI 0.93.0. Mounting the Linack socket or `/var/run/docker.sock` through the adapter grants **full control of the Engine**, even with `:ro`. Only give it to trusted containers.
+In one terminal, run `linack engine`. In another, run `export DOCKER_HOST="$(linack engine --host)"`, then try `docker run --rm alpine:3.20 echo hello`. Stop the adapter with Ctrl-C. Only trusted local clients should access this socket: they can run commands and request host mounts. It supports interactive containers, network and volume operations, `docker cp`, and BuildKit builds with unmodified `docker build`, `docker buildx build` (default `docker` driver and `docker-container` driver, including cache/secret/SSH mounts, heredocs, multi-stage, `--target`, `--platform linux/arm64,linux/amd64`, `--output`, and `--load`), and `docker compose build` / `up --build` without builder overrides. The adapter pulls `moby/buildkit:buildx-stable-1` on first use and starts it as a privileged guest container. Ctrl-C stops this worker but keeps its build cache in the `_linack_buildkit_state` volume (classic `DOCKER_BUILDKIT=0` builds remain available). Tested with Docker CLI 29.9.2, Buildx 0.38.1, Compose 5.8.1, Python Testcontainers 4.16.0 including Ryuk, and Dev Containers CLI 0.93.0. Mounting the Linack socket or `/var/run/docker.sock` through the adapter grants **full control of the Engine**, even with `:ro`. Only give it to trusted containers.
 
 [All commands and limits](docs/ARCHITECTURE.md), [updates](docs/updates.md), [changes](CHANGELOG.md).
 
 ## Privacy
 
 Linack has no telemetry and no account.
-It connects to the registries of the images you name, to Alpine's download server for the boot files, and to what your containers themselves open.
+It connects to the registries of the images you name and the optional BuildKit worker, to Alpine's download server for the boot files, and to what your containers themselves open.
 Once a day at most, it asks GitHub for the latest release, without any identifier; turn that off with `LINACK_NO_UPDATE_CHECK=1`.
 Details are in [PRIVACY.md](PRIVACY.md).
 
