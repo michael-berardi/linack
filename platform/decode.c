@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Streaming adapter to the BSD-licensed upstream decoder (see zstd/LICENSE),
-// plus a minimal raw LZ4 block codec for SquashFS data blocks.
+// plus a fast raw LZ4 block codec for SquashFS data blocks.
 #include <stdint.h>
 #include <string.h>
 #include <unistd.h>
@@ -35,17 +35,18 @@ end:
     return result;
 }
 
-static inline uint32_t lz4_rd32(const uint8_t *p) {
-    uint32_t v; memcpy(&v, p, 4); return v;
-}
+static inline uint32_t lz4_rd32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
+static inline uint64_t lz4_rd64(const uint8_t *p) { uint64_t v; memcpy(&v, p, 8); return v; }
 
 // Raw LZ4 block compression (compatible with Linux kernel LZ4_decompress_safe).
 // Returns compressed byte count (>0) if strictly <= dst_cap, else 0.
 int64_t lk_lz4_compress_raw(const uint8_t *src, int64_t src_len, uint8_t *dst, int64_t dst_cap) {
-    if (src_len <= 0 || dst_cap <= 0 || src_len > 1048576) return 0;
-    uint32_t table[4096];
+    if (src_len < 256 || dst_cap <= 0 || src_len > 1048576) return 0;
+    // 2048-entry 16-bit hash table (4 KiB): fits in L1 cache and is cheap to clear.
+    // Valid for blocks <= 128 KiB using 32-bit positions? Store (pos+1) in uint32_t[1024] (4 KiB).
+    uint32_t table[1024];
     memset(table, 0, sizeof table);
-    const uint8_t *ip = src;
+    const uint8_t *ip = src + 1;
     const uint8_t *anchor = src;
     const uint8_t *const iend = src + src_len;
     const uint8_t *const mflimit = iend - 12;
@@ -53,66 +54,68 @@ int64_t lk_lz4_compress_raw(const uint8_t *src, int64_t src_len, uint8_t *dst, i
     uint8_t *op = dst;
     uint8_t *const oend = dst + dst_cap;
 
-    if (src_len >= 13) {
-        ip++;
-        for (;;) {
-            const uint8_t *ref = NULL;
-            uint32_t step = 1, search = 1 << 6;
-            while (ip < mflimit) {
-                uint32_t v = lz4_rd32(ip);
-                uint32_t h = (v * 2654435761u) >> 20;
-                uint32_t pos = (uint32_t)(ip - src);
-                uint32_t prev = table[h];
-                table[h] = pos + 1;
-                if (prev > 0) {
-                    const uint8_t *cand = src + (prev - 1);
-                    if ((size_t)(ip - cand) <= 65535 && lz4_rd32(cand) == v) {
-                        ref = cand;
-                        break;
-                    }
+    for (;;) {
+        const uint8_t *ref = NULL;
+        uint32_t step = 1, search = 1 << 6;
+        while (ip < mflimit) {
+            uint32_t v = lz4_rd32(ip);
+            uint32_t h = (v * 2654435761u) >> 22;
+            uint32_t pos = (uint32_t)(ip - src);
+            uint32_t prev = table[h];
+            table[h] = pos + 1;
+            if (prev > 0) {
+                const uint8_t *cand = src + (prev - 1);
+                if ((size_t)(ip - cand) <= 65535 && lz4_rd32(cand) == v) {
+                    ref = cand;
+                    break;
                 }
-                ip += step;
-                step = (search++ >> 6);
             }
-            if (!ref) break;
-
-            // Backtrack match start into anchor
-            while (ip > anchor && ref > src && ip[-1] == ref[-1]) { ip--; ref--; }
-
-            size_t lit_len = (size_t)(ip - anchor);
-            uint8_t *token = op++;
-            if (op + lit_len + (lit_len / 255) + 8 >= oend) return 0;
-            if (lit_len >= 15) {
-                *token = 15 << 4;
-                size_t rem = lit_len - 15;
-                while (rem >= 255) { *op++ = 255; rem -= 255; }
-                *op++ = (uint8_t)rem;
-            } else {
-                *token = (uint8_t)(lit_len << 4);
-            }
-            if (lit_len > 0) { memcpy(op, anchor, lit_len); op += lit_len; }
-
-            uint16_t off = (uint16_t)(ip - ref);
-            *op++ = (uint8_t)(off & 0xff);
-            *op++ = (uint8_t)(off >> 8);
-
-            ip += 4; ref += 4;
-            const uint8_t *mstart = ip;
-            while (ip < matchlimit && *ip == *ref) { ip++; ref++; }
-            size_t mlen = (size_t)(ip - mstart);
-            if (op + (mlen / 255) + 6 >= oend) return 0;
-            if (mlen >= 15) {
-                *token |= 15;
-                size_t rem = mlen - 15;
-                while (rem >= 255) { *op++ = 255; rem -= 255; }
-                *op++ = (uint8_t)rem;
-            } else {
-                *token |= (uint8_t)mlen;
-            }
-            anchor = ip;
-            if (ip >= mflimit) break;
-            table[(lz4_rd32(ip - 2) * 2654435761u) >> 20] = (uint32_t)(ip - 2 - src) + 1;
+            ip += step;
+            step = (search++ >> 6);
         }
+        if (!ref) break;
+
+        while (ip > anchor && ref > src && ip[-1] == ref[-1]) { ip--; ref--; }
+
+        size_t lit_len = (size_t)(ip - anchor);
+        uint8_t *token = op++;
+        if (op + lit_len + (lit_len / 255) + 8 >= oend) return 0;
+        if (lit_len >= 15) {
+            *token = 15 << 4;
+            size_t rem = lit_len - 15;
+            while (rem >= 255) { *op++ = 255; rem -= 255; }
+            *op++ = (uint8_t)rem;
+        } else {
+            *token = (uint8_t)(lit_len << 4);
+        }
+        if (lit_len > 0) { memcpy(op, anchor, lit_len); op += lit_len; }
+
+        uint16_t off = (uint16_t)(ip - ref);
+        *op++ = (uint8_t)(off & 0xff);
+        *op++ = (uint8_t)(off >> 8);
+
+        ip += 4; ref += 4;
+        const uint8_t *mstart = ip;
+        while (ip + 8 <= matchlimit) {
+            uint64_t diff = lz4_rd64(ip) ^ lz4_rd64(ref);
+            if (diff) { ip += (size_t)(__builtin_ctzll(diff) >> 3); goto matched; }
+            ip += 8; ref += 8;
+        }
+        while (ip < matchlimit && *ip == *ref) { ip++; ref++; }
+    matched:;
+        size_t mlen = (size_t)(ip - mstart);
+        if (op + (mlen / 255) + 6 >= oend) return 0;
+        if (mlen >= 15) {
+            *token |= 15;
+            size_t rem = mlen - 15;
+            while (rem >= 255) { *op++ = 255; rem -= 255; }
+            *op++ = (uint8_t)rem;
+        } else {
+            *token |= (uint8_t)mlen;
+        }
+        anchor = ip;
+        if (ip >= mflimit) break;
+        table[(lz4_rd32(ip - 2) * 2654435761u) >> 22] = (uint32_t)(ip - 2 - src) + 1;
     }
 
     size_t last_lit = (size_t)(iend - anchor);
