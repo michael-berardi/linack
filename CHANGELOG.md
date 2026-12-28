@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.3 (2026-12-28)
+
+- Rebuild on Clack 0.10.7 and update documented Clack toolchain references.
+
 ## 0.2.2 (2026-12-27)
 
 - Move inline `gitleaks:allow` annotations in vendored `platform/zstd/zstddeclib.c` onto the exact `data_key_lo`/`data_key_hi` AVX-512 `_mm512_srli_epi64` lines so `oss_release_audit.py --leaks` passes cleanly.
