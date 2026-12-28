@@ -59,6 +59,7 @@ pub struct Image {
     pub settings: Settings,
     pub created: u64,
     pub built: bool,
+    pub repo_digests: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -127,6 +128,18 @@ impl Reference {
 pub fn short(full: &str) -> String {
     let s = full.strip_prefix("docker.io/library/").unwrap_or(full).to_string();
     s.strip_prefix("docker.io/").unwrap_or(s.as_str()).to_string()
+}
+
+fn repo_name(r: &Reference) -> String {
+    short(format!("{}/{}", r.registry, r.path).as_str())
+}
+
+fn add_repo_digest(img: &mut Image, r: &Reference, digest: &str) {
+    if digest.is_empty() { return; }
+    let entry = format!("{}@{}", repo_name(r), digest);
+    if !img.repo_digests.contains(&entry) {
+        img.repo_digests.push(entry);
+    }
 }
 
 pub fn native_platform() -> String {
@@ -518,7 +531,7 @@ pub fn logout(server: &str) -> Result<bool, String> {
     Ok(removed)
 }
 
-pub fn login(server: &str, user: &str, pass: &str) -> Result<String, String> {
+pub fn verify_login(server: &str, user: &str, pass: &str) -> Result<String, String> {
     let host = normalize_server(server);
     if !host.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == ':') || host.starts_with('.') {
         return Err("invalid registry name".to_string());
@@ -576,6 +589,11 @@ pub fn login(server: &str, user: &str, pass: &str) -> Result<String, String> {
     } else if hello.status != 200 {
         return Err(format!("registry {} returned HTTP {}", host, hello.status));
     }
+    Ok(host)
+}
+
+pub fn login(server: &str, user: &str, pass: &str) -> Result<String, String> {
+    let host = verify_login(server, user, pass)?;
     save_credentials(host.as_str(), user, pass)?;
     Ok(host)
 }
@@ -673,6 +691,10 @@ fn quoted(header: &str, key: &str) -> String {
 }
 
 fn connect_for(r: &Reference, actions: &str) -> Result<Registry, String> {
+    connect_for_creds(r, actions, None)
+}
+
+fn connect_for_creds(r: &Reference, actions: &str, explicit: Option<(String, String)>) -> Result<Registry, String> {
     let host = if r.registry == "docker.io" {
         "registry-1.docker.io".to_string()
     } else {
@@ -694,7 +716,7 @@ fn connect_for(r: &Reference, actions: &str) -> Result<Registry, String> {
     };
     let use_http = base.starts_with("http://");
     let mut auth: Vec<String> = Vec::new();
-    let creds = lookup_credentials(host.as_str());
+    let creds = explicit.or_else(|| lookup_credentials(host.as_str()));
     if hello.status == 401 {
         let challenge = header_of(&hello.headers, "www-authenticate");
         let lower = challenge.to_lowercase();
@@ -989,6 +1011,7 @@ pub fn inspect_json(image: &Image) -> Value {
         "Name": short(image.name.as_str()),
         "Layers": layer_digests,
         "RepoTags": [short(image.name.as_str())],
+        "RepoDigests": image.repo_digests,
         "Created": image.created,
         "Architecture": image.platform.replace("linux/", ""),
         "Os": "linux",
@@ -1019,8 +1042,12 @@ fn fetch_layer(base: String, path: String, auth: Vec<String>, allow_http: bool, 
 }
 
 pub fn pull(name: &str, platform: &str, quiet: bool) -> Result<Image, String> {
-    let result=pull_once(name,platform,quiet);
-    if rejected(&result) { return pull_once(name,platform,quiet); }
+    pull_with_creds(name, platform, quiet, None)
+}
+
+pub fn pull_with_creds(name: &str, platform: &str, quiet: bool, creds: Option<(String, String)>) -> Result<Image, String> {
+    let result=pull_once(name,platform,quiet,creds.clone());
+    if rejected(&result) { return pull_once(name,platform,quiet,creds); }
     result
 }
 
@@ -1054,7 +1081,7 @@ fn fetch_config(reg: &Registry, digest: &str, name: &str, platform: &str, cancel
     Ok(config)
 }
 
-fn pull_once(name:&str, platform:&str, quiet:bool) -> Result<Image,String> {
+fn pull_once(name:&str, platform:&str, quiet:bool, creds: Option<(String, String)>) -> Result<Image,String> {
     let r = Reference::parse(name)?;
     util::make_dir(util::blob_dir().as_str())?;
     util::make_dir(util::store_dir().as_str())?;
@@ -1062,7 +1089,7 @@ fn pull_once(name:&str, platform:&str, quiet:bool) -> Result<Image,String> {
     if !quiet {
         eprintln!("linack: pulling {} for {}", short(r.full().as_str()), platform);
     }
-    let reg = connect_for(&r, "pull")?;
+    let reg = connect_for_creds(&r, "pull", creds)?;
     let (mut body, top) = reg.manifest(if r.digest.is_empty() {
         r.tag.as_str()
     } else {
@@ -1132,8 +1159,9 @@ fn pull_once(name:&str, platform:&str, quiet:bool) -> Result<Image,String> {
         return Err(failed);
     }
     let config=match result { Ok(c)=>c, Err(e)=>{ lease.release(); return Err(e); } };
+    let rd = format!("{}@{}", repo_name(&r), top);
     let image = Image {
-        name: r.full(), platform: platform.to_string(), digest: top, layers: ids, settings: settings_of(&config), created: util::now(), built: false
+        name: r.full(), platform: platform.to_string(), digest: top, layers: ids, settings: settings_of(&config), created: util::now(), built: false, repo_digests: vec![rd]
     };
     let saved = save(&image);
     lease.release();
@@ -1156,26 +1184,34 @@ fn gzip_file(src: &str, dst: &str) -> Result<(), String> {
 }
 
 pub fn push(name: &str, want_platform: &str, quiet: bool) -> Result<String, String> {
-    let r = Reference::parse(name)?;
     if want_platform.contains(",") {return push_index(name,&crate::platforms(want_platform)?,quiet);}
+    let (digest, _) = push_with_creds(name, want_platform, quiet, None)?;
+    Ok(digest)
+}
+
+pub fn push_with_creds(name: &str, want_platform: &str, quiet: bool, creds: Option<(String, String)>) -> Result<(String, u64), String> {
+    let r = Reference::parse(name)?;
     let arch=if want_platform.is_empty(){String::new()}else{platform(want_platform)?};
-    let Some(img) = find_any(name, arch.as_str())? else {
+    let Some(mut img) = find_any(name, arch.as_str())? else {
         return Err(format!("there is no local image {}", name));
     };
     if !quiet {
         eprintln!("linack: pushing {} ({})", short(r.full().as_str()), img.platform);
     }
-    let reg = connect_for(&r, "pull,push")?;
+    let reg = connect_for_creds(&r, "pull,push", creds.clone())?;
     let work = format!("{}/run/push-{}-{}", util::cache_dir(), std::process::id(), util::random_id());
     util::make_dir(work.as_str())?;
     let lease=Lease::acquire(img.name.as_str(),&img.layers);
     let mut res = push_inner(&reg, &r, &img, work.as_str(), quiet);
     if res.as_ref().err().map(|e|e.contains("HTTP 401")).unwrap_or(false) {
-        res=connect_for(&r,"pull,push").and_then(|fresh|push_inner(&fresh,&r,&img,work.as_str(),quiet));
+        res=connect_for_creds(&r,"pull,push",creds).and_then(|fresh|push_inner(&fresh,&r,&img,work.as_str(),quiet));
     }
     lease.release();
     let _ = std::fs::remove_dir_all(std::path::Path::new(work.as_str()));
-    res
+    let (digest, size) = res?;
+    add_repo_digest(&mut img, &r, digest.as_str());
+    let _ = save(&img);
+    Ok((digest, size))
 }
 
 // Upload by digest first. The tag is changed only after all architectures
@@ -1265,8 +1301,9 @@ fn manifest_body(reg: &Registry, img: &Image, work: &str, quiet: bool) -> Result
     Ok(man_str)
 }
 
-fn push_inner(reg: &Registry, r: &Reference, img: &Image, work: &str, quiet: bool) -> Result<String, String> {
+fn push_inner(reg: &Registry, r: &Reference, img: &Image, work: &str, quiet: bool) -> Result<(String, u64), String> {
     let man_str=manifest_body(reg,img,work,quiet)?;
+    let man_size = man_str.len() as u64;
     let man_path=format!("{}/manifest.json",work);
     let tag_ref = if r.tag.is_empty() { "latest" } else { r.tag.as_str() };
     let server_digest = reg.put_manifest(tag_ref, man_path.as_str(), "application/vnd.oci.image.manifest.v1+json")?;
@@ -1275,7 +1312,7 @@ fn push_inner(reg: &Registry, r: &Reference, img: &Image, work: &str, quiet: boo
     } else {
         server_digest
     };
-    Ok(final_digest)
+    Ok((final_digest, man_size))
 }
 
 /// Exports one or more local images to a Docker/OCI tar archive (or stdout if `out_path` is empty / "-").
@@ -1427,6 +1464,7 @@ fn load_archive_inner(in_path: &str, work: &str) -> Result<Vec<String>, String> 
                     settings: settings.clone(),
                     created: util::now(),
                     built: true,
+                    repo_digests: Vec::new(),
                 };
                 save(&img)?;
                 loaded.push(short(img.name.as_str()));
@@ -1494,6 +1532,7 @@ fn load_archive_inner(in_path: &str, work: &str) -> Result<Vec<String>, String> 
                 settings: settings_of(&cval),
                 created: util::now(),
                 built: true,
+                repo_digests: Vec::new(),
             };
             save(&img)?;
             loaded.push(short(img.name.as_str()));
@@ -2030,7 +2069,7 @@ fn gc_evicts_orphans_then_build_cache_then_oldest_images() {
     };
     let make_image = |name: &str, layers: Vec<String>, mtime_secs: u64| {
         let im = Image {
-            name: name.to_string(), platform: "linux/arm64".to_string(), digest: "sha256:0000".to_string(), layers: layers, settings: Settings::default(), created: mtime_secs, built: false
+            name: name.to_string(), platform: "linux/arm64".to_string(), digest: "sha256:0000".to_string(), layers: layers, settings: Settings::default(), created: mtime_secs, built: false, repo_digests: Vec::new()
         };
         let flat = name.replace("/", "+").replace("@", "+").replace(":", "=");
         let p = format!("{}/{},arm64.json", img_dir, flat);
@@ -2106,7 +2145,7 @@ fn gc_older_than_and_running_container_protection() {
     };
     let make_image = |name: &str, layers: Vec<String>, mtime_secs: u64| {
         let im = Image {
-            name: name.to_string(), platform: "linux/arm64".to_string(), digest: "sha256:0000".to_string(), layers: layers, settings: Settings::default(), created: mtime_secs, built: false
+            name: name.to_string(), platform: "linux/arm64".to_string(), digest: "sha256:0000".to_string(), layers: layers, settings: Settings::default(), created: mtime_secs, built: false, repo_digests: Vec::new()
         };
         let flat = name.replace("/", "+").replace("@", "+").replace(":", "=");
         let p = format!("{}/{},arm64.json", img_dir, flat);
@@ -2181,7 +2220,7 @@ fn auto_prune_enforces_cap_throttles_and_respects_zero_disable() {
     };
     let make_image = |name: &str, layers: Vec<String>, mtime_secs: u64| {
         let im = Image {
-            name: name.to_string(), platform: "linux/arm64".to_string(), digest: "sha256:0000".to_string(), layers: layers, settings: Settings::default(), created: mtime_secs, built: false
+            name: name.to_string(), platform: "linux/arm64".to_string(), digest: "sha256:0000".to_string(), layers: layers, settings: Settings::default(), created: mtime_secs, built: false, repo_digests: Vec::new()
         };
         let flat = name.replace("/", "+").replace("@", "+").replace(":", "=");
         let p = format!("{}/{},arm64.json", img_dir, flat);

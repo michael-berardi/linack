@@ -643,7 +643,7 @@ fn prepare_image(work: &str, manifest: &Value, digest: &str, lease: &oci::Lease,
     }
     Ok((oci::Image {
         name: String::new(), platform: plat, digest: digest.to_string(), layers: ids,
-        settings: oci::settings_of(&val), created: util::now(), built: true,
+        settings: oci::settings_of(&val), created: util::now(), built: true, repo_digests: Vec::new(),
     }, config.to_string()))
 }
 

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.4 (2026-12-28)
+
+- Add Docker Engine API registry authentication (`POST /auth`), authenticated image push (`POST /images/<name>/push` with `X-Registry-Auth`), `X-Registry-Auth` forwarding on `POST /images/create`, and `RepoDigests` on image inspection.
+
 ## 0.2.3 (2026-12-28)
 
 - Rebuild on Clack 0.10.7 and update documented Clack toolchain references.

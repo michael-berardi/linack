@@ -476,6 +476,16 @@ fn events(fd:i64,store:&Store,opts:&Value)->Result<(),String> {
     Ok(())
 }
 
+fn registry_auth(headers:&Vec<(String,String)>)->Option<(String,String)> {
+    let raw = headers.iter().find(|h| h.0.eq_ignore_ascii_case("x-registry-auth")).map(|h| h.1.as_str())?;
+    let decoded = util::base64_decode_any(raw)?;
+    let v: Value = serde_json::from_str(String::from_utf8_lossy(&decoded).to_string().as_str()).ok()?;
+    let user = v["username"].as_str().unwrap_or("").to_string();
+    let pass = v["password"].as_str().unwrap_or("").to_string();
+    if user.is_empty() && pass.is_empty() { return None; }
+    Some((user, pass))
+}
+
 fn route(fd:i64,store:Store,bk:Arc<buildkit::Buildkit>)->Result<(),String> {
     let first=line(fd)?; let mut parts=first.split_whitespace();
     let method=parts.next().unwrap_or(""); let raw=parts.next().unwrap_or("");
@@ -518,6 +528,15 @@ fn route(fd:i64,store:Store,bk:Arc<buildkit::Buildkit>)->Result<(),String> {
     let get=method=="GET"; let post=method=="POST";
     let session=vm::Session{profile:"default".to_string()};
     if path=="_ping" {response(fd,200,"text/plain",if method=="HEAD" {""}else{"OK"});return Ok(());}
+    if post && path=="auth" {
+        let server = text(&body["serveraddress"]);
+        let target = if server.is_empty() { "registry-1.docker.io" } else { server };
+        match oci::verify_login(target, text(&body["username"]), text(&body["password"])) {
+            Ok(_) => reply(fd, 200, json!({"Status": "Login Succeeded", "IdentityToken": ""})),
+            Err(e) => reject(fd, 401, e.as_str()),
+        }
+        return Ok(());
+    }
     if path=="version" && get {reply(fd,200,json!({"Version":crate::update::VERSION,"ApiVersion":"1.45","MinAPIVersion":"1.41","Os":"linux","Arch":"arm64","Platform":{"Name":"Linack"}}));return Ok(());}
     if path=="info" && get {
         let shape=vm::default_shape(); let p=vm::state("default").map(|p|p.shape).unwrap_or(shape);
@@ -535,6 +554,33 @@ fn route(fd:i64,store:Store,bk:Arc<buildkit::Buildkit>)->Result<(),String> {
             let src=decode(&rest[..rest.len()-4])?;let repo=text(&opts["repo"]);let tag=text(&opts["tag"]);
             let target=if tag.is_empty(){repo.to_string()}else{format!("{}:{}",repo,tag)};
             oci::tag(src.as_str(),target.as_str(),"")?;reply(fd,201,json!({}));return Ok(());
+        }
+        if post && rest.ends_with("/push") && rest.len()>5 {
+            let repo=decode(&rest[..rest.len()-5])?;let tag=text(&opts["tag"]);
+            let target=if tag.is_empty(){repo.clone()}else{format!("{}:{}",repo,tag)};
+            let display_tag=if tag.is_empty(){"latest"}else{tag};
+            let plat=text(&opts["platform"]);
+            let arch=if plat.is_empty(){String::new()}else{oci::platform(plat)?};
+            if oci::find_any(target.as_str(),arch.as_str())?.is_none() {
+                reject(fd,404,format!("An image does not exist locally with the tag: {}",repo).as_str());
+                return Ok(());
+            }
+            let creds=registry_auth(&req_headers);
+            match oci::push_with_creds(target.as_str(),plat,true,creds) {
+                Ok((digest,size)) => {
+                    let out=format!("{}\r\n{}\r\n{}\r\n",
+                        json!({"status":format!("The push refers to repository [{}]",repo)}),
+                        json!({"status":format!("{}: digest: {} size: {}",display_tag,digest,size)}),
+                        json!({"aux":{"Tag":display_tag,"Digest":digest,"Size":size}})
+                    );
+                    response(fd,200,"application/json",out.as_str());
+                }
+                Err(e) => {
+                    let out=format!("{}\r\n",json!({"errorDetail":{"message":e},"error":e}));
+                    response(fd,200,"application/json",out.as_str());
+                }
+            }
+            return Ok(());
         }
     }
     if get && path.starts_with("images/") && path.ends_with("/history") && path.len()>15 {
@@ -561,7 +607,7 @@ fn route(fd:i64,store:Store,bk:Arc<buildkit::Buildkit>)->Result<(),String> {
     if post && path=="images/create" {
         let mut name=text(&opts["fromImage"]).to_string(); let tag=text(&opts["tag"]);
         if !tag.is_empty() {name=format!("{}{}{}",name,if tag.starts_with("sha256:") {"@"} else {":"},tag);}
-        let image=oci::pull(name.as_str(),oci::platform(text(&opts["platform"]))?.as_str(),true)?;
+        let image=oci::pull_with_creds(name.as_str(),oci::platform(text(&opts["platform"]))?.as_str(),true,registry_auth(&req_headers))?;
         response(fd,200,"application/json",format!("{}\r\n",json!({"status":"Downloaded","id":image.digest})).as_str()); return Ok(());
     }
     if post && path=="commit" {
@@ -781,4 +827,11 @@ fn engine_args() {
     assert!(decode("%gg").is_err());
     let args=run_args("worker",&json!({"Image":"app","Cmd":["a b"],"HostConfig":{"PortBindings":{"80/tcp":[{"HostPort":""}]}}})).unwrap();
     assert!(args.contains(&"80/tcp".to_string()) && args.contains(&"a b".to_string()));
+    let payload = json!({"username":"alice","password":"s+e/c=r"}).to_string();
+    let std_b64 = util::base64_encode(&payload.clone().into_bytes());
+    let url_b64 = std_b64.replace('+', "-").replace('/', "_").trim_end_matches('=').to_string();
+    let h1 = vec![("X-Registry-Auth".to_string(), std_b64)];
+    let h2 = vec![("x-registry-auth".to_string(), url_b64)];
+    assert_eq!(registry_auth(&h1), Some(("alice".to_string(), "s+e/c=r".to_string())));
+    assert_eq!(registry_auth(&h2), Some(("alice".to_string(), "s+e/c=r".to_string())));
 }

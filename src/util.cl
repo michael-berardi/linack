@@ -447,6 +447,21 @@ pub fn base64_decode(text: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+pub fn base64_decode_any(text: &str) -> Option<Vec<u8>> {
+    let mut norm = String::new();
+    for ch in text.bytes() {
+        if ch == b' ' || ch == b'\r' || ch == b'\n' || ch == b'\t' { continue; }
+        if ch == b'-' { norm.push('+'); }
+        else if ch == b'_' { norm.push('/'); }
+        else { norm.push(ch as char); }
+    }
+    let rem = norm.len() % 4;
+    if rem == 1 { return None; }
+    if rem == 2 { norm.push_str("=="); }
+    else if rem == 3 { norm.push('='); }
+    base64_decode(norm.as_str())
+}
+
 pub fn layer_path(id: &str) -> String {
     format!("{}/{}.sqfs", store_dir(), id)
 }

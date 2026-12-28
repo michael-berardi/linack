@@ -553,6 +553,18 @@ if command -v docker >/dev/null; then
   has 'Docker CLI volume prune' "$(d volume prune -af --filter label=demo=yes)" http-vol
   d tag "$I" tag-demo:v1; is 'Docker CLI image filter' "$(d images tag-demo --format '{{.Repository}}')" tag-demo
   d rmi tag-demo:v1 >/dev/null; is 'Docker CLI image removal' $? 0
+  d run -d --name api-reg -p 5000 -v "$W/auth:/auth:ro" -e REGISTRY_AUTH=htpasswd -e REGISTRY_AUTH_HTPASSWD_REALM=local -e REGISTRY_AUTH_HTPASSWD_PATH=/auth/htpasswd registry:2 >/dev/null
+  api_srv=$("$L" port api-reg | awk '{print $3}')
+  if [[ "$api_srv" == 127.0.0.1:* ]]; then
+    for _ in $(seq 40); do [ "$(curl -s -o /dev/null -w '%{http_code}' --max-time 1 "http://$api_srv/v2/")" = 401 ] && break; sleep .1; done
+    printf '%s\n' "$password" | d login "$api_srv" -u demo --password-stdin >/dev/null 2>&1; is 'Docker CLI login' $? 0
+    api_ref=$api_srv/engine-check:v1
+    d tag "$I" "$api_ref" && d push "$api_ref" >/dev/null; is 'Docker CLI push' $? 0
+    has 'Docker CLI RepoDigests' "$(d image inspect "$api_ref" --format '{{ json .RepoDigests }}')" "$api_srv/engine-check@sha256:"
+    d rmi "$api_ref" >/dev/null && d pull "$api_ref" >/dev/null; is 'Docker CLI authenticated pull' $? 0
+    d rmi "$api_ref" >/dev/null
+  else is 'Docker CLI registry endpoint' missing expected; fi
+  d rm -f api-reg >/dev/null
 fi
 kill "$api" 2>/dev/null; wait "$api" 2>/dev/null; api=
 "$L" stop >/dev/null

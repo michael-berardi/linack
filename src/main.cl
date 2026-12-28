@@ -870,7 +870,7 @@ fn commit(args:&[String]) -> Result<i32,String> {
     let id=builder::export_layer(&s,&r,"commit",true)?;
     if !id.is_empty() { layers.push(id); }
     let digest=format!("sha256:{}",std::crypto::sha256::str(format!("{} {}",layers.join(" "),v["Config"]).as_str()));
-    oci::save(&oci::Image{name:name, platform:oci::platform(v["Architecture"].as_str().unwrap_or(""))?, layers:layers, settings:oci::settings_of(&json!({"config":v["Config"]})), digest:digest.clone(), created:util::now(), built:true})?;
+    oci::save(&oci::Image{name:name, platform:oci::platform(v["Architecture"].as_str().unwrap_or(""))?, layers:layers, settings:oci::settings_of(&json!({"config":v["Config"]})), digest:digest.clone(), created:util::now(), built:true, repo_digests:Vec::new()})?;
     println!("{}",digest); Ok(0)
 }
 
