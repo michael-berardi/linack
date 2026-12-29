@@ -26,7 +26,7 @@ curl -fsSL https://raw.githubusercontent.com/michael-berardi/linack/main/install
 linack doctor
 ```
 
-The first run downloads 38 MB of Alpine Linux, from which every microVM starts. To build Linack yourself you need Clack 0.10.11 or newer:
+The first run downloads 38 MB of Alpine Linux, from which every microVM starts. To build Linack yourself you need Clack 0.10.12 or newer:
 
 ```sh
 git clone https://github.com/michael-berardi/linack.git

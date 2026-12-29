@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.8 (2026-12-29)
+
+- Rebuilt and verified on Clack 0.10.12. The commands work as before.
+
 ## 0.2.7 (2026-12-29)
 
 - Bound vsock guest connections (`lk_vm_connect_timeout`) and add a guest liveness watchdog to warm `_vm-host` processes so a wedged guest stops and cleans up its socket and state instead of spinning indefinitely.
