@@ -10,11 +10,15 @@ extern "C" {
     #[axiom]
     fn lk_read_full(fd: i64, out: &mut Vec<u8>, max: i64) -> i64;
     #[axiom]
+    fn lk_read_full_wait(fd: i64, out: &mut Vec<u8>, max: i64, stop_fd: i64, timeout_ms: i64) -> i64;
+    #[axiom]
     fn lk_write(fd: i64, data: &Vec<u8>) -> i64;
     #[axiom]
     fn lk_send_dgram(fd: i64, data: &Vec<u8>) -> i64;
     #[axiom]
     fn lk_frame(fd: i64, kind: i64, data: &Vec<u8>) -> i64;
+    #[axiom]
+    fn lk_frame_timeout(fd: i64, kind: i64, data: &Vec<u8>, timeout_ms: i64) -> i64;
     #[axiom]
     fn lk_append(to: &mut Vec<u8>, from: &Vec<u8>);
     #[axiom]
@@ -87,6 +91,12 @@ pub fn read_full(fd: i64, out: &mut Vec<u8>, max: i64) -> i64 {
     }
 }
 
+pub fn read_full_wait(fd: i64, out: &mut Vec<u8>, max: i64, stop_fd: i64, timeout_ms: i64) -> i64 {
+    unsafe {
+        lk_read_full_wait(fd, out, max, stop_fd, timeout_ms)
+    }
+}
+
 pub fn write_fd(fd: i64, data: &Vec<u8>) -> bool {
     unsafe {
         lk_write(fd, data) == 0
@@ -96,6 +106,32 @@ pub fn write_fd(fd: i64, data: &Vec<u8>) -> bool {
 pub fn send(fd: i64, kind: u8, data: &Vec<u8>) -> bool {
     unsafe {
         lk_frame(fd, kind as i64, data) == 0
+    }
+}
+
+pub fn send_timeout(fd: i64, kind: u8, data: &Vec<u8>, timeout_ms: i64) -> bool {
+    unsafe {
+        lk_frame_timeout(fd, kind as i64, data, timeout_ms) == 0
+    }
+}
+
+pub fn rpc_timeout_ms() -> i64 {
+    match std::env::var("LINACK_RPC_TIMEOUT_MS") {
+        Ok(v) => match v.trim().parse::<i64>() {
+            Ok(n) if n > 0 => if n < 500 { 500 } else { n },
+            _ => 30000,
+        },
+        Err(_) => 30000,
+    }
+}
+
+pub fn sig_grace_ms() -> i64 {
+    match std::env::var("LINACK_SIGNAL_GRACE_MS") {
+        Ok(v) => match v.trim().parse::<i64>() {
+            Ok(n) if n >= 100 && n <= 30000 => n,
+            _ => 2000,
+        },
+        Err(_) => 2000,
     }
 }
 

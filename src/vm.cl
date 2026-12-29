@@ -32,6 +32,8 @@ extern "C" {
     #[axiom]
     fn lk_vm_connect(port: i64) -> i64;
     #[axiom]
+    fn lk_vm_connect_timeout(port: i64, timeout_ms: i64) -> i64;
+    #[axiom]
     fn lk_vm_accept() -> i64;
     #[axiom]
     fn lk_vm_share(tag: String, path: String, ro: i64) -> String;
@@ -60,7 +62,7 @@ pub struct Volume {
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct Profile {
-    pub name: String, pub pid: i64, pub shape: Shape, pub started: u64, pub on_demand: bool, pub holds: bool, pub credit: bool
+    pub name: String, pub pid: i64, pub shape: Shape, pub started: u64, pub on_demand: bool, pub holds: bool, pub credit: bool, pub health: bool
 }
 
 /// Where a request goes: the microVM of this process, or that of a profile.
@@ -272,12 +274,15 @@ impl Session {
         if self.is_cold() {
             return Ok(format!("vol{}", index));
         }
-        util::send(fd, b'V', &json!( {
+        if !util::send_timeout(fd, b'V', &json!( {
             "path": v.path.clone(), "ro": v.ro && !v.disk, "disk":v.disk
-        }).to_string().into_bytes());
-        match client::next_frame(fd) {
-            Some((b'V', b)) => Ok(String::from_utf8_lossy(&b).to_string()),
-            Some((b'M', b)) => Err(String::from_utf8_lossy(&b).to_string()),
+        }).to_string().into_bytes(), 5000) {
+            return Err("timed out sending share request to microVM".to_string());
+        }
+        match client::next_frame_timeout(fd, 10000) {
+            Ok((b'V', b)) => Ok(String::from_utf8_lossy(&b).to_string()),
+            Ok((b'M', b)) => Err(String::from_utf8_lossy(&b).to_string()),
+            Err(client::FrameErr::Timeout) => Err("timed out waiting for microVM to attach folder".to_string()),
             _ => Err("the microVM closed the connection".to_string()),
         }
     }
@@ -287,12 +292,15 @@ impl Session {
         if self.is_cold() {
             return Ok(net::listen(p, name)?.bound);
         }
-        util::send(fd, b'P', &json!( {
+        if !util::send_timeout(fd, b'P', &json!( {
             "name": name, "port": serde_json::to_value(p).unwrap()
-        }).to_string().into_bytes());
-        match client::next_frame(fd) {
-            Some((b'P', b)) => Ok(String::from_utf8_lossy(&b).to_string().parse::<i64>().unwrap_or(p.outside)),
-            Some((b'M', b)) => Err(String::from_utf8_lossy(&b).to_string()),
+        }).to_string().into_bytes(), 5000) {
+            return Err("timed out sending port request to microVM".to_string());
+        }
+        match client::next_frame_timeout(fd, 10000) {
+            Ok((b'P', b)) => Ok(String::from_utf8_lossy(&b).to_string().parse::<i64>().unwrap_or(p.outside)),
+            Ok((b'M', b)) => Err(String::from_utf8_lossy(&b).to_string()),
+            Err(client::FrameErr::Timeout) => Err("timed out waiting for microVM to publish port".to_string()),
             _ => Err("the microVM closed the connection".to_string()),
         }
     }
@@ -310,6 +318,12 @@ impl Session {
 pub fn dial() -> i64 {
     unsafe {
         lk_vm_connect(PORT)
+    }
+}
+
+pub fn dial_timeout(timeout_ms: i64) -> i64 {
+    unsafe {
+        lk_vm_connect_timeout(PORT, timeout_ms)
     }
 }
 
@@ -366,13 +380,72 @@ pub fn hold(name: &str) -> Option<i64> {
     None
 }
 
-fn ask(fd: i64, kind: u8) -> bool {
-    if !util::send(fd, kind, &Vec::new()) {
+fn ask_timeout(fd: i64, kind: u8, timeout_ms: i64) -> bool {
+    if !util::send_timeout(fd, kind, &Vec::new(), timeout_ms) {
         return false;
     }
-    match client::next_frame(fd) {
-        Some((k, _)) => k == kind, None => false
+    match client::next_frame_timeout(fd, timeout_ms) {
+        Ok((k, _)) => k == kind, Err(_) => false
     }
+}
+
+fn ask(fd: i64, kind: u8) -> bool {
+    ask_timeout(fd, kind, 5000)
+}
+
+/// True when a `_vm-host` process currently holds the profile lock.
+pub fn lock_held(name: &str) -> bool {
+    let path = format!("{}/lock", profile_dir(name));
+    match std::fs::File::open(path.as_str()) {
+        Ok(f) => f.try_lock().is_err(),
+        Err(_) => false,
+    }
+}
+
+/// Removes stale socket/state files only when no `_vm-host` holds the profile lock.
+pub fn clean_stale(name: &str) {
+    if !lock_held(name) {
+        let _ = std::fs::remove_file(socket_path(name).as_str());
+        let _ = std::fs::remove_file(state_path(name).as_str());
+    }
+}
+
+/// Verifies that the profile microVM and guest agent respond within `timeout_ms`.
+pub fn probe_profile(name: &str, timeout_ms: i64) -> bool {
+    let Some(p) = state(name) else {
+        return false;
+    };
+    let fd = match UnixStream::connect(socket_path(name).as_str()) {
+        Ok(s) => s.into_raw_fd() as i64,
+        Err(_) => return false,
+    };
+    let ok = if p.health {
+        if util::send_timeout(fd, b'?', &Vec::new(), timeout_ms) {
+            match client::next_frame_timeout(fd, timeout_ms) {
+                Ok((b'?', b)) => b.len() == 1 && b[0] == 1,
+                _ => false,
+            }
+        } else {
+            false
+        }
+    } else {
+        let r = client::Request::new("ping");
+        if r.send(fd) {
+            let mut got = false;
+            for _ in 0..4 {
+                match client::next_frame_timeout(fd, timeout_ms) {
+                    Ok((b'X', _)) => { got = true; break; }
+                    Ok(_) => continue,
+                    Err(_) => break,
+                }
+            }
+            got
+        } else {
+            false
+        }
+    };
+    util::close_fd(fd);
+    ok
 }
 
 /// Like `hold`, but starts the microVM when it does not run.
@@ -416,11 +489,13 @@ pub fn retire(name: &str) {
     while util::alive(p.pid) && since.elapsed().as_secs() < 2 {
         if let Ok(s) = UnixStream::connect(socket_path(name).as_str()) {
             let fd = s.as_raw_fd() as i64;
-            util::send(fd, b'G', &Vec::new());
-            if let Some((b'G', b)) = client::next_frame(fd) {
-                if b.len() == 1 && b[0] == 1 {
-                    return;
-                }
+            if !util::send_timeout(fd, b'G', &Vec::new(), 2000) {
+                return;
+            }
+            match client::next_frame_timeout(fd, 2000) {
+                Ok((b'G', b)) if b.len() == 1 && b[0] == 1 => return,
+                Err(client::FrameErr::Timeout) => return,
+                _ => {}
             }
         }
         std::time::sleep_ms(5);
@@ -430,9 +505,28 @@ pub fn retire(name: &str) {
 /// Starts the microVM of a profile in the background and waits until it answers.
 pub fn start_warm(name: &str, shape: &Shape, on_demand: bool) -> Result<Session, String> {
     if up(name, on_demand) {
-        return Ok(Session {
-            profile: name.to_string()
-        });
+        if probe_profile(name, 3000) {
+            return Ok(Session {
+                profile: name.to_string()
+            });
+        }
+        if lock_held(name) {
+            eprintln!("linack: microVM of profile {} is unresponsive; restarting it", name);
+            stop_warm(name)?;
+        } else {
+            clean_stale(name);
+        }
+    } else if let Some(p) = state(name) {
+        if lock_held(name) {
+            if p.started > 0 && !probe_profile(name, 3000) {
+                eprintln!("linack: microVM of profile {} (pid {}) is unresponsive; restarting it", name, p.pid);
+                stop_warm(name)?;
+            }
+        } else {
+            clean_stale(name);
+        }
+    } else {
+        clean_stale(name);
     }
     boot::prepare(false)?;
     let dir = profile_dir(name);
@@ -446,7 +540,7 @@ pub fn start_warm(name: &str, shape: &Shape, on_demand: bool) -> Result<Session,
         }
     };
     let p = Profile {
-        name: name.to_string(), pid: 0, shape: shape.clone(), started: 0, on_demand: on_demand, holds: false, credit:true
+        name: name.to_string(), pid: 0, shape: shape.clone(), started: 0, on_demand: on_demand, holds: false, credit: true, health: false
     };
     let payload = serde_json::to_string(&p).unwrap();
     let spawn_one = |exe: &str, payload: &str| {
@@ -508,25 +602,40 @@ fn up(name: &str, on_demand: bool) -> bool {
 
 /// Ends the microVM of a profile. False when it was not running.
 pub fn stop_warm(name: &str) -> Result<bool, String> {
-    let Some(p) = running(name) else {
-        let _ = std::fs::remove_file(socket_path(name).as_str());
+    let Some(p) = state(name) else {
+        clean_stale(name);
         return Ok(false);
     };
+    if !lock_held(name) {
+        clean_stale(name);
+        return Ok(false);
+    }
+    let mut graceful_ok = false;
     if let Ok(s) = UnixStream::connect(socket_path(name).as_str()) {
         let fd = s.as_raw_fd() as i64;
-        util::send(fd, b'Q', &Vec::new());
-        let _ = client::next_frame(fd);
+        if util::send_timeout(fd, b'Q', &Vec::new(), 2000) {
+            graceful_ok = client::next_frame_timeout(fd, 5000).is_ok();
+        }
     }
     let since = std::time::Instant::now();
+    let mut sent_term = false;
+    let mut sent_kill = false;
     while util::alive(p.pid) {
-        if since.elapsed().as_secs() >= 10 {
-            util::signal(p.pid, 9);
+        let secs = since.elapsed().as_secs();
+        if !sent_term && (!graceful_ok || secs >= 3) {
+            util::signal(p.pid, 15);
+            sent_term = true;
         }
-        if since.elapsed().as_secs() >= 15 {
+        if !sent_kill && (secs >= 8 || (!graceful_ok && secs >= 3)) {
+            util::signal(p.pid, 9);
+            sent_kill = true;
+        }
+        if secs >= 15 {
             return Err(format!("the process {} of profile {} does not end", p.pid, name));
         }
-        std::time::sleep_ms(5);
+        std::time::sleep_ms(10);
     }
+    clean_stale(name);
     Ok(true)
 }
 
@@ -590,14 +699,66 @@ fn left_in(list: &str) -> Left {
     left
 }
 
+struct Health {
+    ok: bool, missed: i64, last_ok: std::time::Instant
+}
+
+fn probe_guest(timeout_ms: i64) -> bool {
+    let vm = dial_timeout(timeout_ms);
+    if vm < 0 {
+        return false;
+    }
+    let ok = if client::Request::new("ping").send(vm) {
+        let mut got = false;
+        for _ in 0..4 {
+            match client::next_frame_timeout(vm, timeout_ms) {
+                Ok((b'X', _)) => { got = true; break; }
+                Ok(_) => continue,
+                Err(_) => break,
+            }
+        }
+        got
+    } else {
+        false
+    };
+    util::close_fd(vm);
+    ok
+}
+
+fn watchdog_config() -> (i64, i64, i64) {
+    let interval = match std::env::var("LINACK_WATCHDOG_MS") {
+        Ok(v) => match v.trim().parse::<i64>() {
+            Ok(0) => 0,
+            Ok(n) if n > 0 => if n < 250 { 250 } else { n },
+            _ => 5000,
+        },
+        Err(_) => 5000,
+    };
+    let misses = match std::env::var("LINACK_WATCHDOG_MISSES") {
+        Ok(v) => match v.trim().parse::<i64>() {
+            Ok(n) if n >= 1 => n,
+            _ => 3,
+        },
+        Err(_) => 3,
+    };
+    let probe_ms = match std::env::var("LINACK_WATCHDOG_PROBE_MS") {
+        Ok(v) => match v.trim().parse::<i64>() {
+            Ok(n) if n >= 250 => n,
+            _ => 4000,
+        },
+        Err(_) => 4000,
+    };
+    (interval, misses, probe_ms)
+}
+
 fn left() -> Left {
-    let vm = dial();
+    let vm = dial_timeout(5000);
     if vm < 0 {
         return Left::Unknown;
     }
     client::Request::new("list").send(vm);
     let said = client::attend(vm, &client::Streams {
-        input: false, tty: false, tar: -1, keep: true, signals: false
+        input: false, tty: false, tar: -1, keep: true, signals: false, timeout_ms: 10000
     });
     util::close_fd(vm);
     match said {
@@ -627,6 +788,8 @@ fn end_if_unused(gate: &Arc<Mutex<Gate>>, own: i64, socket: &str) -> Left {
             };
             if ends {
                 let _ = std::fs::remove_file(socket);
+                let pname = { gate.lock().unwrap().p.name.clone() };
+                let _ = std::fs::remove_file(state_path(pname.as_str()).as_str());
                 shutdown();
                 std::process::exit(0);
             }
@@ -724,7 +887,7 @@ fn pump_out(vm: i64, client_fd: i64) {
     util::hang_up(vm);
 }
 
-fn serve(client_fd: i64, shares: Arc<Mutex<Shares>>, gate: Arc<Mutex<Gate>>, socket: String) {
+fn serve(client_fd: i64, shares: Arc<Mutex<Shares>>, gate: Arc<Mutex<Gate>>, health: Arc<Mutex<Health>>, socket: String) {
     let entered = {
         let mut g = gate.lock().unwrap();
         g.enter()
@@ -733,7 +896,7 @@ fn serve(client_fd: i64, shares: Arc<Mutex<Shares>>, gate: Arc<Mutex<Gate>>, soc
         util::close_fd(client_fd);
         return;
     }
-    carry(client_fd, shares, &gate, socket.as_str());
+    carry(client_fd, shares, &gate, &health, socket.as_str());
     let last = {
         let mut g = gate.lock().unwrap();
         g.leave() && g.watch()
@@ -744,22 +907,23 @@ fn serve(client_fd: i64, shares: Arc<Mutex<Shares>>, gate: Arc<Mutex<Gate>>, soc
 }
 
 fn shutdown() {
-    let fd=dial();
-    if fd>=0 {
+    let fd = dial_timeout(3000);
+    if fd >= 0 {
         client::Request::new("shutdown").send(fd);
-        let ack=client::next_frame(fd); util::close_fd(fd);
-        if let Some((b'X',_))=ack {
+        let ack = client::next_frame_timeout(fd, 5000);
+        util::close_fd(fd);
+        if let Ok((b'X', _)) = ack {
             for _ in 0..200 {
-                if unsafe {lk_vm_running()}==0 {return;}
+                if unsafe { lk_vm_running() } == 0 { return; }
                 std::time::sleep_ms(10);
             }
         }
         eprintln!("linack: guest power-off not confirmed; stopping VM");
     }
-    unsafe {lk_vm_stop();}
+    unsafe { lk_vm_stop(); }
 }
 
-fn carry(client_fd: i64, shares: Arc<Mutex<Shares>>, gate: &Arc<Mutex<Gate>>, socket: &str) {
+fn carry(client_fd: i64, shares: Arc<Mutex<Shares>>, gate: &Arc<Mutex<Gate>>, health: &Arc<Mutex<Health>>, socket: &str) {
     let mut grants=Vec::new();
     let mut disk_locks=Vec::new();
     let mut held: Vec<String> = Vec::new();
@@ -767,18 +931,53 @@ fn carry(client_fd: i64, shares: Arc<Mutex<Shares>>, gate: &Arc<Mutex<Gate>>, so
     let mut name = String::new();
     let mut detached = false;
     while let Some((kind, body)) = client::next_frame(client_fd) {
+        if kind == b'?' {
+            let fresh_ok = {
+                let h = health.lock().unwrap();
+                h.ok && h.last_ok.elapsed().as_millis() < 2000
+            };
+            let ok = if fresh_ok {
+                true
+            } else {
+                let live = probe_guest(3000);
+                let mut h = health.lock().unwrap();
+                if live {
+                    h.ok = true;
+                    h.missed = 0;
+                    h.last_ok = std::time::Instant::now();
+                } else {
+                    h.ok = false;
+                }
+                live
+            };
+            util::send_timeout(client_fd, b'?', &vec![if ok { 1u8 } else { 0u8 }], 2000);
+            continue;
+        }
         if kind == b'Q' {
             let _ = std::fs::remove_file(socket);
+            let pname = { gate.lock().unwrap().p.name.clone() };
+            let _ = std::fs::remove_file(state_path(pname.as_str()).as_str());
             shutdown();
-            util::send(client_fd, b'X', &vec![0u8, 0, 0, 0]);
+            util::send_timeout(client_fd, b'X', &vec![0u8, 0, 0, 0], 2000);
             std::process::exit(0);
         }
         if kind == b'H' {
+            let is_ok = { health.lock().unwrap().ok };
+            if !is_ok {
+                if !probe_guest(2500) {
+                    util::send_timeout(client_fd, b'M', &"the microVM guest is unresponsive".to_string().into_bytes(), 2000);
+                    break;
+                }
+                let mut h = health.lock().unwrap();
+                h.ok = true;
+                h.missed = 0;
+                h.last_ok = std::time::Instant::now();
+            }
             {
                 let mut g = gate.lock().unwrap();
                 g.armed = true;
             }
-            util::send(client_fd, b'H', &Vec::new());
+            util::send_timeout(client_fd, b'H', &Vec::new(), 2000);
             continue;
         }
         if kind == b'U' {
@@ -860,11 +1059,10 @@ fn carry(client_fd: i64, shares: Arc<Mutex<Shares>>, gate: &Arc<Mutex<Gate>>, so
                 let mut g = gate.lock().unwrap();
                 g.armed = true;
             }
-            let vm = unsafe {
-                lk_vm_connect(PORT)
-            };
+            let vm = dial_timeout(10000);
             if vm < 0 {
-                util::send(client_fd, b'M', &"the microVM does not answer".to_string().into_bytes());
+                { health.lock().unwrap().ok = false; }
+                util::send_timeout(client_fd, b'M', &"the microVM guest did not respond in time".to_string().into_bytes(), 2000);
                 break;
             }
             if !util::send(vm, b'R', &body) {
@@ -951,14 +1149,46 @@ pub fn host(text: &str) -> Result<(), String> {
     p.pid = std::process::id() as i64;
     p.started = util::now();
     p.holds = true;
+    p.health = true;
+    let health = Arc::new(Mutex::new(Health {
+        ok: true, missed: 0, last_ok: std::time::Instant::now()
+    }));
     let gone = socket.clone();
+    let state_file = state_path(p.name.as_str());
+    let watch_health = health.clone();
     let _watch = std::thread::spawn(move || {
-        while unsafe {
-            lk_vm_running()
-        } != 0 {
-            std::time::sleep_ms(1000);
+        let (interval_ms, max_misses, probe_ms) = watchdog_config();
+        let tick_ms = if interval_ms > 0 && interval_ms < 1000 { interval_ms as u64 } else { 1000 };
+        let mut last_probe = std::time::Instant::now();
+        while unsafe { lk_vm_running() } != 0 {
+            std::time::sleep_ms(tick_ms);
+            if interval_ms > 0 && (last_probe.elapsed().as_millis() as i64) >= interval_ms {
+                last_probe = std::time::Instant::now();
+                let live = probe_guest(probe_ms);
+                let missed = {
+                    let mut h = watch_health.lock().unwrap();
+                    if live {
+                        h.ok = true;
+                        h.missed = 0;
+                        h.last_ok = std::time::Instant::now();
+                        0
+                    } else {
+                        h.ok = false;
+                        h.missed += 1;
+                        h.missed
+                    }
+                };
+                if missed >= max_misses {
+                    eprintln!("linack: guest watchdog timed out after {} consecutive failed health checks; stopping unresponsive microVM", missed);
+                    let _ = std::fs::remove_file(gone.as_str());
+                    let _ = std::fs::remove_file(state_file.as_str());
+                    unsafe { lk_vm_stop(); }
+                    std::process::exit(1);
+                }
+            }
         }
         let _ = std::fs::remove_file(gone.as_str());
+        let _ = std::fs::remove_file(state_file.as_str());
         std::process::exit(1);
     });
     let shares = Arc::new(Mutex::new(Shares {
@@ -981,9 +1211,10 @@ pub fn host(text: &str) -> Result<(), String> {
             let fd = s.into_raw_fd() as i64;
             let mine = shares.clone();
             let users = gate.clone();
+            let h = health.clone();
             let at = socket.clone();
             let _one = std::thread::spawn(move || {
-                serve(fd, mine, users, at);
+                serve(fd, mine, users, h, at);
             });
         }
     }
@@ -1068,5 +1299,75 @@ fn unjournaled_ext_disk_is_detected() {
     assert_eq!(disk_journal(p_new.as_str()), Some(true));
     std::fs::write(p_new.as_str(), b"truncated").unwrap();
     assert_eq!(disk_journal(p_new.as_str()), None);
+    let _ = std::fs::remove_dir_all(std::path::Path::new(dir.as_str()));
+}
+
+#[test]
+fn stale_profile_files_removed_only_when_unlocked() {
+    let name = format!("teststale{}", util::random_id());
+    let dir = profile_dir(name.as_str());
+    util::make_dir(dir.as_str()).unwrap();
+    let sock = socket_path(name.as_str());
+    let st = state_path(name.as_str());
+    let lock_p = format!("{}/lock", dir);
+    let lock_f = std::fs::File::create(lock_p.as_str()).unwrap();
+    util::write_file(sock.as_str(), "stale").unwrap();
+    util::write_file(st.as_str(), "{}").unwrap();
+    // While lock is held, clean_stale must NOT delete socket/state.
+    lock_f.try_lock().unwrap();
+    assert!(lock_held(name.as_str()));
+    clean_stale(name.as_str());
+    assert!(util::exists(sock.as_str()));
+    assert!(util::exists(st.as_str()));
+    drop(lock_f);
+    // Once unlocked, clean_stale removes stale socket and state.
+    assert!(!lock_held(name.as_str()));
+    clean_stale(name.as_str());
+    assert!(!util::exists(sock.as_str()));
+    assert!(!util::exists(st.as_str()));
+    let _ = std::fs::remove_dir_all(std::path::Path::new(dir.as_str()));
+}
+
+#[test]
+fn probe_and_stop_warm_recover_wedged_host() {
+    let name = format!("testwedge{}", util::random_id());
+    let dir = profile_dir(name.as_str());
+    util::make_dir(dir.as_str()).unwrap();
+    let sock = socket_path(name.as_str());
+    let st = state_path(name.as_str());
+    let lock_p = format!("{}/lock", dir);
+    let lock_f = std::fs::File::create(lock_p.as_str()).unwrap();
+    lock_f.try_lock().unwrap();
+    // Bind a mock vm.sock that accepts connections and never replies.
+    let listener = UnixListener::bind(sock.as_str()).unwrap();
+    let _accept = std::thread::spawn(move || {
+        let mut kept = Vec::new();
+        while let Ok((conn, _)) = listener.accept() {
+            kept.push(conn);
+        }
+        0
+    });
+    // Spawn a dummy sleep process to represent the wedged _vm-host PID, reaped by a background thread (like init).
+    let mut child = Command::new("/bin/sleep").arg("60").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+    let pid = child.id() as i64;
+    let reaper = std::thread::spawn(move || { let _ = child.wait(); 0 });
+    let p = Profile {
+        name: name.clone(), pid: pid, shape: Shape::default(), started: util::now(), on_demand: true, holds: true, credit: true, health: true
+    };
+    util::write_file(st.as_str(), serde_json::to_string(&p).unwrap().as_str()).unwrap();
+    // probe_profile must time out quickly and return false.
+    let since = std::time::Instant::now();
+    assert!(!probe_profile(name.as_str(), 250));
+    assert!(since.elapsed().as_millis() < 2000);
+    // stop_warm must terminate the wedged PID instead of hanging on Q.
+    assert!(lock_held(name.as_str()));
+    let stopped = stop_warm(name.as_str()).unwrap();
+    assert!(stopped);
+    let _ = reaper.join();
+    assert!(!util::alive(pid));
+    drop(lock_f);
+    clean_stale(name.as_str());
+    assert!(!util::exists(sock.as_str()));
+    assert!(!util::exists(st.as_str()));
     let _ = std::fs::remove_dir_all(std::path::Path::new(dir.as_str()));
 }

@@ -1672,7 +1672,7 @@ fn list_warm_containers(profile: &str) -> Result<Vec<(String, String)>, String> 
     let r = client::Request::new("list");
     r.send(fd);
     let ended = client::attend(fd, &client::Streams {
-        input: false, tty: false, tar: -1, keep: true, signals: false
+        input: false, tty: false, tar: -1, keep: true, signals: false, timeout_ms: util::rpc_timeout_ms()
     });
     util::close_fd(fd);
     let e = ended?;

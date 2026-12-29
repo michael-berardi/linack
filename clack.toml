@@ -1,6 +1,6 @@
 [package]
 name = "linack"
-version = "0.2.6"
+version = "0.2.7"
 description = "Runs Linux containers and x86-64 Linux programs on Apple silicon Macs in microVMs that start in under a second."
 license = "Apache-2.0"
 repository = "https://github.com/michael-berardi/linack"

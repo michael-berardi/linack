@@ -476,15 +476,15 @@ pub fn listen(p: &Port, name: &str) -> Result<Listener, String> {
             drop(s);
             let who = name.clone();
             let _one = std::thread::spawn(move || {
-                let to = vm::dial();
+                let to = vm::dial_timeout(5000);
                 let mut r = client::Request::new("dial");
                 r.add("name", who.as_str());
                 r.add("port", format!("{}", inside).as_str());
                 if to < 0 || !r.send(to) {
                     util::close_fd(fd); util::close_fd(to); return;
                 }
-                match client::next_frame(to) {
-                    Some((b'S', _)) => both_ways(fd, to), _ => {
+                match client::next_frame_timeout(to, 10000) {
+                    Ok((b'S', _)) => both_ways(fd, to), _ => {
                         util::close_fd(fd); util::close_fd(to);
                     }
                 }
@@ -525,11 +525,11 @@ fn listen_udp(p: &Port, name: &str) -> Result<Listener, String> {
                 continue;
             }
             if map.len() >= 256 { continue; }
-            let to = vm::dial();
+            let to = vm::dial_timeout(5000);
             let mut req = client::Request::new("dial");
             req.add("name", name.as_str()); req.add("udp", "1");
             req.add("port", format!("{}", inside).as_str());
-            if to < 0 || !req.send(to) || !matches!(client::next_frame(to), Some((b'S', _))) {
+            if to < 0 || !req.send(to) || !matches!(client::next_frame_timeout(to, 10000), Ok((b'S', _))) {
                 util::close_fd(to); continue;
             }
             map.push((peer.clone(), to));

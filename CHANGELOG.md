@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.7 (2026-12-29)
+
+- Bound vsock guest connections (`lk_vm_connect_timeout`) and add a guest liveness watchdog to warm `_vm-host` processes so a wedged guest stops and cleans up its socket and state instead of spinning indefinitely.
+- Add bounded client RPC timeouts (`LINACK_RPC_TIMEOUT_MS`, default 30 s) on control-plane operations, warm-VM handshakes, and `vm status` health probes, reporting unresponsive VMs cleanly and allowing `vm stop` / `vm start` to recover locked wedged hosts safely.
+- Escalate foreground `SIGINT`/`SIGTERM` forwarding in `attend()` after a short grace period (`LINACK_SIGNAL_GRACE_MS`, default 2 s) to `SIGKILL` and socket abort so `timeout <N> linack run ...` exits promptly even against a wedged VM or a container ignoring `SIGTERM`.
+- Add unit and end-to-end regression tests covering wedged VM detection, RPC timeouts, `SIGTERM` escalation, and stale/wedged recovery.
+
 ## 0.2.6 (2026-12-29)
 
 - Rebuilt and verified on Clack 0.10.11. The commands work as before.

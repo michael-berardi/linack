@@ -325,7 +325,7 @@ fn terminal(r: &mut Request, a: &Args) -> Result<Streams, String> {
         r.add("env", format!("TERM={}", std::env::var("TERM").unwrap_or("xterm".to_string())).as_str());
     }
     Ok(Streams {
-        input: tty || a.has("--interactive", "-i"), tty: tty, tar: -1, keep: false, signals: true
+        input: tty || a.has("--interactive", "-i"), tty: tty, tar: -1, keep: false, signals: true, timeout_ms: 0
     })
 }
 
@@ -348,14 +348,18 @@ fn profile_of(a: &Args) -> String {
     a.get("--profile", "--profile").unwrap_or("default".to_string())
 }
 
-fn simple(s: &Session, r: &Request, keep: bool) -> Result<Ended, String> {
+fn simple_timeout(s: &Session, r: &Request, keep: bool, timeout_ms: i64) -> Result<Ended, String> {
     let fd = s.open()?;
     r.send(fd);
     let e = attend(fd, &Streams {
-        input: false, tty: false, tar: -1, keep: keep, signals: false
+        input: false, tty: false, tar: -1, keep: keep, signals: false, timeout_ms: timeout_ms
     });
     util::close_fd(fd);
     e
+}
+
+fn simple(s: &Session, r: &Request, keep: bool) -> Result<Ended, String> {
+    simple_timeout(s, r, keep, util::rpc_timeout_ms())
 }
 
 fn mount_options(text: &str) -> std::collections::HashMap<String,String> {
@@ -708,7 +712,7 @@ fn run(args: &[String]) -> Result<i32, String> {
     r.send(fd);
     let ended = attend(fd, &if detach {
         Streams {
-            input: false, tty: false, tar: -1, keep: true, signals: false
+            input: false, tty: false, tar: -1, keep: true, signals: false, timeout_ms: util::rpc_timeout_ms()
         }
     } else {
         streams
@@ -1083,7 +1087,7 @@ fn attach(args:&[String])->Result<i32,String> {
     let tty=input && v["Config"]["Tty"].as_bool()==Some(true);
     let mut r=Request::new("logs");r.add("name",n);r.flag("follow",true);r.add("tail","0");r.flag("input",input);r.flag("tty",tty);
     let fd=s.open()?;r.send(fd);
-    let e=attend(fd,&Streams{input:input,tty:tty && std::io::stdin().is_terminal(),signals:input,tar:-1,keep:false});
+    let e=attend(fd,&Streams{input:input,tty:tty && std::io::stdin().is_terminal(),signals:input,tar:-1,keep:false,timeout_ms:0});
     util::close_fd(fd);Ok(e?.code)
 }
 
@@ -1111,7 +1115,8 @@ fn logs(args: &[String]) -> Result<i32, String> {
         }
     }
     r.add("name", a.rest[0].as_str());
-    Ok(simple(&session_of(profile_of(&a).as_str())?, &r, false)?.code)
+    let t = if a.has("-f", "--follow") { 0 } else { util::rpc_timeout_ms() };
+    Ok(simple_timeout(&session_of(profile_of(&a).as_str())?, &r, false, t)?.code)
 }
 
 fn wait(args: &[String]) -> Result<i32, String> {
@@ -1121,7 +1126,7 @@ fn wait(args: &[String]) -> Result<i32, String> {
     }
     let mut r = Request::new("wait");
     r.add("name", a.rest[0].as_str());
-    Ok(simple(&session_of(profile_of(&a).as_str())?, &r, false)?.code)
+    Ok(simple_timeout(&session_of(profile_of(&a).as_str())?, &r, false, 0)?.code)
 }
 
 fn split_place(text: &str) -> (String, String) {
@@ -1286,7 +1291,7 @@ fn copy_in(s: &Session, r: &Request, from: &str, name: &str, work: &str) -> Resu
         drop(out);
         util::send(fd,b'E',&Vec::new()); 0
     });
-    let e=attend(fd,&Streams{input:false,tty:false,tar:-2,keep:false,signals:false});
+    let e=attend(fd,&Streams{input:false,tty:false,tar:-2,keep:false,signals:false,timeout_ms:0});
     util::no_more(fd);
     let _=sender.join();
     util::close_fd(fd);
@@ -1478,16 +1483,24 @@ fn describe(name: &str) -> Value {
             let s = Session {
                 profile: name.to_string()
             };
-            let said = match simple(&s, &Request::new("ping"), true) {
-                Ok(e) => String::from_utf8_lossy(&e.output).to_string(), Err(_) => String::new()
-            };
-            let n = match containers(&s) {
-                Ok(c) => c.iter().filter(|x| x[1] == "running").count(), Err(_) => 0
-            };
+            let ping = simple_timeout(&s, &Request::new("ping"), true, 5000);
             let up_secs = if util::now() >= p.started { util::now() - p.started } else { 0 };
-            json!( {
-                "name": name, "state": "running", "pid": p.pid, "cpus": p.shape.cpus, "memory_mib": p.shape.memory, "rosetta": p.shape.rosetta, "network": p.shape.net.clone(), "address": said.split('\t').nth(1).unwrap_or(String::new()), "containers": n as i64, "seconds": up_secs as i64
-            })
+            match ping {
+                Ok(e) => {
+                    let said = String::from_utf8_lossy(&e.output).to_string();
+                    let n = match containers(&s) {
+                        Ok(c) => c.iter().filter(|x| x[1] == "running").count(), Err(_) => 0
+                    };
+                    json!( {
+                        "name": name, "state": "running", "pid": p.pid, "cpus": p.shape.cpus, "memory_mib": p.shape.memory, "rosetta": p.shape.rosetta, "network": p.shape.net.clone(), "address": said.split('\t').nth(1).unwrap_or(String::new()), "containers": n as i64, "seconds": up_secs as i64
+                    })
+                }
+                Err(_) => {
+                    json!( {
+                        "name": name, "state": "unresponsive", "pid": p.pid, "cpus": p.shape.cpus, "memory_mib": p.shape.memory, "rosetta": p.shape.rosetta, "network": p.shape.net.clone(), "address": "", "containers": 0, "seconds": up_secs as i64
+                    })
+                }
+            }
         }
     }
 }
@@ -1497,6 +1510,10 @@ fn status(args: &[String]) -> Result<i32, String> {
     let v = describe(profile_arg(&a)?.as_str());
     if a.has("--json", "--json") {
         println!("{}", v.to_string());
+    }
+    else if v["state"].as_str() == Some("unresponsive") {
+        let pname = v["name"].as_str().unwrap_or("");
+        println!("{} is unresponsive (process {}); run 'linack vm stop{}' to recover", pname, v["pid"].as_i64().unwrap_or(0), if pname == "default" { String::new() } else { format!(" {}", pname) });
     }
     else if v["state"].as_str() == Some("running") {
         println!("{} is running (process {})", v["name"].as_str().unwrap_or(""), v["pid"].as_i64().unwrap_or(0));
@@ -1827,12 +1844,16 @@ fn manage(op: &str, args: &[String]) -> Result<i32, String> {
         let default = if op == "kill" { "KILL" } else { v["Config"]["StopSignal"].as_str().unwrap_or("TERM") };
         let sig = signal_number(a.get("-s", "--signal").unwrap_or(default.to_string()).as_str())?;
         r.add("sig", format!("{}", sig).as_str());
+        let mut rpc_ms = util::rpc_timeout_ms();
         if op != "kill" {
             let timeout = a.get("-t", "--time").or(a.get("--timeout", "--timeout")).unwrap_or("10".to_string());
-            if timeout.parse::<i64>().unwrap_or(-1) < 0 { return Err("invalid timeout".to_string()); }
+            let secs = timeout.parse::<i64>().unwrap_or(-1);
+            if secs < 0 { return Err("invalid timeout".to_string()); }
             r.add("grace", timeout.as_str());
+            let want = (secs + 30) * 1000;
+            if want > rpc_ms { rpc_ms = want; }
         }
-        simple(&s, &r, false)?;
+        simple_timeout(&s, &r, false, rpc_ms)?;
         println!("{}", n);
     }
     if op == "inspect" { println!("{}", serde_json::to_string_pretty(&out).unwrap()); }

@@ -144,9 +144,11 @@ ClackString lk_vm_start(ClackString config) {
     }
 }
 
-int64_t lk_vm_connect(int64_t to) {
+int64_t lk_vm_connect_timeout(int64_t to, int64_t timeout_ms) {
     @autoreleasepool {
         if (!queue) return -1;
+        int64_t limit = timeout_ms > 0 ? timeout_ms : 10000;
+        int64_t deadline = lk_mono_ms() + limit;
         dispatch_semaphore_t done = dispatch_semaphore_create(0);
         NSLock *mu = [NSLock new];
         __block int fd = -1;
@@ -164,13 +166,17 @@ int64_t lk_vm_connect(int64_t to) {
             }];
         });
         while (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 200 * NSEC_PER_MSEC)) != 0) {
-            if (!lk_vm_running()) {
+            if (!lk_vm_running() || lk_mono_ms() >= deadline) {
                 [mu lock]; abandoned = YES; [mu unlock];
                 return -1;
             }
         }
         return fd;
     }
+}
+
+int64_t lk_vm_connect(int64_t to) {
+    return lk_vm_connect_timeout(to, 10000);
 }
 
 int64_t lk_vm_accept(void) {

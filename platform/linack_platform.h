@@ -15,6 +15,7 @@
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <sys/time.h>
+#include <time.h>
 #include <termios.h>
 #include <unistd.h>
 
@@ -22,6 +23,10 @@
 ClackString lk_vm_info(void);                                             // JSON: supported, rosetta
 ClackString lk_vm_start(ClackString config);                              // JSON, see src/vm.cl
 int64_t lk_vm_connect(int64_t port);                                      // a descriptor, or -1
+int64_t lk_vm_connect_timeout(int64_t port, int64_t timeout_ms);          // bounded connect, or -1
+#if !defined(__APPLE__)
+int64_t lk_vm_connect_timeout(int64_t port, int64_t timeout_ms) { (void)port; (void)timeout_ms; return -1; }
+#endif
 int64_t lk_vm_accept(void);                                               // waits for the next connection from the guest, or -1 on stop
 ClackString lk_vm_share(ClackString tag, ClackString path, int64_t ro);   // adds or removes a shared folder entry
 int64_t lk_vm_running(void);
@@ -34,12 +39,49 @@ int64_t lk_read(int64_t fd, ClackVec *out, int64_t max) {
     if (n > 0) out->len = (size_t)n;
     return n;
 }
+static int64_t lk_mono_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000 + (int64_t)(ts.tv_nsec / 1000000);
+}
 // Exactly `max` bytes unless the input ends.
 int64_t lk_read_full(int64_t fd, ClackVec *out, int64_t max) {
     clack_vec_clear(out); clack_vec_reserve(out, (size_t)max);
     while (out->len < (size_t)max) {
         ssize_t n = read((int)fd, out->data + out->len, (size_t)max - out->len);
         if (n < 0 && errno == EINTR) continue;
+        if (n < 0) return -1;
+        if (!n) break;
+        out->len += (size_t)n;
+    }
+    return (int64_t)out->len;
+}
+// Reads up to `max` bytes with optional stop_fd (>=0) and timeout_ms (>0).
+// Returns bytes read (>=0, <max on EOF), -2 if stop_fd fired, -3 on timeout, -1 on error.
+int64_t lk_read_full_wait(int64_t fd, ClackVec *out, int64_t max, int64_t stop_fd, int64_t timeout_ms) {
+    clack_vec_clear(out);
+    if (max <= 0) return 0;
+    clack_vec_reserve(out, (size_t)max);
+    int64_t deadline = timeout_ms > 0 ? lk_mono_ms() + timeout_ms : 0;
+    while (out->len < (size_t)max) {
+        if (stop_fd >= 0 || timeout_ms > 0) {
+            struct pollfd p[2] = { { (int)fd, POLLIN, 0 }, { (int)stop_fd, POLLIN, 0 } };
+            nfds_t nfds = stop_fd >= 0 ? 2 : 1;
+            int wait_ms = -1;
+            if (timeout_ms > 0) {
+                int64_t left = deadline - lk_mono_ms();
+                if (left <= 0) return -3;
+                wait_ms = left > 2147483647 ? 2147483647 : (int)left;
+            }
+            int r = poll(p, nfds, wait_ms);
+            if (r < 0 && errno == EINTR) continue;
+            if (r < 0) return -1;
+            if (r == 0) return -3;
+            if (stop_fd >= 0 && p[1].revents) return -2;
+            if (!(p[0].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))) continue;
+        }
+        ssize_t n = read((int)fd, out->data + out->len, (size_t)max - out->len);
+        if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
         if (n < 0) return -1;
         if (!n) break;
         out->len += (size_t)n;
@@ -217,6 +259,23 @@ static void lk_fd_locks_init(void) {
     for (int i = 0; i < LK_FD_LOCKS; i++) pthread_mutex_init(&lk_fd_locks[i], NULL);
 }
 // One frame of the protocol in linack_ns.c. Threads may send on the same connection.
+static int lk_put_until(int fd, const uint8_t *p, size_t n, int64_t deadline) {
+    while (n) {
+        int64_t left = deadline - lk_mono_ms();
+        if (left <= 0) return -1;
+        struct pollfd pf = { fd, POLLOUT, 0 };
+        int pr = poll(&pf, 1, left > 2147483647 ? 2147483647 : (int)left);
+        if (pr < 0 && errno == EINTR) continue;
+        if (pr <= 0) return -1;
+        if (pf.revents & (POLLERR | POLLHUP | POLLNVAL)) return -1;
+        ssize_t k = send(fd, p, n, MSG_DONTWAIT);
+        if (k < 0 && errno == ENOTSOCK) k = write(fd, p, n);
+        if (k < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+        if (k <= 0) return -1;
+        p += k; n -= (size_t)k;
+    }
+    return 0;
+}
 int64_t lk_frame(int64_t fd, int64_t type, const ClackVec *data) {
     if (fd < 0) return -1;
     pthread_once(&lk_fd_locks_once, lk_fd_locks_init);
@@ -226,6 +285,24 @@ int64_t lk_frame(int64_t fd, int64_t type, const ClackVec *data) {
     pthread_mutex_lock(m);
     int r = lk_put((int)fd, head, 5);
     if (!r && n) r = lk_put((int)fd, data->data, n);
+    pthread_mutex_unlock(m);
+    return r;
+}
+int64_t lk_frame_timeout(int64_t fd, int64_t type, const ClackVec *data, int64_t timeout_ms) {
+    if (fd < 0) return -1;
+    if (timeout_ms <= 0) return lk_frame(fd, type, data);
+    pthread_once(&lk_fd_locks_once, lk_fd_locks_init);
+    pthread_mutex_t *m = &lk_fd_locks[((unsigned int)fd) & (LK_FD_LOCKS - 1)];
+    int64_t deadline = lk_mono_ms() + timeout_ms;
+    while (pthread_mutex_trylock(m) != 0) {
+        if (lk_mono_ms() >= deadline) return -1;
+        struct timespec ts = { 0, 5000000 };
+        nanosleep(&ts, NULL);
+    }
+    uint32_t n = (uint32_t)data->len;
+    uint8_t head[5] = {(uint8_t)type, (uint8_t)n, (uint8_t)(n >> 8), (uint8_t)(n >> 16), (uint8_t)(n >> 24)};
+    int r = lk_put_until((int)fd, head, 5, deadline);
+    if (!r && n) r = lk_put_until((int)fd, data->data, n, deadline);
     pthread_mutex_unlock(m);
     return r;
 }

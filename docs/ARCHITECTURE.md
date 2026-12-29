@@ -72,7 +72,7 @@ The default driver pulls `moby/buildkit:buildx-stable-1` on first use. Its privi
 
 ## Protocol
 
-A frame is one byte for its kind, four for the length and the content. The first frame is the request, a list of `key=value` texts. Then the host sends `I` input, `E` its end, `W` the size of the window and `K` a signal; the guest sends `O` output, `e` errors, `T` layer data, `S` started, `M` a message and `X` the exit code and `A` stdin credit so signals do not queue behind blocked input. Restart old warm VMs after upgrading the agent. The kinds are listed at the top of `linack_ns.c`.
+A frame is one byte for its kind, four for the length and the content. The first frame is the request, a list of `key=value` texts. Then the host sends `I` input, `E` its end, `W` the size of the window and `K` a signal; the guest sends `O` output, `e` errors, `T` layer data, `S` started, `M` a message and `X` the exit code and `A` stdin credit so signals do not queue behind blocked input. Restart old warm VMs after upgrading the agent. The kinds are listed at the top of `linack_ns.c`. Warm `_vm-host` processes also run a periodic guest `ping` watchdog (configurable via `LINACK_WATCHDOG_MS`, `LINACK_WATCHDOG_MISSES`, `LINACK_WATCHDOG_PROBE_MS`), answer `?` health probes on `vm.sock`, and bound vsock guest connects so an unresponsive guest is stopped and cleaned up rather than wedging clients. Control-plane client RPCs apply `LINACK_RPC_TIMEOUT_MS` (default 30 s), and foreground `SIGINT`/`SIGTERM` forwarding escalates to `SIGKILL` and client abort after `LINACK_SIGNAL_GRACE_MS` (default 2 s) if the container or VM does not exit.
 
 ## Not there
 

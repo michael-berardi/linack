@@ -1217,7 +1217,7 @@ pub fn export_layer(s: &Session, r: &Request, what: &str, quiet: bool) -> Result
     };
     r.send(fd);
     let ended = attend(fd, &Streams {
-        input: false, tty: false, tar: pipe_w, keep: quiet, signals: false
+        input: false, tty: false, tar: pipe_w, keep: quiet, signals: false, timeout_ms: 0
     });
     util::close_fd(pipe_w);
     util::close_fd(fd);
