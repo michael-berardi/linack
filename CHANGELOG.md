@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.9 (2027-01-01)
+
+- Rebuilt and verified on Clack 0.10.13 (fixing borrowed-view use-after-free in `splitn`/`rsplitn` and view-returning calls). The commands work as before.
+
 ## 0.2.8 (2026-12-29)
 
 - Rebuilt and verified on Clack 0.10.12. The commands work as before.
