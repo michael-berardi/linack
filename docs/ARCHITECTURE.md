@@ -1,6 +1,6 @@
 # Architecture
 
-Linack is one Clack program (built with Clack 0.11.0). Platform-specific interfaces and the compression adapter use C or Objective-C:
+Linack is one Clack program (built with Clack 0.12.0). Platform-specific interfaces and the compression adapter use C or Objective-C:
 
 | File | What it does |
 | --- | --- |
